@@ -38,6 +38,7 @@
 #include "d3d_renderer.hpp"
 #include "gpu_text_mesh.hpp"
 #include "material_items.hpp"
+#include "text3d/alias.hpp"
 #include "text3d/bevel.hpp"
 #include "text3d/camera.hpp"
 
@@ -62,6 +63,8 @@ constexpr int kBarHeight = 30;
 constexpr int IDC_LIVE = 1001;
 constexpr int IDC_STATUS = 1002;
 constexpr int IDC_RESET_VIEW = 1003;
+constexpr UINT_PTR kPlayTimer = 1;      // 再生中に現在のフレームを追いかけるタイマー
+constexpr UINT kPlayTimerMs = 15;
 
 //---------------------------------------------------------------------
 //	ログ
@@ -109,8 +112,50 @@ struct RenderedObject {
     int out_width = 1920, out_height = 1080;
 };
 
+// オブジェクトごと・シーンのフレームごとに覚える。再生中は本体が表示より先のフレームを描く (先読み) ことがあり、
+// 「最後に描いたフレーム」を見せるとエディタが先へ進んでしまうため、エディタは表示中のフレームの内容を引く
+constexpr std::size_t kMaxRememberedFrames = 4000;
+struct ObjectFrames {
+    std::map<int, RenderedObject> frames;  // キー = シーン基準のフレーム番号
+    int last_frame = 0;                    // 最後に描いたフレーム
+};
 std::mutex g_registry_mutex;
-std::map<OBJECT_HANDLE, RenderedObject> g_registry;
+std::map<OBJECT_HANDLE, ObjectFrames> g_registry;
+
+void remember_frame(OBJECT_HANDLE handle, int frame, const RenderedObject& r) {
+    const std::lock_guard lock(g_registry_mutex);
+    ObjectFrames& of = g_registry[handle];
+    of.frames[frame] = r;
+    of.last_frame = frame;
+    // 多くなりすぎたら、いま描いたフレームから遠い方から捨てる
+    while (of.frames.size() > kMaxRememberedFrames) {
+        const auto first = of.frames.begin();
+        const auto last = std::prev(of.frames.end());
+        if (frame - first->first > last->first - frame) {
+            of.frames.erase(first);
+        } else {
+            of.frames.erase(last);
+        }
+    }
+}
+
+// frame に一番近いフレームの内容 (frame < 0 なら最後に描いたもの)
+bool find_frame(OBJECT_HANDLE handle, int frame, RenderedObject& out) {
+    const std::lock_guard lock(g_registry_mutex);
+    const auto it = g_registry.find(handle);
+    if (it == g_registry.end() || it->second.frames.empty()) return false;
+    const auto& frames = it->second.frames;
+    if (frame < 0) frame = it->second.last_frame;
+    auto hit = frames.lower_bound(frame);
+    if (hit == frames.end()) {
+        hit = std::prev(frames.end());
+    } else if (hit->first != frame && hit != frames.begin()) {
+        const auto before = std::prev(hit);
+        if (frame - before->first <= hit->first - frame) hit = before;
+    }
+    out = hit->second;
+    return true;
+}
 std::atomic<std::uint64_t> g_mesh_version{0};
 HWND g_window = nullptr;
 EDIT_HANDLE* g_edit = nullptr;
@@ -185,7 +230,9 @@ struct BorderItems {
     FILTER_ITEM_TRACK bevel;
     FILTER_ITEM_SELECT material;
     FILTER_ITEM_COLOR color;
-    FILTER_ITEM_HIDE_RULE hide;
+    FILTER_ITEM_HIDE_RULE hide;  // まとまり (グループ) を隠す
+    // 項目も 1 つずつ隠す (実機ではグループを隠しても中の項目が残ったため。12/07 ゆむさん報告)
+    FILTER_ITEM_HIDE_RULE hide_items[6];
 };
 #define TEXT3D_BORDER_ITEMS(N, WIDTH, MATERIAL, COLOR)                                                          \
     BorderItems {                                                                                               \
@@ -195,7 +242,13 @@ struct BorderItems {
             FILTER_ITEM_TRACK(L"縁取り" #N L"::ベベル", 2.0, 0.0, 100.0, 0.1, L"なし"),                          \
             FILTER_ITEM_SELECT(L"縁取り" #N L"::質感", static_cast<int>(MATERIAL), win::kMaterialPresetItems), \
             FILTER_ITEM_COLOR(L"縁取り" #N L"::色", COLOR),                                                      \
-            FILTER_ITEM_HIDE_RULE(L"縁取り" #N, kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N)      \
+            FILTER_ITEM_HIDE_RULE(L"縁取り" #N, kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N),     \
+            {FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::太さ", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::奥ずらし", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::厚み", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::ベベル", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::質感", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::色", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N)} \
     }
 // 既定は遊技文字の定番に寄せた 黒 → 紫 → 緑 → 黒
 BorderItems border_items[kMaxBorderLayers] = {
@@ -246,7 +299,11 @@ void* items[] = {
     &group_output, &out_width_item, &out_height_item, &msaa_item, &culling_item, &log_item,
     &group_end, &view_item,
     // 非表示の条件は最後に置く (SDK の CHANGELOG: 以前は HIDE_RULE より後の項目の値が反映されない不具合があった)
-    &border_items[1].hide, &border_items[2].hide, &border_items[3].hide, &border_items[0].hide,
+#define TEXT3D_BORDER_HIDE(I)                                                                                      \
+    &border_items[I].hide, &border_items[I].hide_items[0], &border_items[I].hide_items[1], &border_items[I].hide_items[2], \
+        &border_items[I].hide_items[3], &border_items[I].hide_items[4], &border_items[I].hide_items[5]
+    TEXT3D_BORDER_HIDE(0), TEXT3D_BORDER_HIDE(1), TEXT3D_BORDER_HIDE(2), TEXT3D_BORDER_HIDE(3),
+#undef TEXT3D_BORDER_HIDE
     nullptr,
 };
 
@@ -420,9 +477,9 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
             if (inst == &local) g_filter_renderer.forget(inst);
         }
 
-        if (inst != &local) {
-            const std::lock_guard reg_lock(g_registry_mutex);
-            g_registry[inst->handle] = r;
+        // シーンチェンジ・モーションブラー用の参照フレームは覚えない
+        if (inst != &local && !(video->scene && video->scene->is_reference_frame())) {
+            remember_frame(inst->handle, video->object->frame_s + video->object->frame, r);
         }
         if (g_window) PostMessageW(g_window, WM_APP_RENDERED, 0, reinterpret_cast<LPARAM>(inst->handle));
 
@@ -451,7 +508,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.2.0 (PhaseB3: multiple borders)",
+    L"text3d_b v0.2.1 (PhaseB3: multiple borders, editor fixes)",
     items,
     func_proc_video,
     nullptr,
@@ -483,12 +540,15 @@ struct EditorState {
     enum class Drag { None, Rotate, Orbit } drag = Drag::None;
     POINT drag_start{};
     RenderedObject drag_base;  // ドラッグ開始時の値
+    // ドラッグ開始時の X軸回転・Y軸回転 の設定値の文字列 (移動を付けたまま、ずらす量だけ足して書き戻す)
+    std::string drag_base_rx_text, drag_base_ry_text;
     RenderedObject live;       // 表示中の値 (ドラッグ中はこちらを描く)
     bool has_live = false;
     std::chrono::steady_clock::time_point last_live_commit{};
 
     std::wstring last_commit;
     bool initialized = false;
+    int shown_frame = -1;  // 表示中のフレーム (シーン基準)
 };
 EditorState g_ed;
 
@@ -538,18 +598,23 @@ bool ensure_view_device() {
     return true;
 }
 
-// 表示する値: ドラッグ中は手元の値、それ以外はフィルタが最後に描いた値
+// 本体の現在のフレーム (タイムラインのカーソル。シーン基準)。取れなければ -1
+int cursor_frame() {
+    if (!g_edit || !g_edit->get_edit_info) return -1;
+    EDIT_INFO info{};
+    g_edit->get_edit_info(&info, static_cast<int>(sizeof(info)));
+    return info.frame;
+}
+
+// 表示する値: ドラッグ中は手元の値、それ以外はフィルタが現在のフレームで描いた値
 bool current_object(RenderedObject& out) {
     if (g_ed.has_live) {
         out = g_ed.live;
         return true;
     }
     if (!g_ed.focus || !g_ed.focus_is_ours) return false;
-    const std::lock_guard lock(g_registry_mutex);
-    const auto it = g_registry.find(g_ed.focus);
-    if (it == g_registry.end()) return false;
-    out = it->second;
-    return true;
+    g_ed.shown_frame = cursor_frame();
+    return find_frame(g_ed.focus, g_ed.shown_frame, out);
 }
 
 void refresh_focus();
@@ -591,26 +656,46 @@ void render_view() {
     g_ed.swap_chain->Present(1, 0);
 }
 
-// call_edit_section で書き戻す (Undo できる)。live: ドラッグ中の途中経過
-void commit(const RenderedObject& r, bool live) {
+// call_edit_section で書き戻す (Undo できる)。live: ドラッグ中の途中経過。
+// 回転はドラッグ開始時の設定値の文字列に「回した量」を足して書く。移動 (中間点・直線移動など) を付けていても、
+// 移動はそのまま全体がずれる (12/07 ゆむさん報告: 一定の値で上書きして移動が消えていた)
+void commit(const RenderedObject& r, bool live, bool write_rotation) {
     if (!g_edit || !g_ed.focus) return;
     struct Param {
         OBJECT_HANDLE object = nullptr;
         RenderedObject r;
-        bool ok_effect = false, ok_rx = false, ok_ry = false, ok_view = false;
+        bool write_rotation = false;
+        double drx = 0.0, dry = 0.0;
+        std::string base_rx, base_ry;
+        bool ok_effect = false, ok_rx = true, ok_ry = true, ok_view = false;
     } p;
     p.object = g_ed.focus;
     p.r = r;
+    p.write_rotation = write_rotation;
+    p.drx = static_cast<double>(r.rx) - static_cast<double>(g_ed.drag_base.rx);
+    p.dry = static_cast<double>(r.ry) - static_cast<double>(g_ed.drag_base.ry);
+    p.base_rx = g_ed.drag_base_rx_text;
+    p.base_ry = g_ed.drag_base_ry_text;
     const bool called = g_edit->call_edit_section_param(&p, [](void* param, EDIT_SECTION* edit) {
         auto& q = *static_cast<Param*>(param);
         EFFECT_HANDLE effect = edit->find_effect ? edit->find_effect(q.object, kFilterName) : nullptr;
         q.ok_effect = effect != nullptr;
         if (!effect) return;
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "%.2f", static_cast<double>(q.r.rx));
-        q.ok_rx = edit->set_effect_item_value(effect, kItemRotX, buf);
-        std::snprintf(buf, sizeof(buf), "%.2f", static_cast<double>(q.r.ry));
-        q.ok_ry = edit->set_effect_item_value(effect, kItemRotY, buf);
+        if (q.write_rotation) {
+            const auto write = [&](LPCWSTR item, const std::string& base, double delta) {
+                if (std::abs(delta) < 1e-6) return true;
+                // 開始時の文字列が取れていなければ、今の値を読み直す
+                std::string text = base;
+                if (text.empty() && edit->get_effect_item_value) {
+                    const char* now = edit->get_effect_item_value(effect, item);
+                    if (now) text = now;
+                }
+                const auto shifted = offset_track_value(text, delta, 2, -3600.0, 3600.0);
+                return shifted && edit->set_effect_item_value(effect, item, shifted->c_str());
+            };
+            q.ok_rx = write(kItemRotX, q.base_rx, q.drx);
+            q.ok_ry = write(kItemRotY, q.base_ry, q.dry);
+        }
         ViewData v = q.r.view;
         q.ok_view = edit->set_effect_data_value(effect, kItemView, &v, static_cast<int>(sizeof(v)));
     });
@@ -621,6 +706,27 @@ void commit(const RenderedObject& r, bool live) {
                         p.ok_effect ? 1 : 0, p.ok_rx ? 1 : 0, p.ok_ry ? 1 : 0, p.ok_view ? 1 : 0));
     }
     set_status();
+}
+
+// ドラッグ開始時の X軸回転・Y軸回転 の設定値の文字列を読む
+void read_rotation_texts() {
+    g_ed.drag_base_rx_text.clear();
+    g_ed.drag_base_ry_text.clear();
+    if (!g_edit || !g_edit->call_read_section_param || !g_ed.focus) return;
+    struct Param {
+        OBJECT_HANDLE object = nullptr;
+        std::string rx, ry;
+    } p;
+    p.object = g_ed.focus;
+    g_edit->call_read_section_param(&p, [](void* param, EDIT_SECTION* edit) {
+        auto& q = *static_cast<Param*>(param);
+        EFFECT_HANDLE effect = edit->find_effect ? edit->find_effect(q.object, kFilterName) : nullptr;
+        if (!effect || !edit->get_effect_item_value) return;
+        if (const char* v = edit->get_effect_item_value(effect, kItemRotX)) q.rx = v;
+        if (const char* v = edit->get_effect_item_value(effect, kItemRotY)) q.ry = v;
+    });
+    g_ed.drag_base_rx_text = p.rx;
+    g_ed.drag_base_ry_text = p.ry;
 }
 
 // 選択中のオブジェクトを調べ直す
@@ -640,6 +746,14 @@ void refresh_focus() {
     g_ed.focus = p.focus;
     g_ed.focus_is_ours = p.ours;
     if (g_edit->get_edit_state) g_ed.edit_state = g_edit->get_edit_state();
+    // 再生中はタイマーで現在のフレームを見て、変わったら描き直す
+    if (g_ed.window) {
+        if (g_ed.edit_state == EDIT_HANDLE::EDIT_STATE_PLAY) {
+            SetTimer(g_ed.window, kPlayTimer, kPlayTimerMs, nullptr);
+        } else {
+            KillTimer(g_ed.window, kPlayTimer);
+        }
+    }
     set_status();
     if (g_ed.view) InvalidateRect(g_ed.view, nullptr, FALSE);
 }
@@ -652,7 +766,7 @@ void reset_view() {
     g_ed.live = r;
     g_ed.has_live = true;
     render_view();
-    commit(r, false);
+    commit(r, false, false);
 }
 
 void begin_drag(EditorState::Drag kind, LPARAM lparam) {
@@ -668,6 +782,7 @@ void begin_drag(EditorState::Drag kind, LPARAM lparam) {
     g_ed.drag_base = r;
     g_ed.live = r;
     g_ed.has_live = true;
+    if (kind == EditorState::Drag::Rotate) read_rotation_texts();
     SetCapture(g_ed.view);
 }
 
@@ -688,15 +803,16 @@ void update_drag(LPARAM lparam) {
     const auto now = std::chrono::steady_clock::now();
     if (Button_GetCheck(g_ed.live_check) == BST_CHECKED && now - g_ed.last_live_commit > std::chrono::milliseconds(100)) {
         g_ed.last_live_commit = now;
-        commit(g_ed.live, true);
+        commit(g_ed.live, true, g_ed.drag == EditorState::Drag::Rotate);
     }
 }
 
 void end_drag() {
     if (g_ed.drag == EditorState::Drag::None) return;
+    const bool rotate = g_ed.drag == EditorState::Drag::Rotate;
     g_ed.drag = EditorState::Drag::None;
     ReleaseCapture();
-    commit(g_ed.live, false);
+    commit(g_ed.live, false, rotate);
     // 書き戻した値はフィルタが描き直したときにレジストリへ戻る。それまでは手元の値を見せ続ける
 }
 
@@ -738,7 +854,7 @@ LRESULT CALLBACK view_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             g_ed.live = r;
             g_ed.has_live = true;
             render_view();
-            commit(r, false);
+            commit(r, false, false);
             return 0;
         }
     }
@@ -785,11 +901,20 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
                 type == static_cast<int>(EVENT_TYPE::CHANGE_EDIT_STATE) ||
                 type == static_cast<int>(EVENT_TYPE::UPDATE_OBJECT)) {
                 refresh_focus();
+            } else if (type == static_cast<int>(EVENT_TYPE::CHANGE_EDIT_FRAME)) {
+                // カーソルが動いた: そのフレームの内容を表示する
+                if (g_ed.drag == EditorState::Drag::None) g_ed.has_live = false;
+                if (g_ed.view) InvalidateRect(g_ed.view, nullptr, FALSE);
             } else {
                 set_status();
             }
             return 0;
         }
+        case WM_TIMER:
+            if (wparam == kPlayTimer && g_ed.view && cursor_frame() != g_ed.shown_frame) {
+                InvalidateRect(g_ed.view, nullptr, FALSE);
+            }
+            return 0;
         case WM_APP_RENDERED:
             // フィルタが描き直した: ドラッグしていなければ、レジストリの値 (= 書き戻した結果) を表示する
             if (g_ed.drag == EditorState::Drag::None) g_ed.has_live = false;
@@ -833,7 +958,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.2.0 (PhaseB3: multiple borders)",
+    L"text3d_b v0.2.1 (PhaseB3: multiple borders, editor fixes)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }
