@@ -1,0 +1,141 @@
+#pragma once
+// B方式 (自前 D3D11 描画) の検証用レンダラ
+//
+// 本体の object 画像 (get_image_texture2d) から ID3D11Device を取り、自前の MSAA + 深度バッファに
+// メッシュを描いてから、object 画像へ書き戻す。手順は SDK サンプル MediaObject.cpp の case 3 を拡張したもの。
+//
+// 本体のデバイスコンテキストの状態 (シェーダ・レンダーターゲット・ビューポートなど) は描画の前後で退避・復元する。
+//   - Swap   : ID3D11DeviceContext1::SwapDeviceContextState で丸ごと入れ替える (既定)
+//   - Manual : このレンダラが触るスロットだけを Get して Set し直す (Swap が使えない環境の予備)
+// どちらでも、描画の前後で主要な状態を比べて「本体の状態が変わっていないか」を報告する (検証 #9)。
+#include <d3d11_1.h>
+#include <wrl/client.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "text3d/camera.hpp"
+#include "text3d/mesh.hpp"
+
+namespace text3d::win {
+
+// GPU に渡す頂点。face = FaceGroup | (段番号 << 8)
+struct GpuVertex {
+    float px, py, pz;
+    float nx, ny, nz;
+    std::uint32_t face;
+};
+
+std::vector<GpuVertex> to_gpu_vertices(const TriangleList& tris);
+// 四角形リスト (core の make_uv_sphere など) を三角形 2 枚ずつに分けて変換する。頂点順の規約は保つ
+std::vector<GpuVertex> quads_to_gpu_vertices(const QuadList& quads);
+
+enum class StateGuard : int { Swap = 0, Manual = 1 };
+
+struct Material {
+    float base[3] = {1.0f, 1.0f, 1.0f};  // 拡散色 (リニア)。金属では使わない
+    float f0[3] = {0.04f, 0.04f, 0.04f};  // 正面の反射率 (リニア)
+    float metallic = 0.0f;
+    float roughness = 0.3f;
+};
+
+struct DrawItem {
+    const std::vector<GpuVertex>* vertices = nullptr;  // 内容が変わったら version を変える
+    std::uint64_t version = 0;                         // 頂点バッファを作り直すかどうかの判断に使う
+    const void* cache_key = nullptr;                   // 頂点バッファのキャッシュの持ち主 (インスタンスなど)
+    Mat4 world;
+};
+
+struct FrameParams {
+    Mat4 view_proj;
+    Vec3 eye;
+    Material material;
+    float exposure = 1.0f;
+    float env_rotation_deg = 0.0f;
+    float env_intensity = 1.0f;
+    float key_light = 1.0f;
+    int view_mode = 0;  // 0 質感, 1 法線, 2 面の種類
+    bool culling = true;
+    bool tonemap = true;
+    float output_gamma = 1.0f / 2.2f;
+    int msaa = 4;  // 1/2/4/8。使えない値は下げる
+    StateGuard guard = StateGuard::Swap;
+    bool measure_gpu = false;  // GPU の完了を待って時間を測る (重くなる)
+};
+
+struct RenderReport {
+    bool ok = false;
+    std::wstring error;
+    int msaa_used = 0;
+    StateGuard guard_used = StateGuard::Swap;
+    bool state_unchanged = true;
+    std::wstring state_diff;  // 変わっていた状態の名前 (空なら変化なし)
+    double gpu_ms = -1.0;     // measure_gpu のときだけ。測れなければ -1
+    std::size_t triangles = 0;
+    // 初回・変化時のログ用
+    D3D11_TEXTURE2D_DESC target_desc{};
+    bool resources_recreated = false;
+    double shader_compile_ms = -1.0;  // 今回コンパイルした場合だけ
+};
+
+class Renderer {
+public:
+    // target: 本体の object 画像 (書き込み先)。サイズはそのまま描画の解像度になる
+    bool render(ID3D11Texture2D* target, const std::vector<DrawItem>& items, const FrameParams& params,
+                RenderReport& report);
+
+    // デバイスの情報 (ログ用)。render() の後に有効
+    std::wstring device_summary() const { return device_summary_; }
+
+    void forget(const void* cache_key);  // インスタンスの破棄時に頂点バッファを捨てる
+    void reset();
+
+private:
+    struct MeshBuffer {
+        const void* key = nullptr;
+        std::uint64_t version = 0;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> vb;
+        UINT count = 0;
+    };
+
+    bool ensure_device(ID3D11Device* device, RenderReport& report);
+    bool ensure_targets(UINT width, UINT height, int msaa, RenderReport& report);
+    ID3D11Buffer* vertex_buffer(const DrawItem& item, RenderReport& report);
+    bool draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, const std::vector<DrawItem>& items,
+                    const FrameParams& params, RenderReport& report);
+
+    Microsoft::WRL::ComPtr<ID3D11Device> device_;
+    Microsoft::WRL::ComPtr<ID3DDeviceContextState> state_;  // Swap 用の自前の状態
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> scene_vs_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> scene_ps_;
+    Microsoft::WRL::ComPtr<ID3D11InputLayout> layout_;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> post_vs_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> post_ps_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> scene_cb_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> post_cb_;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> rs_cull_;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> rs_nocull_;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> rs_post_;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> ds_test_;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> ds_off_;
+    Microsoft::WRL::ComPtr<ID3D11Query> q_disjoint_;
+    Microsoft::WRL::ComPtr<ID3D11Query> q_begin_;
+    Microsoft::WRL::ComPtr<ID3D11Query> q_end_;
+
+    // サイズ依存
+    UINT width_ = 0, height_ = 0;
+    int msaa_ = 0;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> color_ms_;  // msaa > 1 のときだけ
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> color_ms_rtv_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> depth_;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilView> dsv_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> resolved_;  // R16G16B16A16_FLOAT
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> resolved_rtv_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> resolved_srv_;
+
+    std::vector<MeshBuffer> meshes_;
+    std::wstring device_summary_;
+};
+
+}  // namespace text3d::win

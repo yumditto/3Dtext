@@ -51,6 +51,18 @@ jobs:
         run: cmake --build build --config Release
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
+      - name: B方式検証のシェーダを fxc でコンパイルできるか確かめる
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $fxc) { Write-Error "fxc.exe が見つかりません"; exit 1 }
+          Write-Host "fxc: $($fxc.FullName)"
+          foreach ($s in @("scene", "post")) {
+            foreach ($e in @(@("vsmain", "vs_5_0"), @("psmain", "ps_5_0"))) {
+              & $fxc.FullName /nologo /O3 /E $e[0] /T $e[1] /Fo "$env:RUNNER_TEMP\$s.$($e[0]).cso" "plugin/bspike/shaders/$s.hlsl"
+              if ($LASTEXITCODE -ne 0) { exit 1 }
+            }
+          }
       - name: 3Dテキストプラグインを成果物として保存
         uses: actions/upload-artifact@v4
         with:
@@ -63,5 +75,12 @@ jobs:
         with:
           name: text3d_spike-auf2
           path: build/plugin/spike/Release/text3d_spike.auf2
+          if-no-files-found: error
+          retention-days: 30
+      - name: B方式検証用プラグインを成果物として保存
+        uses: actions/upload-artifact@v4
+        with:
+          name: text3d_bspike-auf2
+          path: build/plugin/bspike/Release/text3d_bspike.auf2
           if-no-files-found: error
           retention-days: 30

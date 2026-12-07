@@ -22,4 +22,5 @@ function(text3d_add_auf2 target)
 endfunction()
 
 add_subdirectory(spike)
+add_subdirectory(bspike)
 add_subdirectory(text3d)

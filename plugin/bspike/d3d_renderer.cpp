@@ -1,0 +1,620 @@
+#include "d3d_renderer.hpp"
+
+#include <d3dcompiler.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <iterator>
+
+#include "bspike_shaders.hpp"
+
+using Microsoft::WRL::ComPtr;
+
+namespace text3d::win {
+
+namespace {
+
+constexpr DXGI_FORMAT kColorFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+constexpr DXGI_FORMAT kDepthFormat = DXGI_FORMAT_D32_FLOAT;
+constexpr UINT kMaxSize = 16384;  // D3D11 のテクスチャの上限
+
+// HLSL の cbuffer Scene と同じ並び (16 バイト境界)
+struct SceneConstants {
+    float world_view_proj[16];
+    float world[16];
+    float eye[3];
+    float exposure;
+    float base[3];
+    float metallic;
+    float f0[3];
+    float roughness;
+    float env_rotation;
+    float env_intensity;
+    std::uint32_t view_mode;
+    float key_light;
+};
+static_assert(sizeof(SceneConstants) == 192);
+
+struct PostConstants {
+    std::uint32_t tonemap;
+    float gamma;
+    float pad[2];
+};
+static_assert(sizeof(PostConstants) == 16);
+
+void copy_matrix(float (&dst)[16], const Mat4& m) {
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) dst[i * 4 + j] = m.m[i][j];
+    }
+}
+
+std::wstring hr_text(const wchar_t* what, HRESULT hr) {
+    wchar_t buf[160];
+    std::swprintf(buf, std::size(buf), L"%ls (hr=0x%08lX)", what, static_cast<unsigned long>(hr));
+    return buf;
+}
+
+std::wstring to_wide(const char* s, size_t n) {
+    std::wstring w;
+    for (size_t i = 0; i < n && s[i]; ++i) w.push_back(static_cast<wchar_t>(static_cast<unsigned char>(s[i])));
+    return w;
+}
+
+bool compile(const char* src, size_t len, const char* entry, const char* target, ComPtr<ID3DBlob>& out,
+             std::wstring& error) {
+    ComPtr<ID3DBlob> err;
+    const HRESULT hr = D3DCompile(src, len, "text3d_bspike", nullptr, nullptr, entry, target,
+                                  D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &out, &err);
+    if (FAILED(hr)) {
+        error = hr_text(L"シェーダのコンパイルに失敗", hr);
+        if (err) error += L": " + to_wide(static_cast<const char*>(err->GetBufferPointer()), err->GetBufferSize());
+        return false;
+    }
+    return true;
+}
+
+// 描画の前後で比べる、本体側の主要な状態 (検証 #9)。ポインタの一致だけを見る
+struct StateSnapshot {
+    ComPtr<ID3D11RenderTargetView> rtv[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    ComPtr<ID3D11DepthStencilView> dsv;
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11GeometryShader> gs;
+    ComPtr<ID3D11InputLayout> layout;
+    D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    ComPtr<ID3D11Buffer> vb0;
+    UINT vb0_stride = 0, vb0_offset = 0;
+    ComPtr<ID3D11Buffer> vs_cb0, ps_cb0;
+    ComPtr<ID3D11ShaderResourceView> ps_srv0;
+    ComPtr<ID3D11SamplerState> ps_sampler0;
+    ComPtr<ID3D11RasterizerState> rs;
+    UINT viewport_count = 0;
+    D3D11_VIEWPORT viewport0{};
+    ComPtr<ID3D11BlendState> blend;
+    float blend_factor[4] = {};
+    UINT sample_mask = 0;
+    ComPtr<ID3D11DepthStencilState> dss;
+    UINT stencil_ref = 0;
+
+    void capture(ID3D11DeviceContext* ctx) {
+        ID3D11RenderTargetView* r[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+        ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, r, &dsv);
+        for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) rtv[i].Attach(r[i]);
+        ctx->VSGetShader(&vs, nullptr, nullptr);
+        ctx->PSGetShader(&ps, nullptr, nullptr);
+        ctx->GSGetShader(&gs, nullptr, nullptr);
+        ctx->IAGetInputLayout(&layout);
+        ctx->IAGetPrimitiveTopology(&topology);
+        ctx->IAGetVertexBuffers(0, 1, &vb0, &vb0_stride, &vb0_offset);
+        ctx->VSGetConstantBuffers(0, 1, &vs_cb0);
+        ctx->PSGetConstantBuffers(0, 1, &ps_cb0);
+        ctx->PSGetShaderResources(0, 1, &ps_srv0);
+        ctx->PSGetSamplers(0, 1, &ps_sampler0);
+        ctx->RSGetState(&rs);
+        viewport_count = 1;
+        ctx->RSGetViewports(&viewport_count, &viewport0);
+        ctx->OMGetBlendState(&blend, blend_factor, &sample_mask);
+        ctx->OMGetDepthStencilState(&dss, &stencil_ref);
+    }
+
+    // 違っていた項目の名前を並べる (空なら一致)
+    std::wstring diff(const StateSnapshot& o) const {
+        std::wstring d;
+        auto add = [&d](bool same, const wchar_t* name) {
+            if (same) return;
+            if (!d.empty()) d += L",";
+            d += name;
+        };
+        for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) add(rtv[i] == o.rtv[i], L"RTV");
+        add(dsv == o.dsv, L"DSV");
+        add(vs == o.vs, L"VS");
+        add(ps == o.ps, L"PS");
+        add(gs == o.gs, L"GS");
+        add(layout == o.layout, L"InputLayout");
+        add(topology == o.topology, L"Topology");
+        add(vb0 == o.vb0 && vb0_stride == o.vb0_stride && vb0_offset == o.vb0_offset, L"VB0");
+        add(vs_cb0 == o.vs_cb0, L"VS_CB0");
+        add(ps_cb0 == o.ps_cb0, L"PS_CB0");
+        add(ps_srv0 == o.ps_srv0, L"PS_SRV0");
+        add(ps_sampler0 == o.ps_sampler0, L"PS_Sampler0");
+        add(rs == o.rs, L"Rasterizer");
+        add(viewport_count == o.viewport_count && viewport0.TopLeftX == o.viewport0.TopLeftX &&
+                viewport0.TopLeftY == o.viewport0.TopLeftY && viewport0.Width == o.viewport0.Width &&
+                viewport0.Height == o.viewport0.Height && viewport0.MinDepth == o.viewport0.MinDepth &&
+                viewport0.MaxDepth == o.viewport0.MaxDepth,
+            L"Viewport");
+        add(blend == o.blend && std::equal(std::begin(blend_factor), std::end(blend_factor), std::begin(o.blend_factor)) &&
+                sample_mask == o.sample_mask,
+            L"Blend");
+        add(dss == o.dss && stencil_ref == o.stencil_ref, L"DepthStencil");
+        // 同じ名前が複数回入らないよう RTV はまとめる
+        const std::wstring rtv_twice = L"RTV,RTV";
+        for (size_t p; (p = d.find(rtv_twice)) != std::wstring::npos;) d.erase(p, 4);
+        return d;
+    }
+};
+
+// Manual 方式: このレンダラが触るスロットをすべて退避し、デストラクタで戻す
+class ManualStateBackup {
+public:
+    explicit ManualStateBackup(ID3D11DeviceContext* ctx) : ctx_(ctx) {
+        snap_.capture(ctx);
+        ctx->HSGetShader(&hs_, nullptr, nullptr);
+        ctx->DSGetShader(&ds_, nullptr, nullptr);
+        ctx->IAGetIndexBuffer(&ib_, &ib_format_, &ib_offset_);
+        scissor_count_ = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        ctx->RSGetScissorRects(&scissor_count_, scissors_);
+        viewport_count_ = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        ctx->RSGetViewports(&viewport_count_, viewports_);
+    }
+    ~ManualStateBackup() {
+        ID3D11RenderTargetView* r[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+        for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) r[i] = snap_.rtv[i].Get();
+        ctx_->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, r, snap_.dsv.Get());
+        ctx_->VSSetShader(snap_.vs.Get(), nullptr, 0);
+        ctx_->PSSetShader(snap_.ps.Get(), nullptr, 0);
+        ctx_->GSSetShader(snap_.gs.Get(), nullptr, 0);
+        ctx_->HSSetShader(hs_.Get(), nullptr, 0);
+        ctx_->DSSetShader(ds_.Get(), nullptr, 0);
+        ctx_->IASetInputLayout(snap_.layout.Get());
+        ctx_->IASetPrimitiveTopology(snap_.topology);
+        ID3D11Buffer* vb = snap_.vb0.Get();
+        ctx_->IASetVertexBuffers(0, 1, &vb, &snap_.vb0_stride, &snap_.vb0_offset);
+        ctx_->IASetIndexBuffer(ib_.Get(), ib_format_, ib_offset_);
+        ID3D11Buffer* cb = snap_.vs_cb0.Get();
+        ctx_->VSSetConstantBuffers(0, 1, &cb);
+        cb = snap_.ps_cb0.Get();
+        ctx_->PSSetConstantBuffers(0, 1, &cb);
+        ID3D11ShaderResourceView* srv = snap_.ps_srv0.Get();
+        ctx_->PSSetShaderResources(0, 1, &srv);
+        ID3D11SamplerState* smp = snap_.ps_sampler0.Get();
+        ctx_->PSSetSamplers(0, 1, &smp);
+        ctx_->RSSetState(snap_.rs.Get());
+        ctx_->RSSetViewports(viewport_count_, viewports_);
+        ctx_->RSSetScissorRects(scissor_count_, scissors_);
+        ctx_->OMSetBlendState(snap_.blend.Get(), snap_.blend_factor, snap_.sample_mask);
+        ctx_->OMSetDepthStencilState(snap_.dss.Get(), snap_.stencil_ref);
+    }
+    ManualStateBackup(const ManualStateBackup&) = delete;
+    ManualStateBackup& operator=(const ManualStateBackup&) = delete;
+
+private:
+    ID3D11DeviceContext* ctx_;
+    StateSnapshot snap_;
+    ComPtr<ID3D11HullShader> hs_;
+    ComPtr<ID3D11DomainShader> ds_;
+    ComPtr<ID3D11Buffer> ib_;
+    DXGI_FORMAT ib_format_ = DXGI_FORMAT_UNKNOWN;
+    UINT ib_offset_ = 0;
+    UINT scissor_count_ = 0;
+    D3D11_RECT scissors_[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+    UINT viewport_count_ = 0;
+    D3D11_VIEWPORT viewports_[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+};
+
+std::uint32_t pack_face(FaceId f) {
+    return static_cast<std::uint32_t>(f.group) | (static_cast<std::uint32_t>(f.segment) << 8);
+}
+
+GpuVertex to_gpu(const MeshVertex& v) {
+    return {v.pos.x, v.pos.y, v.pos.z, v.normal.x, v.normal.y, v.normal.z, pack_face(v.face)};
+}
+
+}  // namespace
+
+std::vector<GpuVertex> to_gpu_vertices(const TriangleList& tris) {
+    std::vector<GpuVertex> out;
+    out.reserve(tris.size());
+    for (const MeshVertex& v : tris) out.push_back(to_gpu(v));
+    return out;
+}
+
+std::vector<GpuVertex> quads_to_gpu_vertices(const QuadList& quads) {
+    std::vector<GpuVertex> out;
+    out.reserve(quads.size() / 4 * 6);
+    for (size_t i = 0; i + 3 < quads.size(); i += 4) {
+        for (size_t k : {0u, 1u, 2u, 0u, 2u, 3u}) out.push_back(to_gpu(quads[i + k]));
+    }
+    return out;
+}
+
+void Renderer::reset() { *this = Renderer{}; }
+
+void Renderer::forget(const void* cache_key) {
+    std::erase_if(meshes_, [cache_key](const MeshBuffer& m) { return m.key == cache_key; });
+}
+
+bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
+    if (device_.Get() == device && scene_ps_) return true;
+    reset();
+    device_ = device;
+    report.resources_recreated = true;
+
+    {
+        wchar_t buf[256];
+        std::swprintf(buf, std::size(buf), L"device=%p feature_level=0x%X creation_flags=0x%X", static_cast<void*>(device),
+                      static_cast<unsigned>(device->GetFeatureLevel()), device->GetCreationFlags());
+        device_summary_ = buf;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    ComPtr<ID3DBlob> vs, ps, post_vs, post_ps;
+    const char* scene = shaders::k_scene;
+    const char* post = shaders::k_post;
+    if (!compile(scene, sizeof(shaders::k_scene) - 1, "vsmain", "vs_5_0", vs, report.error) ||
+        !compile(scene, sizeof(shaders::k_scene) - 1, "psmain", "ps_5_0", ps, report.error) ||
+        !compile(post, sizeof(shaders::k_post) - 1, "vsmain", "vs_5_0", post_vs, report.error) ||
+        !compile(post, sizeof(shaders::k_post) - 1, "psmain", "ps_5_0", post_ps, report.error)) {
+        return false;
+    }
+    report.shader_compile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    HRESULT hr = device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &scene_vs_);
+    if (SUCCEEDED(hr)) hr = device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &scene_ps_);
+    if (SUCCEEDED(hr))
+        hr = device->CreateVertexShader(post_vs->GetBufferPointer(), post_vs->GetBufferSize(), nullptr, &post_vs_);
+    if (SUCCEEDED(hr))
+        hr = device->CreatePixelShader(post_ps->GetBufferPointer(), post_ps->GetBufferSize(), nullptr, &post_ps_);
+    if (FAILED(hr)) {
+        report.error = hr_text(L"シェーダの作成に失敗", hr);
+        return false;
+    }
+
+    const D3D11_INPUT_ELEMENT_DESC elements[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"FACEID", 0, DXGI_FORMAT_R32_UINT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+    static_assert(sizeof(GpuVertex) == 28);
+    hr = device->CreateInputLayout(elements, static_cast<UINT>(std::size(elements)), vs->GetBufferPointer(),
+                                   vs->GetBufferSize(), &layout_);
+    if (FAILED(hr)) {
+        report.error = hr_text(L"InputLayout の作成に失敗", hr);
+        return false;
+    }
+
+    D3D11_BUFFER_DESC cb{};
+    cb.Usage = D3D11_USAGE_DYNAMIC;
+    cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cb.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    cb.ByteWidth = sizeof(SceneConstants);
+    hr = device->CreateBuffer(&cb, nullptr, &scene_cb_);
+    cb.ByteWidth = sizeof(PostConstants);
+    if (SUCCEEDED(hr)) hr = device->CreateBuffer(&cb, nullptr, &post_cb_);
+
+    D3D11_RASTERIZER_DESC rs{};
+    rs.FillMode = D3D11_FILL_SOLID;
+    rs.CullMode = D3D11_CULL_BACK;
+    rs.FrontCounterClockwise = FALSE;  // 画面で時計回りが表 (core の頂点順の規約、tests/test_camera.cpp)
+    rs.DepthClipEnable = TRUE;
+    rs.MultisampleEnable = TRUE;
+    if (SUCCEEDED(hr)) hr = device->CreateRasterizerState(&rs, &rs_cull_);
+    rs.CullMode = D3D11_CULL_NONE;
+    if (SUCCEEDED(hr)) hr = device->CreateRasterizerState(&rs, &rs_nocull_);
+    rs.MultisampleEnable = FALSE;
+    if (SUCCEEDED(hr)) hr = device->CreateRasterizerState(&rs, &rs_post_);
+
+    D3D11_DEPTH_STENCIL_DESC ds{};
+    ds.DepthEnable = TRUE;
+    ds.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    ds.DepthFunc = D3D11_COMPARISON_LESS;
+    if (SUCCEEDED(hr)) hr = device->CreateDepthStencilState(&ds, &ds_test_);
+    ds.DepthEnable = FALSE;
+    ds.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    if (SUCCEEDED(hr)) hr = device->CreateDepthStencilState(&ds, &ds_off_);
+
+    D3D11_QUERY_DESC q{};
+    q.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+    if (SUCCEEDED(hr)) hr = device->CreateQuery(&q, &q_disjoint_);
+    q.Query = D3D11_QUERY_TIMESTAMP;
+    if (SUCCEEDED(hr)) hr = device->CreateQuery(&q, &q_begin_);
+    if (SUCCEEDED(hr)) hr = device->CreateQuery(&q, &q_end_);
+    if (FAILED(hr)) {
+        report.error = hr_text(L"描画ステートの作成に失敗", hr);
+        return false;
+    }
+
+    // Swap 方式用の自前の状態。本体のデバイスが SINGLETHREADED で作られていれば合わせる
+    ComPtr<ID3D11Device1> device1;
+    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&device1)))) {
+        const D3D_FEATURE_LEVEL level = device->GetFeatureLevel();
+        const UINT flags = (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)
+                               ? D3D11_1_CREATE_DEVICE_CONTEXT_STATE_SINGLETHREADED
+                               : 0;
+        hr = device1->CreateDeviceContextState(flags, &level, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device), nullptr,
+                                               &state_);
+        if (FAILED(hr)) device_summary_ += L" " + hr_text(L"CreateDeviceContextState 失敗", hr);
+    } else {
+        device_summary_ += L" ID3D11Device1 なし";
+    }
+    return true;
+}
+
+bool Renderer::ensure_targets(UINT width, UINT height, int msaa, RenderReport& report) {
+    // 使える MSAA の数まで下げる
+    int samples = 1;
+    for (int s : {8, 4, 2}) {
+        if (s > msaa) continue;
+        UINT quality = 0;
+        if (SUCCEEDED(device_->CheckMultisampleQualityLevels(kColorFormat, static_cast<UINT>(s), &quality)) && quality > 0 &&
+            SUCCEEDED(device_->CheckMultisampleQualityLevels(kDepthFormat, static_cast<UINT>(s), &quality)) && quality > 0) {
+            samples = s;
+            break;
+        }
+    }
+    report.msaa_used = samples;
+    if (width == width_ && height == height_ && samples == msaa_ && resolved_) return true;
+
+    color_ms_.Reset();
+    color_ms_rtv_.Reset();
+    depth_.Reset();
+    dsv_.Reset();
+    resolved_.Reset();
+    resolved_rtv_.Reset();
+    resolved_srv_.Reset();
+    width_ = height_ = 0;
+    msaa_ = 0;
+    report.resources_recreated = true;
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = width;
+    td.Height = height;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = kColorFormat;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    HRESULT hr = device_->CreateTexture2D(&td, nullptr, &resolved_);
+    if (SUCCEEDED(hr)) hr = device_->CreateRenderTargetView(resolved_.Get(), nullptr, &resolved_rtv_);
+    if (SUCCEEDED(hr)) hr = device_->CreateShaderResourceView(resolved_.Get(), nullptr, &resolved_srv_);
+    if (SUCCEEDED(hr) && samples > 1) {
+        td.SampleDesc.Count = static_cast<UINT>(samples);
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        hr = device_->CreateTexture2D(&td, nullptr, &color_ms_);
+        if (SUCCEEDED(hr)) hr = device_->CreateRenderTargetView(color_ms_.Get(), nullptr, &color_ms_rtv_);
+    }
+    td.Format = kDepthFormat;
+    td.SampleDesc.Count = static_cast<UINT>(samples);
+    td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    if (SUCCEEDED(hr)) hr = device_->CreateTexture2D(&td, nullptr, &depth_);
+    if (SUCCEEDED(hr)) hr = device_->CreateDepthStencilView(depth_.Get(), nullptr, &dsv_);
+    if (FAILED(hr)) {
+        report.error = hr_text(L"描画用テクスチャの作成に失敗", hr);
+        resolved_.Reset();
+        return false;
+    }
+    width_ = width;
+    height_ = height;
+    msaa_ = samples;
+    return true;
+}
+
+ID3D11Buffer* Renderer::vertex_buffer(const DrawItem& item, RenderReport& report) {
+    auto it = std::find_if(meshes_.begin(), meshes_.end(), [&](const MeshBuffer& m) { return m.key == item.cache_key; });
+    if (it == meshes_.end()) {
+        meshes_.push_back({item.cache_key, 0, nullptr, 0});
+        it = std::prev(meshes_.end());
+    } else if (it->vb && it->version == item.version) {
+        return it->vb.Get();
+    }
+    it->vb.Reset();
+    it->count = 0;
+    it->version = item.version;
+    if (item.vertices->empty()) return nullptr;
+
+    D3D11_BUFFER_DESC bd{};
+    bd.Usage = D3D11_USAGE_IMMUTABLE;
+    bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    bd.ByteWidth = static_cast<UINT>(item.vertices->size() * sizeof(GpuVertex));
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = item.vertices->data();
+    const HRESULT hr = device_->CreateBuffer(&bd, &init, &it->vb);
+    if (FAILED(hr)) {
+        report.error = hr_text(L"頂点バッファの作成に失敗", hr);
+        return nullptr;
+    }
+    it->count = static_cast<UINT>(item.vertices->size());
+    return it->vb.Get();
+}
+
+bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, const std::vector<DrawItem>& items,
+                          const FrameParams& params, RenderReport& report) {
+    // 書き込み先 (本体の object 画像) の RTV。SDK サンプル case 3 と同じく、画像の Format のまま作る
+    D3D11_RENDER_TARGET_VIEW_DESC rtv_desc{};
+    rtv_desc.Format = report.target_desc.Format;
+    rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    ComPtr<ID3D11RenderTargetView> target_rtv;
+    HRESULT hr = device_->CreateRenderTargetView(target, &rtv_desc, &target_rtv);
+    if (FAILED(hr)) {
+        report.error = hr_text(L"object 画像の RTV を作れません", hr);
+        return false;
+    }
+
+    const bool measure = params.measure_gpu;
+    if (measure) {
+        ctx->Begin(q_disjoint_.Get());
+        ctx->End(q_begin_.Get());
+    }
+
+    // 1. メッシュを MSAA + 深度で描く (HDR, R16G16B16A16_FLOAT)
+    ID3D11RenderTargetView* scene_rtv = msaa_ > 1 ? color_ms_rtv_.Get() : resolved_rtv_.Get();
+    const float clear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    ctx->ClearRenderTargetView(scene_rtv, clear);
+    ctx->ClearDepthStencilView(dsv_.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+    ctx->OMSetRenderTargets(1, &scene_rtv, dsv_.Get());
+    ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+    ctx->OMSetDepthStencilState(ds_test_.Get(), 0);
+    const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f};
+    ctx->RSSetViewports(1, &vp);
+    ctx->RSSetState(params.culling ? rs_cull_.Get() : rs_nocull_.Get());
+    ctx->IASetInputLayout(layout_.Get());
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->VSSetShader(scene_vs_.Get(), nullptr, 0);
+    ctx->PSSetShader(scene_ps_.Get(), nullptr, 0);
+    ctx->GSSetShader(nullptr, nullptr, 0);
+    ctx->HSSetShader(nullptr, nullptr, 0);
+    ctx->DSSetShader(nullptr, nullptr, 0);
+    ID3D11Buffer* cb = scene_cb_.Get();
+    ctx->VSSetConstantBuffers(0, 1, &cb);
+    ctx->PSSetConstantBuffers(0, 1, &cb);
+
+    for (const DrawItem& item : items) {
+        if (!item.vertices) continue;
+        ID3D11Buffer* vb = vertex_buffer(item, report);
+        if (!vb) continue;
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->Map(scene_cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) continue;
+        SceneConstants c{};
+        copy_matrix(c.world_view_proj, params.view_proj * item.world);
+        copy_matrix(c.world, item.world);
+        c.eye[0] = params.eye.x;
+        c.eye[1] = params.eye.y;
+        c.eye[2] = params.eye.z;
+        c.exposure = params.exposure;
+        std::copy(std::begin(params.material.base), std::end(params.material.base), c.base);
+        std::copy(std::begin(params.material.f0), std::end(params.material.f0), c.f0);
+        c.metallic = params.material.metallic;
+        c.roughness = params.material.roughness;
+        c.env_rotation = degrees_to_radians(params.env_rotation_deg);
+        c.env_intensity = params.env_intensity;
+        c.view_mode = static_cast<std::uint32_t>(params.view_mode);
+        c.key_light = params.key_light;
+        std::memcpy(mapped.pData, &c, sizeof(c));
+        ctx->Unmap(scene_cb_.Get(), 0);
+
+        const UINT stride = sizeof(GpuVertex), offset = 0;
+        ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+        const UINT count = static_cast<UINT>(item.vertices->size());
+        ctx->Draw(count, 0);
+        report.triangles += count / 3;
+    }
+
+    // 2. MSAA を解決
+    if (msaa_ > 1) ctx->ResolveSubresource(resolved_.Get(), 0, color_ms_.Get(), 0, kColorFormat);
+
+    // 3. トーンマップして object 画像へ書き込む (乗算済みα)
+    ID3D11RenderTargetView* out_rtv = target_rtv.Get();
+    ctx->OMSetRenderTargets(1, &out_rtv, nullptr);
+    ctx->OMSetDepthStencilState(ds_off_.Get(), 0);
+    ctx->RSSetState(rs_post_.Get());
+    ctx->IASetInputLayout(nullptr);
+    ID3D11Buffer* no_vb = nullptr;
+    const UINT zero = 0;
+    ctx->IASetVertexBuffers(0, 1, &no_vb, &zero, &zero);
+    ctx->VSSetShader(post_vs_.Get(), nullptr, 0);
+    ctx->PSSetShader(post_ps_.Get(), nullptr, 0);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (SUCCEEDED(ctx->Map(post_cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        const PostConstants pc{params.tonemap ? 1u : 0u, params.output_gamma, {0.0f, 0.0f}};
+        std::memcpy(mapped.pData, &pc, sizeof(pc));
+        ctx->Unmap(post_cb_.Get(), 0);
+    }
+    cb = post_cb_.Get();
+    ctx->PSSetConstantBuffers(0, 1, &cb);
+    ID3D11ShaderResourceView* srv = resolved_srv_.Get();
+    ctx->PSSetShaderResources(0, 1, &srv);
+    ctx->Draw(3, 0);
+
+    // 自前のリソースを外しておく (本体の画像を参照し続けないため)
+    ID3D11ShaderResourceView* no_srv = nullptr;
+    ctx->PSSetShaderResources(0, 1, &no_srv);
+    ID3D11RenderTargetView* no_rtv = nullptr;
+    ctx->OMSetRenderTargets(1, &no_rtv, nullptr);
+
+    if (measure) {
+        ctx->End(q_end_.Get());
+        ctx->End(q_disjoint_.Get());
+    }
+    return true;
+}
+
+bool Renderer::render(ID3D11Texture2D* target, const std::vector<DrawItem>& items, const FrameParams& params,
+                      RenderReport& report) {
+    report = RenderReport{};
+    if (!target) {
+        report.error = L"get_image_texture2d() が null";
+        return false;
+    }
+    target->GetDesc(&report.target_desc);
+    if (report.target_desc.Width == 0 || report.target_desc.Height == 0 || report.target_desc.Width > kMaxSize ||
+        report.target_desc.Height > kMaxSize) {
+        report.error = L"object 画像の大きさが範囲外";
+        return false;
+    }
+
+    ComPtr<ID3D11Device> device;
+    target->GetDevice(&device);
+    if (!ensure_device(device.Get(), report)) return false;
+    if (!ensure_targets(report.target_desc.Width, report.target_desc.Height, params.msaa, report)) return false;
+
+    ComPtr<ID3D11DeviceContext> ctx;
+    device->GetImmediateContext(&ctx);
+    ComPtr<ID3D11DeviceContext1> ctx1;
+    ctx.As(&ctx1);
+
+    StateSnapshot before;
+    before.capture(ctx.Get());
+
+    bool ok = false;
+    if (params.guard == StateGuard::Swap && ctx1 && state_) {
+        report.guard_used = StateGuard::Swap;
+        ComPtr<ID3DDeviceContextState> host_state;
+        ctx1->SwapDeviceContextState(state_.Get(), &host_state);
+        ok = draw_scene(ctx.Get(), target, items, params, report);
+        ctx->ClearState();  // 自前の状態に本体のリソースを残さない (ClearState は今の=自前の状態だけを消す)
+        ctx1->SwapDeviceContextState(host_state.Get(), nullptr);
+    } else {
+        report.guard_used = StateGuard::Manual;
+        ManualStateBackup backup(ctx.Get());
+        ok = draw_scene(ctx.Get(), target, items, params, report);
+    }
+
+    StateSnapshot after;
+    after.capture(ctx.Get());
+    report.state_diff = before.diff(after);
+    report.state_unchanged = report.state_diff.empty();
+
+    if (ok && params.measure_gpu) {
+        // GPU の完了を待つ (最大 500ms)。検証用なので待つ。本番では次のフレームで読むなど待たない形にする
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint{};
+        const auto start = std::chrono::steady_clock::now();
+        HRESULT hr = S_FALSE;
+        while ((hr = ctx->GetData(q_disjoint_.Get(), &disjoint, sizeof(disjoint), 0)) == S_FALSE) {
+            if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(500)) break;
+            Sleep(0);
+        }
+        UINT64 t0 = 0, t1 = 0;
+        if (hr == S_OK && !disjoint.Disjoint && disjoint.Frequency > 0 &&
+            ctx->GetData(q_begin_.Get(), &t0, sizeof(t0), 0) == S_OK &&
+            ctx->GetData(q_end_.Get(), &t1, sizeof(t1), 0) == S_OK && t1 >= t0) {
+            report.gpu_ms = static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(disjoint.Frequency);
+        }
+    }
+    report.ok = ok;
+    return ok;
+}
+
+}  // namespace text3d::win
