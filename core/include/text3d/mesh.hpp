@@ -1,5 +1,6 @@
 #pragma once
 // 3Dテキスト コア: 描画APIに依存しない頂点・四角形リスト
+#include <cstdint>
 #include <vector>
 
 #include "text3d/math.hpp"
@@ -14,10 +15,26 @@ struct ColorRGBA {
     float a = 1.0f;
 };
 
+// 面の種類。色・マテリアルを面ごとに変えるために、頂点ごとに持たせる
+enum class FaceGroup : std::uint8_t {
+    Front = 0,       // 前面 (-z を向くキャップ)
+    FrontBevel = 1,  // 前面側のベベル
+    Side = 2,        // 側面
+    BackBevel = 3,   // 背面側のベベル
+    Back = 4,        // 背面 (+z を向くキャップ)
+};
+
+struct FaceId {
+    FaceGroup group = FaceGroup::Front;
+    // ベベルの段番号 (0 = 側面に接する外周側)。ベベル以外は 0
+    std::uint8_t segment = 0;
+};
+
 struct MeshVertex {
     Vec3 pos;
     Vec3 normal;
     ColorRGBA color;
+    FaceId face;
 };
 
 // 四角形リスト: 4頂点ずつで1枚 (SDK の QUAD_* 頂点リストと同じ並び)

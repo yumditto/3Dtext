@@ -20,6 +20,7 @@ option(TEXT3D_BUILD_PLUGINS "AviUtl2 プラグイン (.auf2) をビルドする 
 include(cmake/CompileOptions.cmake)
 
 add_subdirectory(third_party/libtess2)
+add_subdirectory(third_party/clipper2)
 add_subdirectory(core)
 
 if(TEXT3D_BUILD_TESTS)

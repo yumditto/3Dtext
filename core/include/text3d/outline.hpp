@@ -24,6 +24,15 @@ float length(Vec2 a);
 // 閉じた折れ線 (最後の点から最初の点へ暗黙に閉じる。始点の重複は持たない)
 using Contour = std::vector<Vec2>;
 
+// 長さ min_edge 未満の辺を詰めた輪郭 (最後の点と最初の点の重複も取り除く)
+Contour remove_short_edges(const Contour& c, float min_edge);
+
+// 一直線上に並ぶ途中の点を取り除いた輪郭。
+// 直線の途中に点があると、三角形分割が面積ゼロの三角形を作り、隣の面と辺がずれる (T字接合) ため。
+// sin_epsilon: 前後の辺のなす角の sin がこれ以下で、折り返していなければ一直線とみなす。
+// 取り除けなくなるまで繰り返すので、2回かけても結果は変わらない
+Contour remove_collinear_points(const Contour& c, float sin_epsilon);
+
 // 符号付き面積。y 下向きの画面で時計回りの輪郭が正
 float signed_area(const Contour& c);
 

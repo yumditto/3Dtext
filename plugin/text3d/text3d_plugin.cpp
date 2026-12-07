@@ -1,7 +1,7 @@
 //----------------------------------------------------------------------------------
-//	3Dテキスト メディアオブジェクト (text3d.auf2) フェーズ1: 押し出し
+//	3Dテキスト メディアオブジェクト (text3d.auf2) フェーズA2: 押し出し + ベベル + 面ごとの色
 //
-//	文字列 → (DirectWrite) アウトライン → (core) 平坦化・三角形分割・押し出し → draw_poly
+//	文字列 → (DirectWrite) アウトライン → (core) 平坦化・三角形分割・ベベル・押し出し → 面ごとの色 → draw_poly
 //
 //	描画方式 (フェーズ0の検証結果と決定、docs/phase0-spike.md):
 //	  - カメラ制御あり: 深度テスト・透視・光源は本体の draw_poly に任せる。頂点色に陰影は焼き込まない
@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "dwrite_glyph_source.hpp"
+#include "text3d/material.hpp"
 #include "text3d/render_order.hpp"
 #include "text3d/shading.hpp"
 #include "text3d/text_mesh.hpp"
@@ -40,6 +41,18 @@ FILTER_ITEM_SELECT::ITEM align_list[] = {
     {L"右揃え", static_cast<int>(Align::Right)},
     {nullptr, 0},
 };
+FILTER_ITEM_SELECT::ITEM bevel_sides_list[] = {
+    {L"なし", static_cast<int>(BevelSides::None)},
+    {L"前面のみ", static_cast<int>(BevelSides::Front)},
+    {L"前面と背面", static_cast<int>(BevelSides::Both)},
+    {nullptr, 0},
+};
+FILTER_ITEM_SELECT::ITEM bevel_profile_list[] = {
+    {L"平ら", static_cast<int>(BevelProfile::Flat)},
+    {L"丸み", static_cast<int>(BevelProfile::Round)},
+    {L"くぼみ", static_cast<int>(BevelProfile::Concave)},
+    {nullptr, 0},
+};
 
 auto text_item = FILTER_ITEM_TEXT(L"テキスト", L"3D Text");
 auto font_item = FILTER_ITEM_FONT(L"フォント", L"MS UI Gothic");  // 既定値は SDK の例と同じ
@@ -51,8 +64,15 @@ auto separator_extrude = FILTER_ITEM_SEPARATOR(L"押し出し");
 auto depth_item = FILTER_ITEM_TRACK(L"奥行き", 30.0, 0.0, 2000.0, 0.1);
 auto tolerance_item = FILTER_ITEM_TRACK(L"曲線の許容誤差", 0.25, 0.01, 10.0, 0.01);
 auto smooth_item = FILTER_ITEM_TRACK(L"側面の平滑化角度", 30.0, 0.0, 90.0, 0.1);
+auto separator_bevel = FILTER_ITEM_SEPARATOR(L"ベベル");
+auto bevel_sides_item = FILTER_ITEM_SELECT(L"ベベル", static_cast<int>(BevelSides::Front), bevel_sides_list);
+auto bevel_profile_item = FILTER_ITEM_SELECT(L"ベベルの形", static_cast<int>(BevelProfile::Round), bevel_profile_list);
+auto bevel_width_item = FILTER_ITEM_TRACK(L"ベベルの幅", 4.0, 0.0, 200.0, 0.1);
+auto bevel_depth_item = FILTER_ITEM_TRACK(L"ベベルの深さ", 4.0, 0.0, 1000.0, 0.1);
+auto bevel_segments_item = FILTER_ITEM_TRACK(L"ベベルの段数", 4.0, 1.0, static_cast<double>(kMaxBevelSegments), 1.0);
 auto separator_color = FILTER_ITEM_SEPARATOR(L"色");
 auto front_color_item = FILTER_ITEM_COLOR(L"前面の色", 0xffffff);
+auto bevel_color_item = FILTER_ITEM_COLOR(L"ベベルの色", 0xd2d7de);
 auto side_color_item = FILTER_ITEM_COLOR(L"側面の色", 0x8c96a5);
 auto back_color_item = FILTER_ITEM_COLOR(L"背面の色", 0xffffff);
 auto separator_render = FILTER_ITEM_SEPARATOR(L"描画");
@@ -71,8 +91,15 @@ void* items[] = {
     &depth_item,
     &tolerance_item,
     &smooth_item,
+    &separator_bevel,
+    &bevel_sides_item,
+    &bevel_profile_item,
+    &bevel_width_item,
+    &bevel_depth_item,
+    &bevel_segments_item,
     &separator_color,
     &front_color_item,
+    &bevel_color_item,
     &side_color_item,
     &back_color_item,
     &separator_render,
@@ -128,6 +155,10 @@ void* func_create(int64_t) {
 
 void func_destroy(int64_t, void* userdata) { delete static_cast<Instance*>(userdata); }
 
+int bevel_segments() {
+    return std::clamp(static_cast<int>(std::lround(bevel_segments_item.value)), 1, kMaxBevelSegments);
+}
+
 ColorRGBA to_color(const FILTER_ITEM_COLOR::VALUE& v) {
     return {static_cast<float>(v.r) / 255.0f, static_cast<float>(v.g) / 255.0f, static_cast<float>(v.b) / 255.0f, 1.0f};
 }
@@ -139,13 +170,13 @@ std::u16string to_u16(const wchar_t* s) {
     return out;
 }
 
-// メッシュの形と色に関わる設定値をまとめた文字列 (変わったら作り直す)
+// メッシュの形に関わる設定値をまとめた文字列 (変わったら作り直す)。
+// 色は描く直前に付けるので含めない (色を変えても・動かしてもメッシュは作り直さない)
 std::wstring mesh_key() {
-    std::wstring key = format(L"%.4f|%.4f|%.4f|%d|%.4f|%.4f|%.4f|%08x|%08x|%08x|", size_item.value,
+    std::wstring key = format(L"%.4f|%.4f|%.4f|%d|%.4f|%.4f|%.4f|%d|%d|%.4f|%.4f|%d|", size_item.value,
                               letter_spacing_item.value, line_spacing_item.value, align_item.value, depth_item.value,
-                              tolerance_item.value, smooth_item.value, static_cast<unsigned>(front_color_item.value.code),
-                              static_cast<unsigned>(side_color_item.value.code),
-                              static_cast<unsigned>(back_color_item.value.code));
+                              tolerance_item.value, smooth_item.value, bevel_sides_item.value, bevel_profile_item.value,
+                              bevel_width_item.value, bevel_depth_item.value, bevel_segments());
     key += font_item.value ? font_item.value : L"";
     key += L'\x1f';
     key += text_item.value ? text_item.value : L"";
@@ -185,20 +216,24 @@ void rebuild_mesh(FILTER_PROC_VIDEO* video, Instance& inst, std::wstring key) {
     params.layout.align = static_cast<Align>(std::clamp(align_item.value, 0, 2));
     params.extrude.depth = static_cast<float>(depth_item.value);
     params.extrude.smooth_angle_deg = static_cast<float>(smooth_item.value);
-    params.extrude.front_color = to_color(front_color_item.value);
-    params.extrude.side_color = to_color(side_color_item.value);
-    params.extrude.back_color = to_color(back_color_item.value);
+    params.extrude.bevel.sides = static_cast<BevelSides>(std::clamp(bevel_sides_item.value, 0, 2));
+    params.extrude.bevel.profile = static_cast<BevelProfile>(std::clamp(bevel_profile_item.value, 0, 2));
+    params.extrude.bevel.width = static_cast<float>(bevel_width_item.value);
+    params.extrude.bevel.depth = static_cast<float>(bevel_depth_item.value);
+    params.extrude.bevel.segments = bevel_segments();
 
     const std::u32string text = utf16_to_utf32(to_u16(text_item.value));
     inst.mesh = build_text_mesh(text, source, params);
 
     if (log_item.value) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const BevelParams& bp = params.extrude.bevel;
         log_info(format(L"[text3d] メッシュ作成 font='%ls' get_font=%ls(%p) chars=%zu glyphs=%zu triangles=%zu "
-                        L"fallback=%d missing=%d failed=%zu time=%.1fms thread=%lu",
+                        L"bevel=%d/%d/w%.1f/d%.1f/seg%d fallback=%d missing=%d failed=%zu time=%.1fms thread=%lu",
                         font_name, host_font ? L"ok" : L"null→system", static_cast<void*>(host_font), text.size(),
-                        inst.mesh.glyphs.size(), inst.mesh.triangle_count, source.fallback_count(),
-                        source.missing_count(), inst.mesh.failed_glyphs, ms,
+                        inst.mesh.glyphs.size(), inst.mesh.triangle_count, static_cast<int>(bp.sides),
+                        static_cast<int>(bp.profile), static_cast<double>(bp.width), static_cast<double>(bp.depth),
+                        bp.segments, source.fallback_count(), source.missing_count(), inst.mesh.failed_glyphs, ms,
                         static_cast<unsigned long>(GetCurrentThreadId())));
     }
 }
@@ -251,14 +286,19 @@ void draw(FILTER_PROC_VIDEO* video, Instance& inst) {
     video->set_material_shine(static_cast<float>(shine_item.value));
 
     float rot[6] = {};
+    Mat3 view;
     TriangleList tris;
     if (use_camera) {
         tris = concat_triangles(mesh);
     } else {
-        const Mat3 view = view_rotation(video, rot);
+        view = view_rotation(video, rot);
         tris = painter_order(mesh, view);
-        if (shading_item.value) bake_lambert_view(tris, view, kLightDirView, kAmbient);
     }
+    // 面ごとの色は毎回付ける (陰影の焼き込みより前)
+    const FaceColors colors{to_color(front_color_item.value), to_color(bevel_color_item.value),
+                            to_color(side_color_item.value), to_color(back_color_item.value)};
+    apply_face_colors(tris, colors);
+    if (!use_camera && shading_item.value) bake_lambert_view(tris, view, kLightDirView, kAmbient);
     const bool ok = draw_triangles(video, tris);
 
     // 自前描画なのでアンカー枠を自分で設定する (SDK サンプル case 1 と同じ)
@@ -299,7 +339,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     L"3Dテキスト",
     L"3Dテキスト",
-    L"text3d v0.1.0 (Phase1: extrude)",
+    L"text3d v0.2.0 (PhaseA2: bevel)",
     items,
     func_proc_video,
     nullptr,  // func_proc_audio

@@ -3,7 +3,7 @@
 AviUtl ExEdit2 (AviUtl2) 向けの 3D テキスト拡張機能です。
 フォントのアウトラインを押し出し・ベベルした立体文字を、ネイティブ処理で軽く描くことを目指しています。
 
-現在は **フェーズ1 (文字の押し出し表示)** の段階です。
+現在は **フェーズA2 (ベベルと面ごとの色)** の段階です。
 
 ## 構成
 
@@ -18,6 +18,7 @@ third_party/
   aviutl2_sdk_mirror/ AviUtl2 SDK (submodule、2026/12/6 版に固定)
   doctest/            doctest v2.5.3 (単一ヘッダ)
   libtess2/           libtess2 (三角形分割、コミット 8dbd648 を同梱)
+  clipper2/           Clipper2 2.0.1 (輪郭のオフセット、ベベルの段の輪郭に使う)
 docs/                 検証手順など
 ```
 
@@ -78,13 +79,18 @@ submodule を上げるときは `third_party/aviutl2_sdk_mirror/CHANGELOG.md` �
 
 ```
 文字列 ─ layout (改行・字間・揃え) ─┐
-フォント (plugin: DirectWrite) ─ outline (曲線の平坦化) ─ tessellate (重なり解消・三角形分割) ─ extrude (押し出し)
-                                                                    └→ render_order (カメラなし用の並べ替え) → draw_poly
+フォント (plugin: DirectWrite) ─ outline (曲線の平坦化) ─ tessellate (重なり解消・三角形分割)
+   ─ bevel (段ごとの輪郭を Clipper2 で作り、帯を三角形分割) ─ extrude (押し出し + ベベル、頂点に面の種類 FaceId)
+   └→ render_order (カメラなし用の並べ替え) → material (面ごとの色) → draw_poly
 ```
+
+文字ごとの 2D の処理 (tessellate・bevel) は同じ文字で1回だけ行います。色はメッシュに焼き込まず
+描く直前に付けるので、色を変えてもメッシュは作り直しません。
 
 ## 実機確認
 
 - フェーズ1: [docs/phase1-extrude.md](docs/phase1-extrude.md)
+- フェーズA2 (ベベル・面ごとの色): [docs/phaseA2-bevel.md](docs/phaseA2-bevel.md)
 
 ## フェーズ0 の検証
 
@@ -94,4 +100,5 @@ submodule を上げるときは `third_party/aviutl2_sdk_mirror/CHANGELOG.md` �
 ## ライセンス
 
 同梱のサードパーティ: AviUtl ExEdit2 Plugin SDK (MIT, ＫＥＮくん)、doctest (MIT)、
-libtess2 (SGI Free Software License B v2.0、`third_party/libtess2/LICENSE.txt`)。
+libtess2 (SGI Free Software License B v2.0、`third_party/libtess2/LICENSE.txt`)、
+Clipper2 (Boost Software License 1.0、`third_party/clipper2/LICENSE`)。

@@ -44,7 +44,7 @@ QuadList make_quad(Vec3 center, float w, float h, const Mat3& orientation, Color
     const Vec3 corners[4] = {{-hw, -hh, 0}, {hw, -hh, 0}, {hw, hh, 0}, {-hw, hh, 0}};
     QuadList q;
     q.reserve(4);
-    for (const auto& c : corners) q.push_back({orientation * c + center, normal, color});
+    for (const auto& c : corners) q.push_back({orientation * c + center, normal, color, {}});
     return q;
 }
 
@@ -62,7 +62,7 @@ QuadList make_uv_sphere(float radius, int segments, ColorRGBA color) {
     for (int y = 0; y < n; ++y) {
         for (int x = 0; x < n; ++x) {
             const Vec3 p[4] = {point(y, x), point(y, x + 1), point(y + 1, x + 1), point(y + 1, x)};
-            for (const auto& pos : p) q.push_back({pos, normalize(pos), color});
+            for (const auto& pos : p) q.push_back({pos, normalize(pos), color, {}});
         }
     }
     return q;

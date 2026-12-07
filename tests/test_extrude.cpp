@@ -4,6 +4,7 @@
 
 #include "test_helpers.hpp"
 #include "text3d/extrude.hpp"
+#include "text3d/material.hpp"
 
 using namespace text3d;
 using namespace text3d::test;
@@ -14,12 +15,12 @@ constexpr ColorRGBA kFront{1, 0, 0, 1};
 constexpr ColorRGBA kSide{0, 1, 0, 1};
 constexpr ColorRGBA kBack{0, 0, 1, 1};
 
+constexpr ColorRGBA kBevel{1, 1, 0, 1};
+constexpr FaceColors kColors{kFront, kBevel, kSide, kBack};
+
 ExtrudeParams params(float depth) {
     ExtrudeParams p;
     p.depth = depth;
-    p.front_color = kFront;
-    p.side_color = kSide;
-    p.back_color = kBack;
     return p;
 }
 
@@ -55,17 +56,22 @@ TEST_CASE("extrude: 穴あき形状は閉じた立体になり、頂点順・法
 }
 
 TEST_CASE("extrude: 面ごとの色と法線") {
-    const ExtrudedGlyph g = extrude(ring_shape(), params(10.0f));
+    ExtrudedGlyph g = extrude(ring_shape(), params(10.0f));
+    apply_face_colors(g.walls, kColors);
+    apply_face_colors(g.caps, kColors);
     for (const auto& v : g.walls) {
+        CHECK(v.face.group == FaceGroup::Side);
         CHECK(v.color.g == 1.0f);
         CHECK(v.normal.z == 0.0f);
         CHECK(length(v.normal) == doctest::Approx(1.0f));
     }
     for (const auto& v : g.caps) {
         if (v.normal.z < 0) {
+            CHECK(v.face.group == FaceGroup::Front);
             CHECK(v.pos.z == doctest::Approx(-5.0f));
             CHECK(v.color.r == 1.0f);
         } else {
+            CHECK(v.face.group == FaceGroup::Back);
             CHECK(v.pos.z == doctest::Approx(5.0f));
             CHECK(v.color.b == 1.0f);
         }

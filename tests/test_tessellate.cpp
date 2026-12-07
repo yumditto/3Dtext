@@ -4,6 +4,7 @@
 #include <limits>
 
 #include "test_helpers.hpp"
+#include "text3d/extrude.hpp"
 #include "text3d/tessellate.hpp"
 
 using namespace text3d;
@@ -86,4 +87,29 @@ TEST_CASE("tessellate: 重なった輪郭 (可変フォント等) は非ゼロ�
     o.fill_rule = FillRule::EvenOdd;
     const FlatShape e = tessellate(o);
     CHECK(triangles_area(e) == doctest::Approx(400.0));
+}
+
+TEST_CASE("remove_collinear_points: 直線の途中の点を取り除き、2回かけても同じ") {
+    const Contour c{{0, 0}, {5, 0}, {10, 0}, {10, 5}, {10, 10}, {0, 10}, {0, 5}};
+    const Contour r = remove_collinear_points(c, 1e-5f);
+    CHECK(r.size() == 4);
+    CHECK(remove_collinear_points(r, 1e-5f).size() == 4);
+    // 折り返し (180度) は残す
+    const Contour spike{{0, 0}, {10, 0}, {5, 0}, {5, 5}};
+    CHECK(remove_collinear_points(spike, 1e-5f).size() == 4);
+}
+
+TEST_CASE("tessellate: 穴の辺と対角線が一直線に並んでも、面積ゼロの三角形を残して T字接合を作らない") {
+    // B の字のように、2つの穴の左の辺が同じ x にある (Inter Black の B で T字接合が出ていた形)
+    Outline o;
+    o.contours = {square(0, 0, 30), reversed(square(10, 3, 10)), reversed(square(10, 17, 10))};
+    const FlatShape s = tessellate(o);
+    REQUIRE_FALSE(s.empty());
+    // 押し出した立体が閉じていれば、キャップに T字接合 (辺の途中に別の三角形の頂点) は無い
+    ExtrudeParams p;
+    p.depth = 10.0f;
+    const ExtrudedGlyph g = extrude(s, p);
+    TriangleList t = g.walls;
+    t.insert(t.end(), g.caps.begin(), g.caps.end());
+    CHECK(text3d::test::is_closed_manifold(t));
 }
