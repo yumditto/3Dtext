@@ -1,5 +1,7 @@
 #include <doctest.h>
 
+#include <cmath>
+
 #include "text3d/camera.hpp"
 #include "text3d/mesh.hpp"
 
@@ -120,4 +122,28 @@ TEST_CASE("make_transform: 回転してから平行移動する") {
     CHECK(p.y == doctest::Approx(21.0f));
     CHECK(p.z == doctest::Approx(30.0f));
     CHECK(p.w == doctest::Approx(1.0f));
+}
+
+TEST_CASE("orbit_eye: 既定は正面、pitch 正で上から、yaw で横へ回り込む") {
+    const Vec3 t{10, 20, 30};
+    const Vec3 front = orbit_eye(t, 0, 0, 500);
+    CHECK(front.x == doctest::Approx(10.0f));
+    CHECK(front.y == doctest::Approx(20.0f));
+    CHECK(front.z == doctest::Approx(-470.0f));
+
+    const Vec3 above = orbit_eye(t, 0, 90, 500);
+    CHECK(above.y == doctest::Approx(20.0f - 500.0f));  // y下 なので上は負
+    CHECK(above.z == doctest::Approx(30.0f).epsilon(1e-4));
+
+    const Vec3 side = orbit_eye(t, 90, 0, 500);
+    CHECK(length(side - t) == doctest::Approx(500.0f));
+    CHECK(std::abs(side.x - t.x) == doctest::Approx(500.0f));
+    CHECK(side.z == doctest::Approx(30.0f).epsilon(1e-4));
+
+    // 回り込んでも注視点は画面中央に写る
+    Camera cam;
+    cam.eye = orbit_eye({}, 35, 20, 800);
+    const ScreenPoint c = project_to_screen(default_view_proj(cam), {}, kW, kH);
+    CHECK(c.x == doctest::Approx(kW / 2));
+    CHECK(c.y == doctest::Approx(kH / 2));
 }

@@ -52,6 +52,10 @@ struct Camera {
 
 Mat4 view_matrix(const Camera& camera);
 
+// 注視点のまわりを回る視点 (3D編集ウィンドウのマウス操作用)。
+// yaw: y 軸まわりの回転 (度)、pitch: 正で上から見下ろす。yaw=pitch=0 で (0,0,-distance) から見る
+Vec3 orbit_eye(Vec3 target, float yaw_deg, float pitch_deg, float distance);
+
 // 画素座標 (左上原点、x右/y下、画素の中心ではなく境界基準) と深度 (0〜1)。w<=0 (視点の後ろ) なら visible=false
 struct ScreenPoint {
     float x = 0.0f;

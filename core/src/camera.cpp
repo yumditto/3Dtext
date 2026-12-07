@@ -78,6 +78,11 @@ Mat4 view_matrix(const Camera& camera) {
     return make_transform(rotation_z(camera.roll_deg), {}) * v;
 }
 
+Vec3 orbit_eye(Vec3 target, float yaw_deg, float pitch_deg, float distance) {
+    // y下 の座標なので、上へ上げるには x 軸まわりに負の向きへ回す
+    return target + rotation_y(yaw_deg) * (rotation_x(-pitch_deg) * Vec3{0.0f, 0.0f, -distance});
+}
+
 ScreenPoint project_to_screen(const Mat4& view_proj, Vec3 p, float width, float height) {
     const Vec4 c = view_proj * Vec4{p.x, p.y, p.z, 1.0f};
     ScreenPoint s;
