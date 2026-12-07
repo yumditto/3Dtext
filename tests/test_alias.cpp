@@ -1,5 +1,7 @@
 #include <doctest.h>
 
+#include <ostream>  // MSVC: doctest が string_view を文字列化するのに basic_ostream の完全な定義が要る
+
 #include "text3d/alias.hpp"
 
 using namespace text3d;
