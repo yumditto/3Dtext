@@ -1,6 +1,15 @@
 #include "text3d/bevel.hpp"
 
+// Clipper2 のヘッダは MSVC の /W4 で C4702 (到達しないコード) を出す。SYSTEM 指定でも
+// 自分の翻訳単位で展開されるコードの警告は止まらないので、include の範囲だけ止める
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4702)
+#endif
 #include <clipper2/clipper.h>
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 #include <tesselator.h>
 
 #include <algorithm>
