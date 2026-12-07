@@ -34,6 +34,8 @@ struct Mat3 {
 };
 
 Mat3 operator*(const Mat3& a, const Mat3& b);
+// 転置 (回転行列なら逆行列)
+Mat3 transpose(const Mat3& a);
 Vec3 operator*(const Mat3& a, Vec3 v);
 
 float degrees_to_radians(float deg);
