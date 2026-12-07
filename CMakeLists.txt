@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(text3d VERSION 0.0.1 LANGUAGES CXX)
+project(text3d VERSION 0.0.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,6 +19,7 @@ option(TEXT3D_BUILD_PLUGINS "AviUtl2 プラグイン (.auf2) をビルドする 
 
 include(cmake/CompileOptions.cmake)
 
+add_subdirectory(third_party/libtess2)
 add_subdirectory(core)
 
 if(TEXT3D_BUILD_TESTS)
