@@ -75,8 +75,50 @@ float apply_easing(Easing easing, float t) {
         }
         case Easing::BounceOut:
             return bounce_out(t);
+        case Easing::Custom:
+            break;  // 折れ線は apply_curve() で引く
     }
     return t;
+}
+
+float apply_curve(const TextAnimParams& params, float t) {
+    if (params.easing != Easing::Custom) return apply_easing(params.easing, t);
+    t = std::clamp(finite_or(t, 0.0f), 0.0f, 1.0f);
+    const auto& c = params.custom_curve;
+    if (c.size() < 2) return t;
+    const float x = t * static_cast<float>(c.size() - 1);
+    const std::size_t i = std::min(static_cast<std::size_t>(x), c.size() - 2);
+    const float f = x - static_cast<float>(i);
+    return c[i] + (c[i + 1] - c[i]) * f;
+}
+
+std::vector<float> normalize_custom_curve(const std::vector<float>& samples) {
+    if (samples.size() < 2) return {};
+    const float a = samples.front();
+    const float range = samples.back() - a;
+    if (!std::isfinite(range) || std::abs(range) < 1e-4f) return {};
+    std::vector<float> out;
+    out.reserve(samples.size());
+    for (float v : samples) out.push_back(std::isfinite(v) ? (v - a) / range : 0.0f);
+    out.front() = 0.0f;
+    out.back() = 1.0f;
+    return out;
+}
+
+bool anim_progress_from_time(double duration, double offset, double time, double total_time, AnimDirection& direction,
+                             float& progress) {
+    if (!std::isfinite(duration) || std::abs(duration) < 1e-4) return false;
+    if (!std::isfinite(offset)) offset = 0.0;
+    if (duration > 0.0) {
+        direction = AnimDirection::In;
+        progress = static_cast<float>(std::clamp((time - offset) / duration, 0.0, 1.0));
+    } else {
+        direction = AnimDirection::Out;
+        const double length = -duration;
+        const double start = total_time - offset - length;
+        progress = static_cast<float>(std::clamp((time - start) / length, 0.0, 1.0));
+    }
+    return true;
 }
 
 std::vector<int> assign_anim_units(std::u32string_view text, const std::vector<std::size_t>& text_indices, AnimUnit unit,
@@ -198,7 +240,7 @@ float anim_unit_weight(int rank, int count, float progress, const TextAnimParams
     const float d = 1.0f / (1.0f + static_cast<float>(n - 1) * (1.0f - overlap));
     const float start = static_cast<float>(std::clamp(rank, 0, n - 1)) * d * (1.0f - overlap);
     const float t = std::clamp((p - start) / d, 0.0f, 1.0f);
-    const float e = apply_easing(params.easing, t);
+    const float e = apply_curve(params, t);
     return params.direction == AnimDirection::In ? 1.0f - e : e;
 }
 

@@ -55,6 +55,7 @@ enum class Easing : std::uint8_t {
     BackOut = 4,     // 行き過ぎて戻る
     ElasticOut = 5,  // ばねのように揺れて止まる
     BounceOut = 6,   // 跳ねて止まる
+    Custom = 7,      // 時間制御: TextAnimParams::custom_curve の折れ線 (トラックバーの移動の形を写したもの)
 };
 
 // 0〜1 の t をカーブにかける。0 → 0、1 → 1 (途中で 0〜1 を超えるカーブもある)
@@ -77,7 +78,25 @@ struct TextAnimParams {
     float overlap = 0.5f;  // 0〜1
     std::uint32_t seed = 1;
     AnimTransform transform;
+    // Easing::Custom のときのカーブ: t = 0〜1 を等間隔に区切った点の値 (先頭 0、末尾 1 にそろえたもの)。
+    // 2 点未満なら直線
+    std::vector<float> custom_curve;
 };
+
+// 区間の中の進み方 (Custom なら custom_curve を線形補間)
+float apply_curve(const TextAnimParams& params, float t);
+
+// 時間制御のカーブを作る: samples[i] = トラックバーの、オブジェクトの長さの i/(n-1) の位置の値。
+// 先頭が 0、末尾が 1 になるようにそろえる (FlowType などと同じ)。先頭と末尾がほぼ同じ値なら空 (= 直線)
+std::vector<float> normalize_custom_curve(const std::vector<float>& samples);
+
+// 「時間」の符号で登場・退場を決める (テキストアニメーションスクリプト FlowType と同じ考え方)。
+//   duration > 0: 登場。オブジェクトの始まり + offset から duration 秒で動き終わる
+//   duration < 0: 退場。オブジェクトの終わり - offset で動き終わるよう、|duration| 秒前から動き始める
+//   duration = 0: 動かさない
+// 戻り値: 動かすなら true。direction と progress (0〜1) を返す
+bool anim_progress_from_time(double duration, double offset, double time, double total_time, AnimDirection& direction,
+                             float& progress);
 
 // 単位の割り当て: text の各位置 (text_indices[k]) が何番目の単位か。count に単位の数を返す
 std::vector<int> assign_anim_units(std::u32string_view text, const std::vector<std::size_t>& text_indices, AnimUnit unit,

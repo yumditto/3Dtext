@@ -192,7 +192,12 @@ std::wstring anim_key(const RenderedObject& r) {
                   static_cast<double>(t.rotation_deg.x), static_cast<double>(t.rotation_deg.y),
                   static_cast<double>(t.rotation_deg.z), static_cast<double>(t.scale.x), static_cast<double>(t.scale.y),
                   static_cast<double>(t.scale.z), static_cast<double>(r.progress));
-    return buf;
+    std::wstring key = buf;
+    for (float c : a.custom_curve) {
+        std::swprintf(buf, std::size(buf), L",%.5f", static_cast<double>(c));
+        key += buf;
+    }
+    return key;
 }
 
 // 描く頂点と、頂点バッファのキャッシュ判定用の版 (version) を決める
@@ -320,9 +325,6 @@ auto env_rotation_item = FILTER_ITEM_TRACK(L"環境の回転", 0.0, -3600.0, 360
 auto key_light_item = FILTER_ITEM_TRACK(L"キーライト", 1.0, 0.0, 8.0, 0.01);
 
 // 文字アニメ (文字ごとの登場・退場)。OFF のときは中の項目を隠す
-FILTER_ITEM_SELECT::ITEM anim_direction_list[] = {
-    {L"登場", static_cast<int>(AnimDirection::In)}, {L"退場", static_cast<int>(AnimDirection::Out)}, {nullptr, 0},
-};
 FILTER_ITEM_SELECT::ITEM anim_unit_list[] = {
     {L"文字", static_cast<int>(AnimUnit::Characters)},
     {L"文字 (空白を除く)", static_cast<int>(AnimUnit::CharactersExcludingSpaces)},
@@ -337,7 +339,7 @@ FILTER_ITEM_SELECT::ITEM anim_order_list[] = {
     {L"外側から", static_cast<int>(AnimOrder::OutsideIn)}, {nullptr, 0},
 };
 FILTER_ITEM_SELECT::ITEM anim_easing_list[] = {
-    {L"直線", static_cast<int>(Easing::Linear)},        {L"加速", static_cast<int>(Easing::EaseIn)},
+    {L"時間制御", static_cast<int>(Easing::Custom)},     {L"直線", static_cast<int>(Easing::Linear)},        {L"加速", static_cast<int>(Easing::EaseIn)},
     {L"減速", static_cast<int>(Easing::EaseOut)},       {L"加速→減速", static_cast<int>(Easing::EaseInOut)},
     {L"行き過ぎて戻る", static_cast<int>(Easing::BackOut)}, {L"ばね", static_cast<int>(Easing::ElasticOut)},
     {L"バウンド", static_cast<int>(Easing::BounceOut)},  {nullptr, 0},
@@ -345,13 +347,17 @@ FILTER_ITEM_SELECT::ITEM anim_easing_list[] = {
 constexpr wchar_t kItemAnimEnable[] = L"文字アニメを使う";
 auto group_anim = FILTER_ITEM_GROUP(L"文字アニメ", false);
 auto anim_enable_item = FILTER_ITEM_CHECK(kItemAnimEnable, false);
-auto anim_direction_item = FILTER_ITEM_SELECT(L"文字アニメ::種類", static_cast<int>(AnimDirection::In), anim_direction_list);
+// 時間: 正なら登場 (始まりから)、負なら退場 (終わりに向かって)、0 なら動かさない (FlowType と同じ考え方)。
+// 中間点で区間ごとに正・負を変えれば、1 つのオブジェクトで登場と退場ができる
+constexpr wchar_t kItemAnimCurve[] = L"文字アニメ::時間制御";
+auto anim_duration_item = FILTER_ITEM_TRACK(L"文字アニメ::時間(秒)", 1.0, -100.0, 100.0, 0.01, L"なし");
 auto anim_start_item = FILTER_ITEM_TRACK(L"文字アニメ::タイミング(秒)", 0.0, -100.0, 100.0, 0.01);
-auto anim_duration_item = FILTER_ITEM_TRACK(L"文字アニメ::長さ(秒)", 1.0, 0.01, 100.0, 0.01);
 auto anim_unit_item = FILTER_ITEM_SELECT(L"文字アニメ::単位", static_cast<int>(AnimUnit::CharactersExcludingSpaces), anim_unit_list);
 auto anim_order_item = FILTER_ITEM_SELECT(L"文字アニメ::順番", static_cast<int>(AnimOrder::Forward), anim_order_list);
 auto anim_overlap_item = FILTER_ITEM_TRACK(L"文字アニメ::重なり(%)", 60.0, 0.0, 100.0, 0.1);
-auto anim_easing_item = FILTER_ITEM_SELECT(L"文字アニメ::カーブ", static_cast<int>(Easing::BackOut), anim_easing_list);
+auto anim_easing_item = FILTER_ITEM_SELECT(L"文字アニメ::カーブ", static_cast<int>(Easing::Custom), anim_easing_list);
+// カーブが「時間制御」のとき、このトラックバーに付けた移動 (0 → 1) の形がカーブになる。移動なしなら直線
+auto anim_curve_item = FILTER_ITEM_TRACK(kItemAnimCurve, 0.0, 0.0, 1.0, 0.001);
 auto anim_seed_item = FILTER_ITEM_TRACK(L"文字アニメ::乱数", 1.0, 1.0, 10000.0, 1.0);
 auto anim_x_item = FILTER_ITEM_TRACK(L"文字アニメ::X", 0.0, -10000.0, 10000.0, 0.1);
 auto anim_y_item = FILTER_ITEM_TRACK(L"文字アニメ::Y", 0.0, -10000.0, 10000.0, 0.1);
@@ -362,8 +368,8 @@ auto anim_rz_item = FILTER_ITEM_TRACK(L"文字アニメ::Z軸回転", 0.0, -3600
 auto anim_scale_item = FILTER_ITEM_TRACK(L"文字アニメ::拡大率(%)", 0.0, 0.0, 1000.0, 0.1);
 #define TEXT3D_ANIM_HIDE(NAME) FILTER_ITEM_HIDE_RULE(NAME, kItemAnimEnable, FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0)
 FILTER_ITEM_HIDE_RULE anim_hide_rules[] = {
-    TEXT3D_ANIM_HIDE(L"文字アニメ::種類"),       TEXT3D_ANIM_HIDE(L"文字アニメ::タイミング(秒)"),
-    TEXT3D_ANIM_HIDE(L"文字アニメ::長さ(秒)"),   TEXT3D_ANIM_HIDE(L"文字アニメ::単位"),
+    TEXT3D_ANIM_HIDE(kItemAnimCurve),            TEXT3D_ANIM_HIDE(L"文字アニメ::タイミング(秒)"),
+    TEXT3D_ANIM_HIDE(L"文字アニメ::時間(秒)"),   TEXT3D_ANIM_HIDE(L"文字アニメ::単位"),
     TEXT3D_ANIM_HIDE(L"文字アニメ::順番"),       TEXT3D_ANIM_HIDE(L"文字アニメ::重なり(%)"),
     TEXT3D_ANIM_HIDE(L"文字アニメ::カーブ"),     TEXT3D_ANIM_HIDE(L"文字アニメ::乱数"),
     TEXT3D_ANIM_HIDE(L"文字アニメ::X"),          TEXT3D_ANIM_HIDE(L"文字アニメ::Y"),
@@ -403,8 +409,8 @@ void* items[] = {
     &border_items[3].group, &border_items[3].width, &border_items[3].step_back, &border_items[3].thickness,
     &border_items[3].bevel, &border_items[3].material, &border_items[3].color,
     &group_light, &exposure_item, &env_intensity_item, &env_rotation_item, &key_light_item,
-    &group_anim, &anim_enable_item, &anim_direction_item, &anim_start_item, &anim_duration_item, &anim_unit_item,
-    &anim_order_item, &anim_overlap_item, &anim_easing_item, &anim_seed_item, &anim_x_item, &anim_y_item, &anim_z_item,
+    &group_anim, &anim_enable_item, &anim_duration_item, &anim_start_item, &anim_unit_item,
+    &anim_order_item, &anim_overlap_item, &anim_easing_item, &anim_curve_item, &anim_seed_item, &anim_x_item, &anim_y_item, &anim_z_item,
     &anim_rx_item, &anim_ry_item, &anim_rz_item, &anim_scale_item,
     &group_rotation, &rx_item, &ry_item, &rz_item,
     &group_output, &out_width_item, &out_height_item, &msaa_item, &culling_item, &log_item,
@@ -527,6 +533,49 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
     return p;
 }
 
+// 「時間制御」のトラックバーの値を、オブジェクトの長さ全体で 65 点読んでカーブにする。
+// get_effect_track_value のフレーム番号がオブジェクト基準かシーン基準かは SDK のコメントからは分からないので、
+// 今のフレームの値 (current) と一致する方を使う (一度決まったら覚える)
+std::atomic<int> g_track_frame_base{0};  // 0 未確定, 1 オブジェクト基準, 2 シーン基準
+std::atomic<bool> g_curve_warned{false};
+
+std::vector<float> sample_custom_curve(FILTER_PROC_VIDEO* video, double current) {
+    constexpr int kSamples = 65;
+    EDIT_SECTION* edit = video->edit;
+    if (!edit || !edit->find_effect || !edit->get_effect_track_value) return {};
+    EFFECT_HANDLE effect = edit->find_effect(video->object->handle, kFilterName);
+    if (!effect) return {};
+    const double rel_now = video->object->frame;
+    const double scene_offset = video->object->frame_s;
+    int base = g_track_frame_base.load();
+    if (base == 0) {
+        double v_rel = 0.0, v_abs = 0.0;
+        const bool ok_rel = edit->get_effect_track_value(effect, kItemAnimCurve, rel_now, &v_rel);
+        const bool ok_abs = edit->get_effect_track_value(effect, kItemAnimCurve, rel_now + scene_offset, &v_abs);
+        const bool match_rel = ok_rel && std::abs(v_rel - current) < 1e-6;
+        const bool match_abs = ok_abs && std::abs(v_abs - current) < 1e-6;
+        if (match_rel != match_abs) {
+            base = match_rel ? 1 : 2;
+            g_track_frame_base.store(base);
+            log_info(format(L"[text3d_b] 時間制御: get_effect_track_value のフレームは%ls基準",
+                            base == 1 ? L"オブジェクト" : L"シーン"));
+        } else if (!ok_rel && !ok_abs) {
+            if (!g_curve_warned.exchange(true)) log_warn(L"[text3d_b] 時間制御のトラックバーを読めません (直線で動かします)");
+            return {};
+        }
+    }
+    const double start = base == 2 ? scene_offset : 0.0;
+    const double last = std::max(video->object->frame_total - 1, 1);
+    std::vector<float> samples;
+    samples.reserve(kSamples);
+    for (int i = 0; i < kSamples; ++i) {
+        double v = 0.0;
+        if (!edit->get_effect_track_value(effect, kItemAnimCurve, start + last * i / (kSamples - 1), &v)) return {};
+        samples.push_back(static_cast<float>(v));
+    }
+    return normalize_custom_curve(samples);
+}
+
 bool func_proc_video(FILTER_PROC_VIDEO* video) {
     try {
         Instance local;
@@ -571,13 +620,14 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         RenderedObject r;
         r.source = inst->source;
         r.version = inst->version;
-        r.animated = animated;
-        if (animated) {
+        r.animated = animated && anim_progress_from_time(anim_duration_item.value, anim_start_item.value,
+                                                         video->object->time, video->object->time_total,
+                                                         r.anim.direction, r.progress);
+        if (r.animated) {
             TextAnimParams& a = r.anim;
             a.unit = anim_unit;
-            a.direction = static_cast<AnimDirection>(std::clamp(anim_direction_item.value, 0, 1));
             a.order = static_cast<AnimOrder>(std::clamp(anim_order_item.value, 0, 4));
-            a.easing = static_cast<Easing>(std::clamp(anim_easing_item.value, 0, 6));
+            a.easing = static_cast<Easing>(std::clamp(anim_easing_item.value, 0, 7));
             a.overlap = static_cast<float>(anim_overlap_item.value / 100.0);
             a.seed = static_cast<std::uint32_t>(std::max(1L, std::lround(anim_seed_item.value)));
             a.transform.position = {static_cast<float>(anim_x_item.value), static_cast<float>(anim_y_item.value),
@@ -586,12 +636,7 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
                                         static_cast<float>(anim_rz_item.value)};
             const float sc = static_cast<float>(anim_scale_item.value / 100.0);
             a.transform.scale = {sc, sc, sc};
-            // 時間 → 進み具合。登場: オブジェクトの始まり + タイミングから。退場: 終わり - タイミング で動き終わる
-            const double duration = std::max(anim_duration_item.value, 0.01);
-            const double start = a.direction == AnimDirection::In
-                                     ? anim_start_item.value
-                                     : video->object->time_total - anim_start_item.value - duration;
-            r.progress = static_cast<float>(std::clamp((video->object->time - start) / duration, 0.0, 1.0));
+            if (a.easing == Easing::Custom) a.custom_curve = sample_custom_curve(video, anim_curve_item.value);
         }
         r.rx = static_cast<float>(rx_item.value);
         r.ry = static_cast<float>(ry_item.value);
@@ -655,7 +700,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.3.0 (text animation)",
+    L"text3d_b v0.3.1 (text animation: time control)",
     items,
     func_proc_video,
     nullptr,
@@ -1110,7 +1155,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.3.0 (text animation)",
+    L"text3d_b v0.3.1 (text animation: time control)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

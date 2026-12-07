@@ -174,3 +174,42 @@ TEST_CASE("build_text_mesh: 縁取りを文字ごとに作ると各文字に含�
     // 中心は文字そのもの (縁取りを除く) の中心
     CHECK(mesh.glyphs[0].center.x == doctest::Approx(-40.0f + 5.0f + 15.0f).epsilon(0.01));
 }
+
+TEST_CASE("文字アニメ: 時間制御のカーブ (トラックバーの移動の形)") {
+    // 0 → 10 を加速で動かしたような値を、先頭 0・末尾 1 にそろえる
+    const std::vector<float> c = normalize_custom_curve({2.0f, 2.5f, 4.0f, 6.5f, 12.0f});
+    REQUIRE(c.size() == 5);
+    CHECK(c[0] == doctest::Approx(0.0f));
+    CHECK(c[2] == doctest::Approx(0.2f));
+    CHECK(c[4] == doctest::Approx(1.0f));
+    CHECK(normalize_custom_curve({3.0f, 3.0f, 3.0f}).empty());  // 動きなし = 直線
+    CHECK(normalize_custom_curve({1.0f}).empty());
+
+    TextAnimParams p;
+    p.easing = Easing::Custom;
+    p.custom_curve = c;
+    CHECK(apply_curve(p, 0.5f) == doctest::Approx(0.2f));
+    CHECK(apply_curve(p, 0.625f) == doctest::Approx(0.2f + (0.45f - 0.2f) * 0.5f));
+    CHECK(apply_curve(p, 1.0f) == doctest::Approx(1.0f));
+    p.custom_curve.clear();
+    CHECK(apply_curve(p, 0.3f) == doctest::Approx(0.3f));
+    // 逆向き (1 → 0) の移動はカーブも逆
+    p.custom_curve = normalize_custom_curve({1.0f, 0.0f});
+    CHECK(apply_curve(p, 0.25f) == doctest::Approx(0.25f));
+}
+
+TEST_CASE("文字アニメ: 時間の正負で登場・退場") {
+    AnimDirection dir{};
+    float prog = 0.0f;
+    CHECK_FALSE(anim_progress_from_time(0.0, 0.0, 1.0, 5.0, dir, prog));
+    // 登場: 始まり + 0.5 秒から 1 秒
+    REQUIRE(anim_progress_from_time(1.0, 0.5, 1.0, 5.0, dir, prog));
+    CHECK(dir == AnimDirection::In);
+    CHECK(prog == doctest::Approx(0.5f));
+    // 退場: 終わり (5 秒) の 0.5 秒前に動き終わる。2 秒かけるので 2.5 秒から
+    REQUIRE(anim_progress_from_time(-2.0, 0.5, 3.5, 5.0, dir, prog));
+    CHECK(dir == AnimDirection::Out);
+    CHECK(prog == doctest::Approx(0.5f));
+    REQUIRE(anim_progress_from_time(-2.0, 0.5, 1.0, 5.0, dir, prog));
+    CHECK(prog == doctest::Approx(0.0f));
+}
