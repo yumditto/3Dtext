@@ -19,6 +19,7 @@ file(CONFIGURE OUTPUT ${_shader_header} CONTENT "${_content}" @ONLY)
 add_library(text3d_bcommon STATIC
   d3d_renderer.cpp
   gpu_text_mesh.cpp
+  material_items.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../text3d/dwrite_glyph_source.cpp
 )
 target_include_directories(text3d_bcommon

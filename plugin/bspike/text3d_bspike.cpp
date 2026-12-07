@@ -25,6 +25,7 @@
 #include "../text3d/dwrite_glyph_source.hpp"
 #include "d3d_renderer.hpp"
 #include "gpu_text_mesh.hpp"
+#include "material_items.hpp"
 #include "text3d/alias.hpp"
 #include "text3d/camera.hpp"
 #include "text3d/bevel.hpp"
@@ -43,9 +44,6 @@ FILTER_ITEM_SELECT::ITEM content_list[] = {
     {L"金属球", 1},
     {L"文字と金属球", 2},
     {nullptr, 0},
-};
-FILTER_ITEM_SELECT::ITEM material_list[] = {
-    {L"金", 0}, {L"銀", 1}, {L"銅", 2}, {L"クローム", 3}, {L"白 (非金属)", 4}, {nullptr, 0},
 };
 FILTER_ITEM_SELECT::ITEM view_list[] = {
     {L"質感", 0},
@@ -79,8 +77,10 @@ auto rz_item = FILTER_ITEM_TRACK(L"Z軸回転", 0.0, -3600.0, 3600.0, 0.01);
 auto focal_item = FILTER_ITEM_TRACK(L"視点距離", 1024.0, 50.0, 10000.0, 1.0);
 
 auto separator_material = FILTER_ITEM_SEPARATOR(L"質感");
-auto material_item = FILTER_ITEM_SELECT(L"材質", 0, material_list);
-auto roughness_item = FILTER_ITEM_TRACK(L"粗さ", 0.2, 0.0, 1.0, 0.01);
+auto front_material_item = FILTER_ITEM_SELECT(L"前面の質感", 0, win::kMaterialPresetItems);
+auto bevel_material_item = FILTER_ITEM_SELECT(L"ベベルの質感", 0, win::kMaterialPresetItems);
+auto side_material_item = FILTER_ITEM_SELECT(L"側面の質感", 0, win::kMaterialPresetItems);
+auto roughness_item = FILTER_ITEM_TRACK(L"粗さの倍率(%)", 100.0, 0.0, 400.0, 1.0);
 auto exposure_item = FILTER_ITEM_TRACK(L"露出", 1.0, 0.0, 8.0, 0.01);
 auto env_rotation_item = FILTER_ITEM_TRACK(L"環境の回転", 0.0, -3600.0, 3600.0, 0.1);
 auto key_light_item = FILTER_ITEM_TRACK(L"キーライト", 1.0, 0.0, 8.0, 0.01);
@@ -113,7 +113,9 @@ void* items[] = {
     &rz_item,
     &focal_item,
     &separator_material,
-    &material_item,
+    &front_material_item,
+    &bevel_material_item,
+    &side_material_item,
     &roughness_item,
     &exposure_item,
     &env_rotation_item,
@@ -261,26 +263,12 @@ void rebuild_sphere(Instance& inst, float radius) {
     ++inst.sphere_version;
 }
 
-win::Material material() {
-    win::Material m;
-    auto set_f0 = [&m](float r, float g, float b) {
-        m.f0[0] = r;
-        m.f0[1] = g;
-        m.f0[2] = b;
-    };
-    // 金属の F0 はリニアの代表値 (Real-Time Rendering 4th ed. 表9.2 付近の値)
-    switch (material_item.value) {
-        case 0: set_f0(1.000f, 0.766f, 0.336f); m.metallic = 1.0f; break;  // 金
-        case 1: set_f0(0.972f, 0.960f, 0.915f); m.metallic = 1.0f; break;  // 銀
-        case 2: set_f0(0.955f, 0.638f, 0.538f); m.metallic = 1.0f; break;  // 銅
-        case 3: set_f0(0.550f, 0.556f, 0.554f); m.metallic = 1.0f; break;  // クローム
-        default:
-            set_f0(0.04f, 0.04f, 0.04f);
-            m.metallic = 0.0f;
-            m.base[0] = m.base[1] = m.base[2] = 0.8f;
-            break;
-    }
-    m.roughness = static_cast<float>(roughness_item.value);
+FaceMaterials materials() {
+    FaceMaterials m;
+    m.front = win::material_from_item(front_material_item.value, roughness_item.value);
+    m.bevel = win::material_from_item(bevel_material_item.value, roughness_item.value);
+    m.side = win::material_from_item(side_material_item.value, roughness_item.value);
+    m.back = m.side;
     return m;
 }
 
@@ -388,7 +376,7 @@ bool render(FILTER_PROC_VIDEO* video, Instance& inst) {
     win::FrameParams params;
     params.view_proj = view_proj;
     params.eye = cam.eye;
-    params.material = material();
+    params.materials = materials();
     params.exposure = static_cast<float>(exposure_item.value);
     params.env_rotation_deg = static_cast<float>(env_rotation_item.value);
     params.key_light = static_cast<float>(key_light_item.value);
@@ -421,6 +409,7 @@ bool render(FILTER_PROC_VIDEO* video, Instance& inst) {
             log_info(L"[bspike] " + desc);
         }
         if (report.shader_compile_ms >= 0.0) log_info(format(L"[bspike] シェーダのコンパイル %.1fms", report.shader_compile_ms));
+        if (report.env_upload_ms >= 0.0) log_info(format(L"[bspike] 環境マップの準備 %.1fms", report.env_upload_ms));
         // #9: 状態の退避・復元の結果。変わったときだけ出す
         const std::wstring state = format(
             L"#9 guard=%ls msaa=%d triangles=%zu render=%ls host_state=%ls%ls frame_ref=%d",
@@ -479,7 +468,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     L"3Dテキスト B方式検証",
     L"B方式検証",
-    L"text3d_bspike v0.1.0 (PhaseB1: own D3D11 rendering spike)",
+    L"text3d_bspike v0.2.0 (PhaseB2a: environment-map metal materials)",
     items,
     func_proc_video,
     nullptr,  // func_proc_audio

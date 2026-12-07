@@ -1,15 +1,27 @@
-// B方式検証: メッシュを描くシェーダ (vsmain / psmain, シェーダモデル 5.0)
+// B方式: メッシュを描くシェーダ (vsmain / psmain, シェーダモデル 5.0)
 //
 // 座標は core と同じ x右/y下/z奥 (ワールド = 3Dテキストのオブジェクト座標)。「上」は -y。
 // 色の計算はリニアで行い、最後の変換パス (post.hlsl) でトーンマップとガンマをかける。
+//
+// 明るさの式は core の shade_surface() (core/src/lighting.cpp) を写したもの。式を変えるときは両方をそろえる。
+// 環境マップは core の prefilter_environment() で作った正距円筒図法の HDR 画像で、
+// ミップレベル i が粗さ i / env_max_level に対応する (core/include/text3d/environment.hpp)。
+struct Material {
+    float3 base_color;  float metallic;
+    float roughness;    float3 pad;
+};
+
 cbuffer Scene : register(b0) {
     row_major float4x4 world_view_proj;
     row_major float4x4 world;
     float3 eye_pos;      float exposure;
-    float3 base_color;   float metallic;
-    float3 f0;           float roughness;
     float env_rotation;  float env_intensity; uint view_mode; float key_light;
+    float env_max_level; float3 key_dir;
+    Material materials[4];  // 0 前面, 1 ベベル, 2 側面, 3 背面 (core の face_material_slot)
 };
+
+Texture2D<float4> env_map : register(t0);
+SamplerState env_sampler : register(s0);  // 線形補間、U は折り返し、V は端で止める
 
 struct VSIn {
     float3 pos  : POSITION;
@@ -35,37 +47,47 @@ VSOut vsmain(VSIn i) {
 
 static const float PI = 3.14159265;
 
-// 長方形のソフトボックス: 方位角 az と高さ up (どちらもラジアン・-1〜1) の範囲を、ぼかし w で切り抜く
-float soft_rect(float az, float up, float az0, float az1, float up0, float up1, float w) {
-    return smoothstep(az0 - w, az0 + w, az) * (1.0 - smoothstep(az1 - w, az1 + w, az)) *
-           smoothstep(up0 - w, up0 + w, up) * (1.0 - smoothstep(up1 - w, up1 + w, up));
+// FaceGroup → 材質の番号 (core の face_material_slot と同じ)
+uint material_slot(uint group) {
+    if (group == 1 || group == 3) return 1;  // 前面側・背面側のベベル
+    if (group == 2) return 2;                // 側面
+    if (group == 4) return 3;                // 背面
+    return 0;                                // 前面
 }
 
-// 手続き的な撮影スタジオ風の環境 (HDR)。d はワールドの向き。rough が大きいほど光の縁をぼかす
-float3 studio_env(float3 d, float rough) {
+// 環境の回転 (縦軸まわり、core の rotate_environment_direction と同じ)
+float3 rotate_env(float3 d) {
     float s = sin(env_rotation), c = cos(env_rotation);
-    d = normalize(float3(c * d.x + s * d.z, d.y, -s * d.x + c * d.z));
-    float up = -d.y;                    // +1 = 真上
-    float az = atan2(d.x, -d.z) / PI;   // 0 = 視点の方向 (カメラの後ろ)、±1 = 奥
-    float w = lerp(0.02, 0.45, saturate(rough));
+    return float3(c * d.x + s * d.z, d.y, -s * d.x + c * d.z);
+}
 
-    // 床は暗く、地平線はやや明るく、空は暗い青灰
-    float3 col = lerp(float3(0.02, 0.02, 0.025), float3(0.22, 0.22, 0.24), smoothstep(-0.35, 0.02, up));
-    col = lerp(col, float3(0.05, 0.06, 0.08), smoothstep(0.05, 0.7, up));
+// 向き → 正距円筒図法の座標 (core の direction_to_equirect と同じ)
+float2 env_uv(float3 d) {
+    d = normalize(d);
+    float up = clamp(-d.y, -1.0, 1.0);
+    float az = atan2(d.x, -d.z);
+    return float2(az / (2.0 * PI) + 0.5, acos(up) / PI);
+}
 
-    // 視点の後ろの大きなグラデーション板: 前面に「上が明るく、地平線で暗く、下で少し戻る」映り込みを作る
-    float front = soft_rect(az, up, -0.45, 0.45, -0.9, 0.95, w + 0.05);
-    float grad = 2.2 * smoothstep(0.0, 0.45, up) + 0.35 * (1.0 - smoothstep(-0.6, -0.05, up));
-    col += front * grad * float3(1.0, 0.98, 0.95);
+float3 sample_env(float3 d, float rough) {
+    return env_map.SampleLevel(env_sampler, env_uv(rotate_env(d)), saturate(rough) * env_max_level).rgb * env_intensity;
+}
 
-    // 真上の大きなソフトボックス
-    col += 5.0 * smoothstep(0.72 - w, 0.72 + w, up) * float3(1.0, 1.0, 1.0);
-    // 左右の縦長ストリップライト (側面とベベルに鋭い線を入れる)
-    col += 7.0 * soft_rect(az, up, -0.62, -0.52, -0.2, 0.75, w);
-    col += 7.0 * soft_rect(az, up, 0.52, 0.62, -0.2, 0.75, w);
-    // 奥の弱い逆光
-    col += 1.5 * soft_rect(abs(az), up, 0.85, 1.1, 0.0, 0.5, w + 0.1) * float3(0.9, 0.95, 1.0);
-    return col * env_intensity;
+// Karis の環境 BRDF 近似 (core の env_brdf_approx と同じ)
+float3 env_brdf_approx(float3 f0, float rough, float n_dot_v) {
+    const float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);
+    const float4 c1 = float4(1.0, 0.0425, 1.04, -0.04);
+    float4 r = rough * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
+    float2 ab = float2(-1.04, 1.04) * a004 + r.zw;
+    return f0 * ab.x + ab.y;
+}
+
+float ggx_distribution(float n_dot_h, float rough) {
+    float a = max(rough * rough, 0.002);
+    float a2 = a * a;
+    float d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    return a2 / (PI * d * d);
 }
 
 float3 face_debug_color(uint face) {
@@ -84,26 +106,33 @@ float4 psmain(VSOut i) : SV_Target {
     if (view_mode == 1) return float4(N * 0.5 + 0.5, 1.0);          // 法線 (検証用)
     if (view_mode == 2) return float4(face_debug_color(i.face), 1.0);  // 面の種類 (検証用)
 
-    float NdV = saturate(dot(N, V));
+    Material m = materials[material_slot(i.face & 0xff)];
+    float rough = saturate(m.roughness);
+    float metal = saturate(m.metallic);
+    float n_dot_v = max(dot(N, V), 1e-4);
     float3 R = reflect(-V, N);
-    float rough = saturate(roughness);
+    float3 f0 = lerp(float3(0.04, 0.04, 0.04), m.base_color, metal);
 
-    // 映り込み (環境) + フレネル (Schlick、粗いほど縁の反射を弱める)
-    float3 F = f0 + (max(float3(1.0 - rough, 1.0 - rough, 1.0 - rough), f0) - f0) * pow(1.0 - NdV, 5.0);
-    float3 spec = studio_env(R, rough) * F;
+    // 映り込み (split-sum) + 多重散乱の補正
+    float3 brdf = env_brdf_approx(f0, rough, n_dot_v);
+    float e = max(env_brdf_approx(float3(1, 1, 1), rough, n_dot_v).x, 1e-3);
+    float3 comp = 1.0 + f0 * (1.0 / e - 1.0);
+    float3 color = sample_env(R, rough) * brdf * comp;
 
-    // キーライト (左上手前) の GGX ハイライト。金属のキラッとした点を作る
-    float3 L = normalize(float3(-0.45, -0.8, -0.55));
-    float3 H = normalize(L + V);
-    float NdL = saturate(dot(N, L));
-    float NdH = saturate(dot(N, H));
-    float a = max(rough * rough, 0.002);
-    float a2 = a * a;
-    float dd = NdH * NdH * (a2 - 1.0) + 1.0;
-    float D = a2 / (PI * dd * dd);
-    spec += F * min(D, 200.0) * NdL * key_light;
+    // キーライトの GGX ハイライト (遮蔽項は 1/4 で近似)
+    float3 L = normalize(key_dir);
+    float n_dot_l = saturate(dot(N, L));
+    if (key_light > 0.0 && n_dot_l > 0.0) {
+        float3 H = normalize(L + V);
+        float n_dot_h = saturate(dot(N, H));
+        float v_dot_h = saturate(dot(V, H));
+        float3 F = f0 + (1.0 - f0) * pow(1.0 - v_dot_h, 5.0);
+        float D = min(ggx_distribution(n_dot_h, rough), 1000.0);
+        color += F * (D * 0.25 * n_dot_l * key_light);
+    }
 
-    // 拡散 (非金属のみ)。環境を強くぼかした値で近似
-    float3 diff = base_color * (1.0 - metallic) * (studio_env(N, 1.0) * 0.6 + NdL * key_light * 0.5);
-    return float4((diff + spec) * exposure, 1.0);
+    // 拡散 (非金属のみ)。周囲の光は一番ぼかしたレベルで近似する
+    float3 diff = m.base_color * (1.0 - metal);
+    color += diff * (sample_env(N, 1.0) + n_dot_l * key_light);
+    return float4(color * exposure, 1.0);
 }

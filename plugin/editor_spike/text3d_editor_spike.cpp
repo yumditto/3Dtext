@@ -36,6 +36,7 @@
 #include "../text3d/dwrite_glyph_source.hpp"
 #include "d3d_renderer.hpp"
 #include "gpu_text_mesh.hpp"
+#include "material_items.hpp"
 #include "text3d/alias.hpp"
 #include "text3d/bevel.hpp"
 #include "text3d/camera.hpp"
@@ -106,7 +107,7 @@ struct RenderedObject {
     std::uint64_t version = 0;  // 全インスタンスで一意 (頂点バッファのキャッシュ判定用)
     float rx = 0.0f, ry = 0.0f, rz = 0.0f;
     ViewData view;
-    win::Material material;
+    FaceMaterials materials;
     int scene_width = 1920, scene_height = 1080;
     int frame = 0;
 };
@@ -120,10 +121,6 @@ EDIT_HANDLE* g_edit = nullptr;
 //---------------------------------------------------------------------
 //	メディアオブジェクト「3Dテキスト 編集検証」
 //---------------------------------------------------------------------
-FILTER_ITEM_SELECT::ITEM material_list[] = {
-    {L"金", 0}, {L"銀", 1}, {L"クローム", 2}, {L"白 (非金属)", 3}, {nullptr, 0},
-};
-
 auto text_item = FILTER_ITEM_TEXT(L"テキスト", L"大当り");
 auto font_item = FILTER_ITEM_FONT(L"フォント", L"MS UI Gothic");
 auto size_item = FILTER_ITEM_TRACK(L"サイズ", 200.0, 1.0, 2000.0, 0.1);
@@ -134,8 +131,8 @@ auto bevel_segments_item = FILTER_ITEM_TRACK(L"ベベルの段数", 4.0, 1.0, st
 auto rx_item = FILTER_ITEM_TRACK(kItemRotX, 0.0, -3600.0, 3600.0, 0.01);
 auto ry_item = FILTER_ITEM_TRACK(kItemRotY, -20.0, -3600.0, 3600.0, 0.01);
 auto rz_item = FILTER_ITEM_TRACK(L"Z軸回転", 0.0, -3600.0, 3600.0, 0.01);
-auto material_item = FILTER_ITEM_SELECT(L"材質", 0, material_list);
-auto roughness_item = FILTER_ITEM_TRACK(L"粗さ", 0.2, 0.0, 1.0, 0.01);
+auto material_item = FILTER_ITEM_SELECT(L"質感", 0, win::kMaterialPresetItems);
+auto roughness_item = FILTER_ITEM_TRACK(L"粗さの倍率(%)", 100.0, 0.0, 400.0, 1.0);
 auto log_item = FILTER_ITEM_CHECK(L"ログ出力", true);
 FILTER_ITEM_DATA<ViewData> view_item = {kItemView};
 
@@ -179,24 +176,10 @@ void func_destroy(int64_t, void* userdata) {
     delete inst;
 }
 
-win::Material material_from(int index, float roughness) {
-    win::Material m;
-    auto set = [&m](float r, float g, float b, float metallic) {
-        m.f0[0] = r;
-        m.f0[1] = g;
-        m.f0[2] = b;
-        m.metallic = metallic;
-    };
-    switch (index) {
-        case 0: set(1.000f, 0.766f, 0.336f, 1.0f); break;
-        case 1: set(0.972f, 0.960f, 0.915f, 1.0f); break;
-        case 2: set(0.550f, 0.556f, 0.554f, 1.0f); break;
-        default:
-            set(0.04f, 0.04f, 0.04f, 0.0f);
-            m.base[0] = m.base[1] = m.base[2] = 0.8f;
-            break;
-    }
-    m.roughness = roughness;
+FaceMaterials materials_from_items() {
+    FaceMaterials m;
+    m.front = win::material_from_item(material_item.value, roughness_item.value);
+    m.bevel = m.side = m.back = m.front;
     return m;
 }
 
@@ -228,7 +211,7 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
     win::FrameParams p;
     p.view_proj = fc.view_proj;
     p.eye = fc.eye;
-    p.material = r.material;
+    p.materials = r.materials;
     p.msaa = 4;
     return p;
 }
@@ -263,7 +246,7 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         r.ry = static_cast<float>(ry_item.value);
         r.rz = static_cast<float>(rz_item.value);
         r.view = sanitize(view_item.value ? *view_item.value : ViewData{});
-        r.material = material_from(material_item.value, static_cast<float>(roughness_item.value));
+        r.materials = materials_from_items();
         r.scene_width = video->scene->width;
         r.scene_height = video->scene->height;
         r.frame = video->object->frame;
@@ -318,7 +301,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"編集検証",
-    L"text3d_editor_spike v0.1.0 (PhaseB1.5: editor window spike)",
+    L"text3d_editor_spike v0.2.0 (PhaseB2a: environment-map metal materials)",
     items,
     func_proc_video,
     nullptr,
