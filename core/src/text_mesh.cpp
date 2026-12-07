@@ -12,19 +12,25 @@ TextMesh build_text_mesh(std::u32string_view text, GlyphSource& source, const Te
     const FontMetrics metrics = source.metrics();
     mesh.layout = layout_text(text, metrics, params.layout, [&](char32_t c) { return source.glyph(c).advance; });
 
-    // 同じ文字の三角形分割は1回だけ行う
-    std::unordered_map<char32_t, FlatShape> shapes;
+    // 同じ文字の三角形分割・ベベルの輪郭づくりは1回だけ行う
+    struct Prepared {
+        FlatShape shape;
+        BevelShape bevel;
+    };
+    std::unordered_map<char32_t, Prepared> shapes;
     bool has_bounds = false;
     for (const auto& placed : mesh.layout.glyphs) {
         auto it = shapes.find(placed.code_point);
         if (it == shapes.end()) {
             const GlyphData& data = source.glyph(placed.code_point);
-            FlatShape shape = tessellate(data.outline);
-            if (shape.empty() && !data.outline.empty()) ++mesh.failed_glyphs;
-            it = shapes.emplace(placed.code_point, std::move(shape)).first;
+            Prepared prepared;
+            prepared.shape = tessellate(data.outline);
+            if (prepared.shape.empty() && !data.outline.empty()) ++mesh.failed_glyphs;
+            prepared.bevel = prepare_bevel(prepared.shape, params.extrude);
+            it = shapes.emplace(placed.code_point, std::move(prepared)).first;
         }
-        if (it->second.empty()) continue;
-        ExtrudedGlyph g = extrude(it->second, params.extrude, placed.origin);
+        if (it->second.shape.empty()) continue;
+        ExtrudedGlyph g = extrude(it->second.shape, it->second.bevel, params.extrude, placed.origin);
         if (g.empty()) continue;
         mesh.triangle_count += (g.walls.size() + g.caps.size()) / 3;
         const Bounds gb = compute_bounds(g.caps);

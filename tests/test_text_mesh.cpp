@@ -43,9 +43,6 @@ private:
 TextMeshParams params() {
     TextMeshParams p;
     p.extrude.depth = 20.0f;
-    p.extrude.front_color = {1, 1, 1, 1};
-    p.extrude.side_color = {0.5f, 0.5f, 0.5f, 1};
-    p.extrude.back_color = {1, 1, 1, 1};
     return p;
 }
 
@@ -117,7 +114,7 @@ TEST_CASE("painter_order: 文字は奥から、各文字の中では側面→キ
 }
 
 TEST_CASE("bake_lambert_view: 視点座標の光で焼き込む (オブジェクトを回すと陰も変わる)") {
-    TriangleList t = {{{0, 0, 0}, {0, 0, -1}, {1, 1, 1, 1}}};  // 手前を向いた頂点
+    TriangleList t = {{{0, 0, 0}, {0, 0, -1}, {1, 1, 1, 1}, {}}};  // 手前を向いた頂点
     // 光が画面の奥へ進む (視点の真後ろから当たる) → 回転なしなら最大の明るさ
     TriangleList a = t;
     bake_lambert_view(a, Mat3{}, {0, 0, 1}, 0.2f);
@@ -127,4 +124,22 @@ TEST_CASE("bake_lambert_view: 視点座標の光で焼き込む (オブジェク
     bake_lambert_view(b, rotation_y(180.0f), {0, 0, 1}, 0.2f);
     CHECK(b[0].color.r == doctest::Approx(0.2f));
     CHECK(b[0].color.a == 1.0f);
+}
+
+TEST_CASE("build_text_mesh: ベベル付きでも文字ごとに閉じた立体") {
+    FakeGlyphs src;
+    TextMeshParams p = params();
+    p.extrude.bevel = {BevelSides::Both, BevelProfile::Round, 3.0f, 4.0f, 4};
+    const TextMesh m = build_text_mesh(U"O#O?", src, p);
+    REQUIRE(m.glyphs.size() == 4);
+    for (const auto& g : m.glyphs) {
+        TriangleList t = g.walls;
+        t.insert(t.end(), g.caps.begin(), g.caps.end());
+        check_triangle_winding(t);
+        CHECK(is_closed_manifold(t));
+        bool has_bevel = false;
+        for (const auto& v : g.walls) has_bevel = has_bevel || v.face.group == FaceGroup::FrontBevel;
+        CHECK(has_bevel);
+    }
+    CHECK(m.bounds.min.z == doctest::Approx(-10.0f));
 }

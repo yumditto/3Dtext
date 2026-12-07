@@ -25,14 +25,9 @@ Vec2 normalize2(Vec2 v) {
     return len > 0.0f ? v * (1.0f / len) : v;
 }
 
-void add_walls(TriangleList& out, const Contour& raw, const ExtrudeParams& params, Vec2 offset) {
-    // 長さゼロの辺を取り除いた輪郭で作る
-    Contour c;
-    c.reserve(raw.size());
-    for (const auto& p : raw) {
-        if (c.empty() || length(p - c.back()) >= kMinEdgeLength) c.push_back(p);
-    }
-    while (c.size() > 1 && length(c.back() - c.front()) < kMinEdgeLength) c.pop_back();
+void add_walls(TriangleList& out, const Contour& raw, const ExtrudeParams& params, float zf, float zb, Vec2 offset) {
+    // 長さゼロの辺を取り除いた輪郭で作る (ベベルの段 0 も同じ処理で、頂点がそろう)
+    const Contour c = remove_short_edges(raw, kMinEdgeLength);
     const size_t n = c.size();
     if (n < 3) return;
 
@@ -51,9 +46,8 @@ void add_walls(TriangleList& out, const Contour& raw, const ExtrudeParams& param
         if (length(vertex_normal[i]) == 0.0f) smooth[i] = false;  // 折り返し (180度) は平均できない
     }
 
-    const float zf = -params.depth * 0.5f;
-    const float zb = params.depth * 0.5f;
-    const ColorRGBA col = params.side_color;
+    const FaceId face{FaceGroup::Side, 0};
+    const ColorRGBA col{};
     out.reserve(out.size() + n * 6);
     for (size_t i = 0; i < n; ++i) {
         const size_t j = (i + 1) % n;
@@ -64,57 +58,120 @@ void add_walls(TriangleList& out, const Contour& raw, const ExtrudeParams& param
         const Vec3 nn1{n1.x, n1.y, 0.0f};
         const Vec2 p0 = c[i] + offset;
         const Vec2 p1 = c[j] + offset;
-        const MeshVertex v0f{to_vec3(p0, zf), nn0, col};
-        const MeshVertex v0b{to_vec3(p0, zb), nn0, col};
-        const MeshVertex v1f{to_vec3(p1, zf), nn1, col};
-        const MeshVertex v1b{to_vec3(p1, zb), nn1, col};
+        const MeshVertex v0f{to_vec3(p0, zf), nn0, col, face};
+        const MeshVertex v0b{to_vec3(p0, zb), nn0, col, face};
+        const MeshVertex v1f{to_vec3(p1, zf), nn1, col, face};
+        const MeshVertex v1b{to_vec3(p1, zb), nn1, col, face};
         // 外から見て時計回り (winding_normal が外向き法線の逆向き) になる順
         out.insert(out.end(), {v0f, v1b, v1f, v0f, v0b, v1b});
     }
 }
 
+// 平面のキャップ。front = true なら z の位置で -z を向く面、false なら +z を向く面
+void add_cap(TriangleList& out, const FlatShape& shape, float z, bool front, Vec2 offset) {
+    const Vec3 normal{0.0f, 0.0f, front ? -1.0f : 1.0f};
+    const FaceId face{front ? FaceGroup::Front : FaceGroup::Back, 0};
+    const size_t tri_count = shape.cap_indices.size() / 3;
+    out.reserve(out.size() + tri_count * 3);
+    for (size_t t = 0; t < tri_count; ++t) {
+        const Vec2 a = shape.cap_vertices[shape.cap_indices[t * 3 + 0]] + offset;
+        const Vec2 b = shape.cap_vertices[shape.cap_indices[t * 3 + 1]] + offset;
+        const Vec2 c = shape.cap_vertices[shape.cap_indices[t * 3 + 2]] + offset;
+        // 前面: tessellate() の三角形は手前から見て時計回りなのでそのまま
+        // 背面: 奥から見ると左右が反転するので頂点順を逆にする
+        out.push_back({to_vec3(a, z), normal, {}, face});
+        if (front) {
+            out.push_back({to_vec3(b, z), normal, {}, face});
+            out.push_back({to_vec3(c, z), normal, {}, face});
+        } else {
+            out.push_back({to_vec3(c, z), normal, {}, face});
+            out.push_back({to_vec3(b, z), normal, {}, face});
+        }
+    }
+}
+
+// ベベルの帯。front = true なら前面側 (段 0 が z_side、最後の段が z_cap = 前面)、false なら背面側
+void add_bevel(TriangleList& out, const BevelShape& bevel, const std::vector<BevelProfilePoint>& profile, float z_side,
+               bool front, Vec2 offset) {
+    const float sign = front ? -1.0f : 1.0f;  // 前面へ向かう z の向き
+    const FaceGroup group = front ? FaceGroup::FrontBevel : FaceGroup::BackBevel;
+    const size_t tri_count = bevel.band.size() / 3;
+    out.reserve(out.size() + tri_count * 3);
+    for (size_t t = 0; t < tri_count; ++t) {
+        const FaceId face{group, bevel.band_segment[t]};
+        MeshVertex v[3];
+        for (size_t k = 0; k < 3; ++k) {
+            const BevelCorner& c = bevel.band[t * 3 + k];
+            const BevelProfilePoint& pp = profile[std::min<size_t>(c.level, profile.size() - 1)];
+            const Vec2 p = c.pos + offset;
+            v[k] = {to_vec3(p, z_side + sign * pp.rise),
+                    {c.outward.x * pp.normal_out, c.outward.y * pp.normal_out, sign * pp.normal_up},
+                    {},
+                    face};
+        }
+        // 帯の三角形は前面側から見て時計回り。背面側は左右が反転するので逆にする
+        if (front) {
+            out.insert(out.end(), {v[0], v[1], v[2]});
+        } else {
+            out.insert(out.end(), {v[0], v[2], v[1]});
+        }
+    }
+}
+
+int clamped_segments(const BevelParams& b) { return std::clamp(b.segments, 1, kMaxBevelSegments); }
+
 }  // namespace
 
-ExtrudedGlyph extrude(const FlatShape& shape, const ExtrudeParams& params, Vec2 offset) {
+BevelShape prepare_bevel(const FlatShape& shape, const ExtrudeParams& params) {
+    const BevelParams& b = params.bevel;
+    if (b.sides == BevelSides::None || shape.empty()) return {};
+    // 2D の形は幅と段の割り方だけで決まる (奥行き方向の長さは extrude() で与える)
+    const auto profile = sample_bevel_profile(b.profile, clamped_segments(b), b.width, 1.0f);
+    std::vector<float> insets;
+    insets.reserve(profile.size());
+    for (const auto& p : profile) insets.push_back(p.inset);
+    return build_bevel_shape(shape, insets, params.smooth_angle_deg);
+}
+
+ExtrudedGlyph extrude(const FlatShape& shape, const BevelShape& bevel, const ExtrudeParams& params, Vec2 offset) {
     ExtrudedGlyph g;
     if (shape.empty()) return g;
 
     const float depth = std::isfinite(params.depth) ? std::max(params.depth, 0.0f) : 0.0f;
-    ExtrudeParams p = params;
-    p.depth = depth;
     const float zf = -depth * 0.5f;
     const float zb = depth * 0.5f;
 
-    // 前面 (-z を向く): tessellate() の三角形は手前から見て時計回りなのでそのまま
-    // 背面 (+z を向く): 奥から見ると左右が反転するので頂点順を逆にする
-    const size_t tri_count = shape.cap_indices.size() / 3;
-    g.caps.reserve(tri_count * 6);
-    for (size_t t = 0; t < tri_count; ++t) {
-        const Vec2 a = shape.cap_vertices[shape.cap_indices[t * 3 + 0]] + offset;
-        const Vec2 b = shape.cap_vertices[shape.cap_indices[t * 3 + 1]] + offset;
-        const Vec2 c = shape.cap_vertices[shape.cap_indices[t * 3 + 2]] + offset;
-        const Vec3 nf{0.0f, 0.0f, -1.0f};
-        g.caps.push_back({to_vec3(a, zf), nf, params.front_color});
-        g.caps.push_back({to_vec3(b, zf), nf, params.front_color});
-        g.caps.push_back({to_vec3(c, zf), nf, params.front_color});
+    const BevelParams& bp = params.bevel;
+    const int segments = clamped_segments(bp);
+    const bool has_bevel = bp.sides != BevelSides::None && !bevel.empty() && bevel.levels == segments + 1;
+    const bool front_bevel = has_bevel;
+    const bool back_bevel = has_bevel && bp.sides == BevelSides::Both;
+    // ベベルの奥行き方向の長さは、押し出しの奥行きを超えないように抑える
+    const float max_bevel_depth = back_bevel ? depth * 0.5f : depth;
+    const float bevel_depth =
+        has_bevel ? std::clamp(std::isfinite(bp.depth) ? bp.depth : 0.0f, 0.0f, max_bevel_depth) : 0.0f;
+    const float z_side_front = front_bevel ? zf + bevel_depth : zf;
+    const float z_side_back = back_bevel ? zb - bevel_depth : zb;
+
+    add_cap(g.caps, front_bevel ? bevel.face : shape, zf, true, offset);
+    add_cap(g.caps, back_bevel ? bevel.face : shape, zb, false, offset);
+
+    if (has_bevel) {
+        const auto profile = sample_bevel_profile(bp.profile, segments, bp.width, bevel_depth);
+        add_bevel(g.walls, bevel, profile, z_side_front, true, offset);
+        if (back_bevel) add_bevel(g.walls, bevel, profile, z_side_back, false, offset);
     }
-    for (size_t t = 0; t < tri_count; ++t) {
-        const Vec2 a = shape.cap_vertices[shape.cap_indices[t * 3 + 0]] + offset;
-        const Vec2 b = shape.cap_vertices[shape.cap_indices[t * 3 + 1]] + offset;
-        const Vec2 c = shape.cap_vertices[shape.cap_indices[t * 3 + 2]] + offset;
-        const Vec3 nb{0.0f, 0.0f, 1.0f};
-        g.caps.push_back({to_vec3(a, zb), nb, params.back_color});
-        g.caps.push_back({to_vec3(c, zb), nb, params.back_color});
-        g.caps.push_back({to_vec3(b, zb), nb, params.back_color});
+    if (z_side_back > z_side_front) {
+        for (const auto& contour : shape.boundaries) add_walls(g.walls, contour, params, z_side_front, z_side_back, offset);
     }
 
-    if (depth > 0.0f) {
-        for (const auto& contour : shape.boundaries) add_walls(g.walls, contour, p, offset);
-    }
-
-    Bounds b = compute_bounds(g.caps);
+    const Bounds b = compute_bounds(g.caps.empty() ? g.walls : g.caps);
     g.center = (b.min + b.max) * 0.5f;
     return g;
+}
+
+ExtrudedGlyph extrude(const FlatShape& shape, const ExtrudeParams& params, Vec2 offset) {
+    return extrude(shape, prepare_bevel(shape, params), params, offset);
 }
 
 }  // namespace text3d

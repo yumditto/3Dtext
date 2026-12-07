@@ -97,7 +97,9 @@ int face_id(const MeshVertex* t, const TextMesh& mesh) {
     return ((glyph * 9 + nx) * 9 + ny) * 9 + nz;
 }
 
-double mismatch_ratio(const TextMesh& mesh, const Mat3& rot, float scale) {
+// depth_tolerance > 0 なら、違う面が見えていても奥行きの差がそれ以下の画素 (同じ辺を共有する細かい面の
+// 境目) は一致とみなす。ベベルのように小さな面が多い形で、境目の画素の取り合いを誤りと数えないため
+double mismatch_ratio(const TextMesh& mesh, const Mat3& rot, float scale, float depth_tolerance = 0.0f) {
     Raster truth, painter;
     const TriangleList all = concat_triangles(mesh);
     for (size_t i = 0; i < all.size(); i += 3) {
@@ -113,7 +115,12 @@ double mismatch_ratio(const TextMesh& mesh, const Mat3& rot, float scale) {
     for (size_t k = 0; k < truth.id.size(); ++k) {
         if (truth.id[k] < 0 && painter.id[k] < 0) continue;
         ++covered;
-        if (truth.id[k] != painter.id[k]) ++diff;
+        if (truth.id[k] == painter.id[k]) continue;
+        if (depth_tolerance > 0.0f && truth.id[k] >= 0 && painter.id[k] >= 0 &&
+            painter.depth[k] <= truth.depth[k] + depth_tolerance) {
+            continue;
+        }
+        ++diff;
     }
     return covered ? static_cast<double>(diff) / covered : 0.0;
 }
@@ -137,6 +144,26 @@ TEST_CASE("painter_order: 深度バッファありの描画とほぼ一致する
         const double ratio = mismatch_ratio(mesh, rot, scale);
         INFO("rx=" << a[0] << " ry=" << a[1] << " rz=" << a[2] << " mismatch=" << ratio);
         // 面の境目の画素 (どちらの面とも言える) だけの差に収まること
+        CHECK(ratio < 0.02);
+    }
+}
+
+TEST_CASE("painter_order: ベベル付きでも深度バッファありの描画とほぼ一致する") {
+    // ベベルは側面と同じく「奥→手前に並べる面」に入る。前面・背面のキャップは同じ文字のどの面より
+    // 手前 (奥) の平面にあるので、最後に描く規則はそのまま成り立つ
+    ShapeGlyphs src;
+    TextMeshParams p;
+    p.extrude.depth = 60.0f;
+    p.extrude.bevel = {BevelSides::Both, BevelProfile::Round, 5.0f, 8.0f, 4};
+    p.layout.letter_spacing = -5.0f;
+    const TextMesh mesh = build_text_mesh(U"LOCT", src, p);
+    REQUIRE(mesh.glyphs.size() == 4);
+    const float angles[][3] = {{0, 0, 0},  {0, 30, 0},    {0, 60, 0},  {30, 0, 0},   {25, 35, 0},
+                               {-30, 50, 20}, {0, 150, 0}, {60, -30, 10}, {45, 45, 45}, {10, -75, -10}};
+    for (const auto& a : angles) {
+        // 奥行きの差が 1px 以下の取り違えは見た目に出ない
+        const double ratio = mismatch_ratio(mesh, rotation_xyz(a[0], a[1], a[2]), 0.5f, 1.0f);
+        INFO("rx=" << a[0] << " ry=" << a[1] << " rz=" << a[2] << " mismatch=" << ratio);
         CHECK(ratio < 0.02);
     }
 }
