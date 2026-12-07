@@ -17,7 +17,8 @@ cbuffer Scene : register(b0) {
     float3 eye_pos;      float exposure;
     float env_rotation;  float env_intensity; uint view_mode; float key_light;
     float env_max_level; float3 key_dir;
-    Material materials[4];  // 0 前面, 1 ベベル, 2 側面, 3 背面 (core の face_material_slot)
+    // 縁の番号 (0 = 文字, 1〜4 = 縁取り) * 4 + 面 (0 前面, 1 ベベル, 2 側面, 3 背面)。core の mesh_material_slot
+    Material materials[20];
 };
 
 Texture2D<float4> env_map : register(t0);
@@ -53,6 +54,12 @@ uint material_slot(uint group) {
     if (group == 2) return 2;                // 側面
     if (group == 4) return 3;                // 背面
     return 0;                                // 前面
+}
+
+// 頂点の face (group | segment << 8 | layer << 16) → 材質の番号 (core の mesh_material_slot と同じ)
+uint mesh_material_slot(uint face) {
+    uint layer = min((face >> 16) & 0xff, 4u);
+    return layer * 4 + material_slot(face & 0xff);
 }
 
 // 環境の回転 (縦軸まわり、core の rotate_environment_direction と同じ)
@@ -94,7 +101,8 @@ float3 face_debug_color(uint face) {
     uint group = face & 0xff;
     uint seg = (face >> 8) & 0xff;
     float3 c[5] = { float3(1, 1, 1), float3(1, 0.6, 0.1), float3(0.2, 0.5, 1), float3(0.2, 0.9, 0.3), float3(0.8, 0.2, 0.8) };
-    float shade = 1.0 - 0.08 * (seg % 4);
+    uint layer = (face >> 16) & 0xff;
+    float shade = (1.0 - 0.08 * (seg % 4)) * (1.0 - 0.15 * min(layer, 4u));
     return c[min(group, 4u)] * shade;
 }
 
@@ -106,7 +114,7 @@ float4 psmain(VSOut i) : SV_Target {
     if (view_mode == 1) return float4(N * 0.5 + 0.5, 1.0);          // 法線 (検証用)
     if (view_mode == 2) return float4(face_debug_color(i.face), 1.0);  // 面の種類 (検証用)
 
-    Material m = materials[material_slot(i.face & 0xff)];
+    Material m = materials[mesh_material_slot(i.face)];
     float rough = saturate(m.roughness);
     float metal = saturate(m.metallic);
     float n_dot_v = max(dot(N, V), 1e-4);

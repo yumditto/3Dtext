@@ -3,6 +3,7 @@
 add_library(text3d_core STATIC
   src/alias.cpp
   src/bevel.cpp
+  src/border.cpp
   src/camera.cpp
   src/environment.cpp
   src/extrude.cpp
@@ -18,6 +19,7 @@ add_library(text3d_core STATIC
   src/shading.cpp
   src/spike_scene.cpp
   src/tessellate.cpp
+  src/text_animator.cpp
   src/text_mesh.cpp
 )
 add_library(text3d::core ALIAS text3d_core)

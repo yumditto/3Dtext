@@ -49,3 +49,13 @@ TEST_CASE("エイリアス: 数値の読み取り") {
     CHECK_FALSE(parse_alias_number("").has_value());
     CHECK_FALSE(parse_alias_number("1.0x").has_value());
 }
+
+TEST_CASE("エイリアス: トラックバーの値をずらす (移動は残す)") {
+    CHECK(offset_track_value("10.00", 5.0, 2, -3600, 3600).value() == "15.00");
+    CHECK(offset_track_value("0.00,360.00,直線移動", 30.0, 2, -3600, 3600).value() == "30.00,390.00,直線移動");
+    CHECK(offset_track_value("0.00,90.00,180.00,補間移動,0", -10.0, 2, -3600, 3600).value() ==
+          "-10.00,80.00,170.00,補間移動,0");
+    CHECK(offset_track_value("3590.00", 20.0, 2, -3600, 3600).value() == "3600.00");
+    CHECK_FALSE(offset_track_value("直線移動", 1.0, 2, -3600, 3600).has_value());
+    CHECK_FALSE(offset_track_value("", 1.0, 2, -3600, 3600).has_value());
+}

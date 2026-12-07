@@ -26,6 +26,7 @@
 #include "text3d/lighting.hpp"
 #include "text3d/pbr.hpp"
 #include "text3d/render_order.hpp"
+#include "text3d/text_animator.hpp"
 #include "text3d/text_mesh.hpp"
 
 using namespace text3d;
@@ -143,6 +144,19 @@ struct Options {
     int width = 960, height = 540, ss = 3;
     float env_rotation = 0.0f, env_intensity = 1.0f, key_light = 1.0f, exposure = 1.0f;
     std::string background = "studio";  // studio / black / none
+    // 縁取り: --border 太さ,奥ずらし,質感[,色 RRGGBB[,ベベル幅[,厚み]]] を内側から順に (最大4本)
+    struct Border {
+        BorderLayerParams params;
+        std::string material = "black";
+        Vec3 tint{1, 1, 1};
+    };
+    std::vector<Border> borders;
+    std::string border_join = "round";
+    // 文字アニメ: --progress を指定すると有効 (0〜1)
+    float progress = -1.0f;
+    std::string anim_unit = "chars", anim_order = "forward", anim_easing = "backout", anim_direction = "in";
+    float anim_overlap = 0.6f;
+    float anim_from[7] = {0, 0, -300, 0, 90, 0, 0};  // x,y,z,rx,ry,rz,拡大率(0〜)
     std::string out = "preview.ppm";
 };
 
@@ -169,6 +183,34 @@ PbrMaterial material_arg(const std::string& name, float roughness_scale) {
     PbrMaterial m = preset_material(p);
     m.roughness = std::clamp(m.roughness * roughness_scale, 0.0f, 1.0f);
     return m;
+}
+
+Vec3 hex_to_linear(const std::string& hex) {
+    const unsigned long v = std::strtoul(hex.c_str(), nullptr, 16);
+    return srgb_to_linear(Vec3{static_cast<float>((v >> 16) & 0xff) / 255.0f, static_cast<float>((v >> 8) & 0xff) / 255.0f,
+                               static_cast<float>(v & 0xff) / 255.0f});
+}
+
+Options::Border parse_border(const std::string& arg) {
+    std::vector<std::string> f;
+    size_t start = 0;
+    while (true) {
+        const size_t comma = arg.find(',', start);
+        f.push_back(arg.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    Options::Border b;
+    if (f.size() > 0) b.params.width = static_cast<float>(std::atof(f[0].c_str()));
+    if (f.size() > 1) b.params.step_back = static_cast<float>(std::atof(f[1].c_str()));
+    if (f.size() > 2) b.material = f[2];
+    if (f.size() > 3 && !f[3].empty()) b.tint = hex_to_linear(f[3]);
+    if (f.size() > 4) {
+        const float w = static_cast<float>(std::atof(f[4].c_str()));
+        if (w > 0.0f) b.params.bevel = {BevelSides::Front, BevelProfile::Round, w, w, 4};
+    }
+    if (f.size() > 5) b.params.thickness = static_cast<float>(std::atof(f[5].c_str()));
+    return b;
 }
 
 bool parse(int argc, char** argv, Options& o) {
@@ -201,6 +243,25 @@ bool parse(int argc, char** argv, Options& o) {
         else if (k == "--key-light") o.key_light = f();
         else if (k == "--exposure") o.exposure = f();
         else if (k == "--background") o.background = next();
+        else if (k == "--border") o.borders.push_back(parse_border(next()));
+        else if (k == "--border-join") o.border_join = next();
+        else if (k == "--progress") o.progress = f();
+        else if (k == "--anim-unit") o.anim_unit = next();
+        else if (k == "--anim-order") o.anim_order = next();
+        else if (k == "--anim-easing") o.anim_easing = next();
+        else if (k == "--anim-direction") o.anim_direction = next();
+        else if (k == "--anim-overlap") o.anim_overlap = f();
+        else if (k == "--anim-from") {
+            // x,y,z,rx,ry,rz,scale
+            std::string v = next();
+            size_t start = 0;
+            for (int n = 0; n < 7; ++n) {
+                const size_t comma = v.find(',', start);
+                o.anim_from[n] = static_cast<float>(std::atof(v.substr(start, comma - start).c_str()));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+        }
         else if (k == "--out") o.out = next();
         else {
             std::fprintf(stderr, "unknown option %s\n", k.c_str());
@@ -243,18 +304,57 @@ int main(int argc, char** argv) {
     mp.extrude.bevel.depth = o.bevel_depth;
     mp.extrude.bevel.segments = std::clamp(o.bevel_segments, 1, kMaxBevelSegments);
     if (o.bevel_width <= 0.0f || o.bevel_depth <= 0.0f) mp.extrude.bevel.sides = BevelSides::None;
-    const TextMesh mesh = build_text_mesh(utf8_to_utf32(o.text), source, mp);
-    TriangleList tris = concat_triangles(mesh);
+    const BorderJoin join = o.border_join == "miter"    ? BorderJoin::Miter
+                            : o.border_join == "square" ? BorderJoin::Square
+                                                        : BorderJoin::Round;
+    for (auto& b : o.borders) {
+        b.params.join = join;
+        mp.borders.layers.push_back(b.params);
+    }
+    const bool animated = o.progress >= 0.0f;
+    mp.borders_per_glyph = animated && o.anim_unit != "whole";
+    const std::u32string text32 = utf8_to_utf32(o.text);
+    const TextMesh mesh = build_text_mesh(text32, source, mp);
+    TriangleList tris;
+    if (animated) {
+        TextAnimParams ap;
+        ap.unit = o.anim_unit == "words"    ? AnimUnit::Words
+                  : o.anim_unit == "lines"  ? AnimUnit::Lines
+                  : o.anim_unit == "whole"  ? AnimUnit::Whole
+                                            : AnimUnit::CharactersExcludingSpaces;
+        ap.order = o.anim_order == "reverse"  ? AnimOrder::Reverse
+                   : o.anim_order == "random" ? AnimOrder::Random
+                   : o.anim_order == "center" ? AnimOrder::CenterOut
+                   : o.anim_order == "outside" ? AnimOrder::OutsideIn
+                                               : AnimOrder::Forward;
+        ap.easing = o.anim_easing == "linear"     ? Easing::Linear
+                    : o.anim_easing == "easeout"  ? Easing::EaseOut
+                    : o.anim_easing == "elastic"  ? Easing::ElasticOut
+                    : o.anim_easing == "bounce"   ? Easing::BounceOut
+                                                  : Easing::BackOut;
+        ap.direction = o.anim_direction == "out" ? AnimDirection::Out : AnimDirection::In;
+        ap.overlap = o.anim_overlap;
+        ap.transform.position = {o.anim_from[0], o.anim_from[1], o.anim_from[2]};
+        ap.transform.rotation_deg = {o.anim_from[3], o.anim_from[4], o.anim_from[5]};
+        ap.transform.scale = {o.anim_from[6], o.anim_from[6], o.anim_from[6]};
+        tris = animate_text_mesh(mesh, text32, ap, o.progress);
+    } else {
+        tris = concat_triangles(mesh);
+    }
     const auto t_mesh = std::chrono::steady_clock::now();
 
     const EnvMips env = prefilter_environment(make_studio_environment(1024), 6, 64);
     const auto t_env = std::chrono::steady_clock::now();
 
-    FaceMaterials fm;
+    MeshMaterials mm;
+    FaceMaterials& fm = mm.text;
     fm.front = material_arg(o.front, o.roughness_scale);
     fm.bevel = material_arg(o.bevel, o.roughness_scale);
     fm.side = material_arg(o.side, o.roughness_scale);
     fm.back = fm.side;
+    for (size_t i = 0; i < o.borders.size() && i < mm.borders.size(); ++i) {
+        mm.borders[i] = uniform_face_materials(tinted(material_arg(o.borders[i].material, o.roughness_scale), o.borders[i].tint));
+    }
     LightingParams lp;
     lp.env_rotation_deg = o.env_rotation;
     lp.env_intensity = o.env_intensity;
@@ -301,7 +401,7 @@ int main(int argc, char** argv) {
         const int x1 = std::min(W - 1, static_cast<int>(std::ceil(std::max({v[0].sx, v[1].sx, v[2].sx}))));
         const int y0 = std::max(0, static_cast<int>(std::floor(std::min({v[0].sy, v[1].sy, v[2].sy}))));
         const int y1 = std::min(H - 1, static_cast<int>(std::ceil(std::max({v[0].sy, v[1].sy, v[2].sy}))));
-        const PbrMaterial& mat = face_material(fm, v[0].face);
+        const PbrMaterial& mat = mesh_material(mm, v[0].face);
         for (int y = y0; y <= y1; ++y) {
             for (int x = x0; x <= x1; ++x) {
                 const float px = static_cast<float>(x) + 0.5f, py = static_cast<float>(y) + 0.5f;

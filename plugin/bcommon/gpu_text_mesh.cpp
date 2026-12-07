@@ -25,10 +25,21 @@ std::u16string to_u16(const std::wstring& s) {
 }  // namespace
 
 std::wstring GpuTextParams::key() const {
-    wchar_t buf[160];
-    std::swprintf(buf, std::size(buf), L"%.4f|%.4f|%.4f|%.4f|%d|", static_cast<double>(size), static_cast<double>(depth),
-                  static_cast<double>(bevel_width), static_cast<double>(bevel_depth), bevel_segments);
-    return buf + font + L'\x1f' + text;
+    wchar_t buf[256];
+    std::swprintf(buf, std::size(buf), L"%.4f|%.4f|%.4f|%.4f|%d|%d|%d|%.4f|%.4f|%d|", static_cast<double>(size),
+                  static_cast<double>(depth), static_cast<double>(bevel_width), static_cast<double>(bevel_depth),
+                  bevel_segments, static_cast<int>(bevel_profile), static_cast<int>(bevel_sides),
+                  static_cast<double>(letter_spacing), static_cast<double>(line_spacing), static_cast<int>(align));
+    std::wstring k = buf;
+    for (const auto& b : borders) {
+        std::swprintf(buf, std::size(buf), L"B%.4f|%.4f|%.4f|%d|%d|%d|%.4f|%.4f|%d|", static_cast<double>(b.width),
+                      static_cast<double>(b.thickness), static_cast<double>(b.step_back), static_cast<int>(b.join),
+                      static_cast<int>(b.bevel.sides), static_cast<int>(b.bevel.profile),
+                      static_cast<double>(b.bevel.width), static_cast<double>(b.bevel.depth), b.bevel.segments);
+        k += buf;
+    }
+    if (borders_per_glyph) k += L"G|";
+    return k + font + L'\x1f' + text;
 }
 
 GpuTextMesh build_gpu_text_mesh(EDIT_SECTION* edit, IDWriteFactory2* factory, const GpuTextParams& params) {
@@ -50,17 +61,23 @@ GpuTextMesh build_gpu_text_mesh(EDIT_SECTION* edit, IDWriteFactory2* factory, co
     if (!source.valid()) return out;
 
     TextMeshParams mp;
-    mp.layout.align = Align::Center;
+    mp.layout.align = params.align;
+    mp.layout.letter_spacing = params.letter_spacing;
+    mp.layout.line_spacing = params.line_spacing;
     mp.extrude.depth = params.depth;
-    mp.extrude.bevel.sides = BevelSides::Front;
-    mp.extrude.bevel.profile = BevelProfile::Round;
+    mp.extrude.bevel.sides = params.bevel_sides;
+    mp.extrude.bevel.profile = params.bevel_profile;
     mp.extrude.bevel.width = params.bevel_width;
     mp.extrude.bevel.depth = params.bevel_depth;
     mp.extrude.bevel.segments = std::clamp(params.bevel_segments, 1, kMaxBevelSegments);
+    mp.borders.layers = params.borders;
+    mp.borders_per_glyph = params.borders_per_glyph;
 
-    const TextMesh mesh = build_text_mesh(utf16_to_utf32(to_u16(params.text)), source, mp);
-    out.vertices = to_gpu_vertices(concat_triangles(mesh));
-    out.bounds = mesh.bounds;
+    out.text = utf16_to_utf32(to_u16(params.text));
+    auto mesh = std::make_shared<TextMesh>(build_text_mesh(out.text, source, mp));
+    out.vertices = to_gpu_vertices(concat_triangles(*mesh));
+    out.bounds = mesh->bounds;
+    out.mesh = std::move(mesh);
     out.ok = true;
     out.build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return out;

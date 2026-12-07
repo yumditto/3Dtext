@@ -3,7 +3,11 @@
 AviUtl ExEdit2 (AviUtl2) 向けの 3D テキスト拡張機能です。
 フォントのアウトラインを押し出し・ベベルした立体文字を、ネイティブ処理で軽く描くことを目指しています。
 
-現在は **フェーズB2a (B方式の金属の質感: 環境マップの映り込み・面ごとの質感)** の段階です。
+現在は **フェーズB3 (複数の縁取り)** の段階です。
+B方式の本番プラグイン `text3d_b.aux2` に、メディアオブジェクト「3Dテキスト（質感）」と、
+マウスで向きを変えられる「3Dテキスト エディタ」ウィンドウが入っています。
+「3Dテキスト（質感）」には、遊技文字のような縁取りを最大 4 本 (1 本ずつ質感・色・太さ・奥ずらしなど) 付けられ、
+文字ごとの登場・退場アニメーション (単位・順番・重なり・カーブ + 位置・回転・拡大率) も内蔵しています。
 A方式 (本体の `draw_poly` で描く `text3d.auf2`) はフェーズA2 (ベベルと面ごとの色) までで区切り、
 金属の映り込みなどの質感は B方式 (自前 D3D11 描画) で作ります。
 
@@ -18,6 +22,7 @@ plugin/               AviUtl2 プラグイン層 (Windows 専用)。ロジック
   bcommon/            B方式の共通部品 (自前 D3D11 レンダラ、シェーダ shaders/*.hlsl、文字メッシュの GPU 頂点化)
   bspike/             フェーズB1 の検証用メディアオブジェクト text3d_bspike.auf2
   editor_spike/       フェーズB1.5 の検証用汎用プラグイン text3d_editor_spike.aux2 (3D編集ウィンドウ + メディアオブジェクト)
+  text3d_b/           B方式の本番プラグイン text3d_b.aux2 (メディアオブジェクト「3Dテキスト（質感）」+ 3Dテキスト エディタ)
 tests/                core の単体テスト (doctest)
 tools/preview/        CPU 試し描きツール (Linux 用。FreeType で字形を読み、core の式で金属の質感を画像にする)
 third_party/
@@ -49,7 +54,7 @@ cmake --build build --config Release
 ctest --test-dir build -C Release
 ```
 
-`build\plugin\text3d\Release\text3d.auf2` (本体)、`build\plugin\spike\Release\text3d_spike.auf2` と
+`build\plugin\text3d_b\Release\text3d_b.aux2` (B方式の本体)、`build\plugin\text3d\Release\text3d.auf2` (A方式)、`build\plugin\spike\Release\text3d_spike.auf2` と
 `build\plugin\bspike\Release\text3d_bspike.auf2`・`build\plugin\editor_spike\Release\text3d_editor_spike.aux2` (検証用) ができます。
 
 ### Linux (コアのテストのみ)
@@ -82,6 +87,15 @@ cmake --build build
 
 質感の名前: `gold` `silver` `copper` `chrome` `red` `blue` `green` `pinkgold` `white` `black`。
 
+縁取りは `--border 太さ,奥ずらし,質感[,色 RRGGBB[,ベベル[,厚み]]]` を内側から順に並べます (最大 4 本)。
+角の形は `--border-join round|miter|square`。
+文字アニメは `--progress 0〜1` で有効になり、`--anim-from x,y,z,rx,ry,rz,拡大率` `--anim-unit` `--anim-order` `--anim-easing` `--anim-overlap` で指定します。
+
+```sh
+./build/tools/preview/text3d_preview --text 激熱 --embolden 10 --material gold \
+    --border 10,3,black --border 8,3,silver,b040ff,2 --border 7,3,green,,2 --border 6,3,black --out borders.ppm
+```
+
 ### CMake オプション
 
 | オプション | 既定 | 内容 |
@@ -103,6 +117,8 @@ submodule を上げるときは `third_party/aviutl2_sdk_mirror/CHANGELOG.md` �
 文字列 ─ layout (改行・字間・揃え) ─┐
 フォント (plugin: DirectWrite) ─ outline (曲線の平坦化) ─ tessellate (重なり解消・三角形分割)
    ─ bevel (段ごとの輪郭を Clipper2 で作り、帯を三角形分割) ─ extrude (押し出し + ベベル、頂点に面の種類 FaceId)
+   ─ border (全文字の輪郭を合わせて外へ広げ、縁取りごとに押し出す。FaceId::layer = 縁取りの番号)
+   ─ text_animator (文字・単語・行ごとの重みから、文字ごとの位置・回転・拡大を頂点にかける)
    └→ render_order (カメラなし用の並べ替え) → material (面ごとの色) → draw_poly   … A方式
    └→ GPU 頂点 (面の種類つき) → 自前 D3D11 (environment の映り込み + pbr の質感 = lighting) … B方式
 ```
@@ -121,6 +137,9 @@ B方式の明るさの式は core の `lighting` (`shade_surface`) が基準で�
 - フェーズB1 (B方式の検証 #9〜#13): [docs/phaseB1-spike.md](docs/phaseB1-spike.md)
 - フェーズB1.5 (3D編集ウィンドウの検証 #14〜#18): [docs/phaseB1_5-editor-window.md](docs/phaseB1_5-editor-window.md)
 - フェーズB2a (金属の質感): [docs/phaseB2a-material.md](docs/phaseB2a-material.md)
+- フェーズB2b (本番プラグイン `text3d_b.aux2`): [docs/phaseB2b-plugin.md](docs/phaseB2b-plugin.md)
+- フェーズB3 (複数の縁取り): [docs/phaseB3-borders.md](docs/phaseB3-borders.md)
+- 文字アニメ (内蔵): [docs/text-animation.md](docs/text-animation.md)
 
 ## フェーズ0 の検証
 

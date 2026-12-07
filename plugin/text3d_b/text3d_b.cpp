@@ -1,0 +1,1200 @@
+//----------------------------------------------------------------------------------
+//	3Dテキスト B方式 本番プラグイン (text3d_b.aux2) フェーズB2b / B3 (複数の縁取り)
+//
+//	1 つの汎用プラグイン (.aux2) の中で、次の 2 つを登録する。
+//	  - メディアオブジェクト「3Dテキスト（質感）」(register_filter_plugin)。
+//	    自前の D3D11 で金属の質感の文字を描き、オブジェクトの画像として本体に渡す (B方式)
+//	  - ウィンドウ「3Dテキスト エディタ」(register_window_client)。選択中のオブジェクトを 3D で表示し、
+//	    マウスで回した結果を call_edit_section でオブジェクトの設定へ書き戻す (Undo できる)
+//	同じ DLL の中なので、ウィンドウはフィルタが最後に描いた内容 (メッシュと設定) をメモリで共有して描く。
+//
+//	検証 (B1・B1.5) で確かめた前提:
+//	  - .aux2 からメディアオブジェクトとウィンドウを同時に登録できる (#14)
+//	  - ウィンドウは自前のデバイスで描く (本体のデバイスを UI スレッドから同時に使ってよいか不明なため) (#15)
+//	  - set_effect_item_value / set_effect_data_value で書き戻せる。項目名 = 設定名 (#16)
+//	手順は docs/phaseB2b-plugin.md、縁取りは docs/phaseB3-borders.md
+//----------------------------------------------------------------------------------
+#include "aviutl2_sdk.hpp"
+
+#include <d3d11_1.h>
+#include <dxgi1_2.h>
+#include <windowsx.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../text3d/dwrite_glyph_source.hpp"
+#include "d3d_renderer.hpp"
+#include "gpu_text_mesh.hpp"
+#include "material_items.hpp"
+#include "text3d/alias.hpp"
+#include "text3d/bevel.hpp"
+#include "text3d/camera.hpp"
+#include "text3d/text_animator.hpp"
+
+namespace {
+
+using namespace text3d;
+using text3d::win::GpuVertex;
+using Microsoft::WRL::ComPtr;
+
+constexpr wchar_t kFilterName[] = L"3Dテキスト（質感）";
+constexpr wchar_t kWindowName[] = L"3Dテキスト エディタ";
+constexpr wchar_t kWindowClass[] = L"Text3DBEditorWindow";
+constexpr wchar_t kViewClass[] = L"Text3DBEditorView";
+// ウィンドウから書き戻す設定項目の名前 (設定名 = エイリアスのキー。B1.5 #16 で確認済み)
+constexpr wchar_t kItemRotX[] = L"X軸回転";
+constexpr wchar_t kItemRotY[] = L"Y軸回転";
+constexpr wchar_t kItemView[] = L"視点";
+
+constexpr UINT WM_APP_EVENT = WM_APP + 1;    // wparam = EVENT_TYPE
+constexpr UINT WM_APP_RENDERED = WM_APP + 2;  // フィルタが描き終えた (共有の内容を更新した)
+constexpr int kBarHeight = 30;
+constexpr int IDC_LIVE = 1001;
+constexpr int IDC_STATUS = 1002;
+constexpr int IDC_RESET_VIEW = 1003;
+constexpr UINT_PTR kPlayTimer = 1;      // 再生中に現在のフレームを追いかけるタイマー
+constexpr UINT kPlayTimerMs = 15;
+
+//---------------------------------------------------------------------
+//	ログ
+//---------------------------------------------------------------------
+LOG_HANDLE* g_logger = nullptr;
+ComPtr<IDWriteFactory2> g_dwrite;
+
+void log_info(const std::wstring& message) {
+    if (g_logger && g_logger->info) g_logger->info(g_logger, message.c_str());
+}
+void log_warn(const std::wstring& message) {
+    if (g_logger && g_logger->warn) g_logger->warn(g_logger, message.c_str());
+}
+
+template <typename... Args>
+std::wstring format(const wchar_t* fmt, Args... args) {
+    wchar_t buf[2048];
+    std::swprintf(buf, std::size(buf), fmt, args...);
+    return buf;
+}
+
+//---------------------------------------------------------------------
+//	フィルタとウィンドウで共有するもの
+//---------------------------------------------------------------------
+// 汎用データ項目「視点」の中身 (オブジェクトに保存される。B1.5 と同じ形)
+struct ViewData {
+    int version = 1;
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+    float distance = 1024.0f;
+};
+
+// 文字列から作ったメッシュ。文字アニメはこれを元にフレームごとに頂点を動かす
+struct MeshSource {
+    std::vector<GpuVertex> rest;  // 動かしていない頂点
+    std::shared_ptr<const TextMesh> mesh;
+    std::u32string text;
+};
+
+// フィルタが描いた内容 (フレームごと)。ウィンドウはこれを同じシェーダで描く。
+// 頂点そのものはフレームごとに持たず (メモリを食うため)、元のメッシュと文字アニメの進み具合を持つ
+struct RenderedObject {
+    std::shared_ptr<const MeshSource> source;
+    std::uint64_t version = 0;  // 全インスタンスで一意 (頂点バッファのキャッシュ判定用)
+    bool animated = false;      // 文字アニメあり
+    TextAnimParams anim;
+    float progress = 1.0f;
+    float rx = 0.0f, ry = 0.0f, rz = 0.0f;
+    ViewData view;
+    MeshMaterials materials;  // 文字と縁取りごとの質感
+    float exposure = 1.0f;
+    float env_intensity = 1.0f;
+    float env_rotation = 0.0f;
+    float key_light = 1.0f;
+    bool culling = true;
+    int out_width = 1920, out_height = 1080;
+};
+
+// オブジェクトごと・シーンのフレームごとに覚える。再生中は本体が表示より先のフレームを描く (先読み) ことがあり、
+// 「最後に描いたフレーム」を見せるとエディタが先へ進んでしまうため、エディタは表示中のフレームの内容を引く
+constexpr std::size_t kMaxRememberedFrames = 4000;
+struct ObjectFrames {
+    std::map<int, RenderedObject> frames;  // キー = シーン基準のフレーム番号
+    int last_frame = 0;                    // 最後に描いたフレーム
+};
+std::mutex g_registry_mutex;
+std::map<OBJECT_HANDLE, ObjectFrames> g_registry;
+
+void remember_frame(OBJECT_HANDLE handle, int frame, const RenderedObject& r) {
+    const std::lock_guard lock(g_registry_mutex);
+    ObjectFrames& of = g_registry[handle];
+    of.frames[frame] = r;
+    of.last_frame = frame;
+    // 多くなりすぎたら、いま描いたフレームから遠い方から捨てる
+    while (of.frames.size() > kMaxRememberedFrames) {
+        const auto first = of.frames.begin();
+        const auto last = std::prev(of.frames.end());
+        if (frame - first->first > last->first - frame) {
+            of.frames.erase(first);
+        } else {
+            of.frames.erase(last);
+        }
+    }
+}
+
+// frame に一番近いフレームの内容 (frame < 0 なら最後に描いたもの)
+bool find_frame(OBJECT_HANDLE handle, int frame, RenderedObject& out) {
+    const std::lock_guard lock(g_registry_mutex);
+    const auto it = g_registry.find(handle);
+    if (it == g_registry.end() || it->second.frames.empty()) return false;
+    const auto& frames = it->second.frames;
+    if (frame < 0) frame = it->second.last_frame;
+    auto hit = frames.lower_bound(frame);
+    if (hit == frames.end()) {
+        hit = std::prev(frames.end());
+    } else if (hit->first != frame && hit != frames.begin()) {
+        const auto before = std::prev(hit);
+        if (frame - before->first <= hit->first - frame) hit = before;
+    }
+    out = hit->second;
+    return true;
+}
+std::atomic<std::uint64_t> g_mesh_version{0};
+HWND g_window = nullptr;
+EDIT_HANDLE* g_edit = nullptr;
+std::thread g_env_warmup;  // 既定の環境マップを先に作っておく (最初の描画で止まらないように)
+
+// 文字アニメをかけた頂点の作り置き (フィルタはインスタンスごと、ウィンドウは 1 つ)
+struct AnimCache {
+    const MeshSource* source = nullptr;
+    std::wstring key;
+    std::vector<GpuVertex> vertices;
+    std::uint64_t version = 0;
+};
+
+std::wstring anim_key(const RenderedObject& r) {
+    const TextAnimParams& a = r.anim;
+    const AnimTransform& t = a.transform;
+    wchar_t buf[512];
+    std::swprintf(buf, std::size(buf), L"%llu|%d|%d|%d|%d|%.5f|%u|%.4f,%.4f,%.4f|%.4f,%.4f,%.4f|%.5f,%.5f,%.5f|%.6f",
+                  static_cast<unsigned long long>(r.version), static_cast<int>(a.unit), static_cast<int>(a.order),
+                  static_cast<int>(a.direction), static_cast<int>(a.easing), static_cast<double>(a.overlap), a.seed,
+                  static_cast<double>(t.position.x), static_cast<double>(t.position.y), static_cast<double>(t.position.z),
+                  static_cast<double>(t.rotation_deg.x), static_cast<double>(t.rotation_deg.y),
+                  static_cast<double>(t.rotation_deg.z), static_cast<double>(t.scale.x), static_cast<double>(t.scale.y),
+                  static_cast<double>(t.scale.z), static_cast<double>(r.progress));
+    std::wstring key = buf;
+    for (float c : a.custom_curve) {
+        std::swprintf(buf, std::size(buf), L",%.5f", static_cast<double>(c));
+        key += buf;
+    }
+    return key;
+}
+
+// 描く頂点と、頂点バッファのキャッシュ判定用の版 (version) を決める
+const std::vector<GpuVertex>* resolve_vertices(const RenderedObject& r, AnimCache& cache, std::uint64_t& version) {
+    version = r.version;
+    if (!r.source) return nullptr;
+    const MeshSource& src = *r.source;
+    // 文字アニメなし、または動き終わり (登場の最後・退場の前) なら元の頂点
+    const bool at_rest = !r.animated || !src.mesh ||
+                         (r.anim.direction == AnimDirection::In ? r.progress >= 1.0f : r.progress <= 0.0f);
+    if (at_rest) return &src.rest;
+    std::wstring key = anim_key(r);
+    if (cache.source != &src || cache.key != key) {
+        cache.vertices = win::to_gpu_vertices(animate_text_mesh(*src.mesh, src.text, r.anim, r.progress));
+        cache.source = &src;
+        cache.key = std::move(key);
+        cache.version = ++g_mesh_version;
+    }
+    version = cache.version;
+    return &cache.vertices;
+}
+
+//---------------------------------------------------------------------
+//	メディアオブジェクト「3Dテキスト（質感）」
+//---------------------------------------------------------------------
+FILTER_ITEM_SELECT::ITEM align_list[] = {
+    {L"左揃え", static_cast<int>(Align::Left)},
+    {L"中央揃え", static_cast<int>(Align::Center)},
+    {L"右揃え", static_cast<int>(Align::Right)},
+    {nullptr, 0},
+};
+FILTER_ITEM_SELECT::ITEM bevel_profile_list[] = {
+    {L"丸み", static_cast<int>(BevelProfile::Round)},
+    {L"平ら", static_cast<int>(BevelProfile::Flat)},
+    {L"くぼみ", static_cast<int>(BevelProfile::Concave)},
+    {nullptr, 0},
+};
+FILTER_ITEM_SELECT::ITEM bevel_sides_list[] = {
+    {L"前面のみ", static_cast<int>(BevelSides::Front)},
+    {L"前後", static_cast<int>(BevelSides::Both)},
+    {nullptr, 0},
+};
+FILTER_ITEM_SELECT::ITEM msaa_list[] = {
+    {L"なし", 1}, {L"2倍", 2}, {L"4倍", 4}, {L"8倍", 8}, {nullptr, 0},
+};
+
+auto text_item = FILTER_ITEM_TEXT(L"テキスト", L"大当り");
+auto font_item = FILTER_ITEM_FONT(L"フォント", L"MS UI Gothic");
+auto size_item = FILTER_ITEM_TRACK(L"サイズ", 200.0, 1.0, 2000.0, 0.1);
+auto letter_spacing_item = FILTER_ITEM_TRACK(L"字間", 0.0, -500.0, 500.0, 0.1);
+auto line_spacing_item = FILTER_ITEM_TRACK(L"行間", 0.0, -500.0, 500.0, 0.1);
+auto align_item = FILTER_ITEM_SELECT(L"揃え", static_cast<int>(Align::Center), align_list);
+
+auto group_shape = FILTER_ITEM_GROUP(L"形");
+auto depth_item = FILTER_ITEM_TRACK(L"奥行き", 40.0, 0.0, 2000.0, 0.1);
+auto bevel_profile_item = FILTER_ITEM_SELECT(L"ベベルの形", static_cast<int>(BevelProfile::Round), bevel_profile_list);
+auto bevel_sides_item = FILTER_ITEM_SELECT(L"ベベルの向き", static_cast<int>(BevelSides::Front), bevel_sides_list);
+auto bevel_width_item = FILTER_ITEM_TRACK(L"ベベルの幅", 6.0, 0.0, 200.0, 0.1);
+auto bevel_depth_item = FILTER_ITEM_TRACK(L"ベベルの深さ", 6.0, 0.0, 1000.0, 0.1);
+auto bevel_segments_item = FILTER_ITEM_TRACK(L"ベベルの段数", 4.0, 1.0, static_cast<double>(kMaxBevelSegments), 1.0);
+
+auto group_material = FILTER_ITEM_GROUP(L"質感");
+auto front_material_item = FILTER_ITEM_SELECT(L"前面の質感", 0, win::kMaterialPresetItems);
+auto bevel_material_item = FILTER_ITEM_SELECT(L"ベベルの質感", 0, win::kMaterialPresetItems);
+auto side_material_item = FILTER_ITEM_SELECT(L"側面の質感", 0, win::kMaterialPresetItems);
+auto roughness_item = FILTER_ITEM_TRACK(L"粗さの倍率(%)", 100.0, 0.0, 400.0, 1.0);
+
+// 縁取り: 「縁取りの数」で使う本数を選び、使わない縁取りのグループは隠す (FILTER_ITEM_HIDE_RULE)
+FILTER_ITEM_SELECT::ITEM border_count_list[] = {
+    {L"なし", 0}, {L"1本", 1}, {L"2本", 2}, {L"3本", 3}, {L"4本", 4}, {nullptr, 0},
+};
+FILTER_ITEM_SELECT::ITEM border_join_list[] = {
+    {L"丸い", static_cast<int>(BorderJoin::Round)},
+    {L"とがった", static_cast<int>(BorderJoin::Miter)},
+    {L"平ら", static_cast<int>(BorderJoin::Square)},
+    {nullptr, 0},
+};
+constexpr wchar_t kItemBorderCount[] = L"縁取りの数";
+auto group_border = FILTER_ITEM_GROUP(L"縁取り");
+auto border_count_item = FILTER_ITEM_SELECT(kItemBorderCount, 1, border_count_list);
+auto border_join_item = FILTER_ITEM_SELECT(L"縁取りの角", static_cast<int>(BorderJoin::Round), border_join_list);
+
+// 1 本分の項目。設定名は「縁取りN::太さ」の形 (画面には「太さ」と出る)
+struct BorderItems {
+    FILTER_ITEM_GROUP group;
+    FILTER_ITEM_TRACK width;
+    FILTER_ITEM_TRACK step_back;
+    FILTER_ITEM_TRACK thickness;
+    FILTER_ITEM_TRACK bevel;
+    FILTER_ITEM_SELECT material;
+    FILTER_ITEM_COLOR color;
+    FILTER_ITEM_HIDE_RULE hide;  // まとまり (グループ) を隠す
+    // 項目も 1 つずつ隠す (実機ではグループを隠しても中の項目が残ったため。12/07 ゆむさん報告)
+    FILTER_ITEM_HIDE_RULE hide_items[6];
+};
+#define TEXT3D_BORDER_ITEMS(N, WIDTH, MATERIAL, COLOR)                                                          \
+    BorderItems {                                                                                               \
+        FILTER_ITEM_GROUP(L"縁取り" #N), FILTER_ITEM_TRACK(L"縁取り" #N L"::太さ", WIDTH, 0.0, 200.0, 0.1),    \
+            FILTER_ITEM_TRACK(L"縁取り" #N L"::奥ずらし", 2.0, 0.0, 500.0, 0.1),                                \
+            FILTER_ITEM_TRACK(L"縁取り" #N L"::厚み", 0.0, 0.0, 2000.0, 0.1, L"文字と同じ"),                   \
+            FILTER_ITEM_TRACK(L"縁取り" #N L"::ベベル", 2.0, 0.0, 100.0, 0.1, L"なし"),                          \
+            FILTER_ITEM_SELECT(L"縁取り" #N L"::質感", static_cast<int>(MATERIAL), win::kMaterialPresetItems), \
+            FILTER_ITEM_COLOR(L"縁取り" #N L"::色", COLOR),                                                      \
+            FILTER_ITEM_HIDE_RULE(L"縁取り" #N, kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N),     \
+            {FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::太さ", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::奥ずらし", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::厚み", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::ベベル", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::質感", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::色", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N)} \
+    }
+// 既定は遊技文字の定番に寄せた 黒 → 紫 → 緑 → 黒
+BorderItems border_items[kMaxBorderLayers] = {
+    TEXT3D_BORDER_ITEMS(1, 8.0, MaterialPreset::BlackPlastic, 0xffffff),
+    TEXT3D_BORDER_ITEMS(2, 6.0, MaterialPreset::Silver, 0xa040ff),
+    TEXT3D_BORDER_ITEMS(3, 6.0, MaterialPreset::GreenMetal, 0xffffff),
+    TEXT3D_BORDER_ITEMS(4, 6.0, MaterialPreset::BlackPlastic, 0xffffff),
+};
+#undef TEXT3D_BORDER_ITEMS
+
+auto group_light = FILTER_ITEM_GROUP(L"ライティング");
+auto exposure_item = FILTER_ITEM_TRACK(L"露出", 1.0, 0.0, 8.0, 0.01);
+auto env_intensity_item = FILTER_ITEM_TRACK(L"環境の明るさ", 1.0, 0.0, 8.0, 0.01);
+auto env_rotation_item = FILTER_ITEM_TRACK(L"環境の回転", 0.0, -3600.0, 3600.0, 0.1);
+auto key_light_item = FILTER_ITEM_TRACK(L"キーライト", 1.0, 0.0, 8.0, 0.01);
+
+// 文字アニメ (文字ごとの登場・退場)。OFF のときは中の項目を隠す
+FILTER_ITEM_SELECT::ITEM anim_unit_list[] = {
+    {L"文字", static_cast<int>(AnimUnit::Characters)},
+    {L"文字 (空白を除く)", static_cast<int>(AnimUnit::CharactersExcludingSpaces)},
+    {L"単語", static_cast<int>(AnimUnit::Words)},
+    {L"行", static_cast<int>(AnimUnit::Lines)},
+    {L"全体", static_cast<int>(AnimUnit::Whole)},
+    {nullptr, 0},
+};
+FILTER_ITEM_SELECT::ITEM anim_order_list[] = {
+    {L"先頭から", static_cast<int>(AnimOrder::Forward)},  {L"末尾から", static_cast<int>(AnimOrder::Reverse)},
+    {L"ランダム", static_cast<int>(AnimOrder::Random)},    {L"中央から", static_cast<int>(AnimOrder::CenterOut)},
+    {L"外側から", static_cast<int>(AnimOrder::OutsideIn)}, {nullptr, 0},
+};
+FILTER_ITEM_SELECT::ITEM anim_easing_list[] = {
+    {L"時間制御", static_cast<int>(Easing::Custom)},     {L"直線", static_cast<int>(Easing::Linear)},        {L"加速", static_cast<int>(Easing::EaseIn)},
+    {L"減速", static_cast<int>(Easing::EaseOut)},       {L"加速→減速", static_cast<int>(Easing::EaseInOut)},
+    {L"行き過ぎて戻る", static_cast<int>(Easing::BackOut)}, {L"ばね", static_cast<int>(Easing::ElasticOut)},
+    {L"バウンド", static_cast<int>(Easing::BounceOut)},  {nullptr, 0},
+};
+constexpr wchar_t kItemAnimEnable[] = L"文字アニメを使う";
+auto group_anim = FILTER_ITEM_GROUP(L"文字アニメ", false);
+auto anim_enable_item = FILTER_ITEM_CHECK(kItemAnimEnable, false);
+// 時間: 正なら登場 (始まりから)、負なら退場 (終わりに向かって)、0 なら動かさない (FlowType と同じ考え方)。
+// 中間点で区間ごとに正・負を変えれば、1 つのオブジェクトで登場と退場ができる
+constexpr wchar_t kItemAnimCurve[] = L"文字アニメ::時間制御";
+auto anim_duration_item = FILTER_ITEM_TRACK(L"文字アニメ::時間(秒)", 1.0, -100.0, 100.0, 0.01, L"なし");
+auto anim_start_item = FILTER_ITEM_TRACK(L"文字アニメ::タイミング(秒)", 0.0, -100.0, 100.0, 0.01);
+auto anim_unit_item = FILTER_ITEM_SELECT(L"文字アニメ::単位", static_cast<int>(AnimUnit::CharactersExcludingSpaces), anim_unit_list);
+auto anim_order_item = FILTER_ITEM_SELECT(L"文字アニメ::順番", static_cast<int>(AnimOrder::Forward), anim_order_list);
+auto anim_overlap_item = FILTER_ITEM_TRACK(L"文字アニメ::重なり(%)", 60.0, 0.0, 100.0, 0.1);
+auto anim_easing_item = FILTER_ITEM_SELECT(L"文字アニメ::カーブ", static_cast<int>(Easing::Custom), anim_easing_list);
+// カーブが「時間制御」のとき、このトラックバーに付けた移動 (0 → 1) の形がカーブになる。移動なしなら直線
+auto anim_curve_item = FILTER_ITEM_TRACK(kItemAnimCurve, 0.0, 0.0, 1.0, 0.001);
+auto anim_seed_item = FILTER_ITEM_TRACK(L"文字アニメ::乱数", 1.0, 1.0, 10000.0, 1.0);
+auto anim_x_item = FILTER_ITEM_TRACK(L"文字アニメ::X", 0.0, -10000.0, 10000.0, 0.1);
+auto anim_y_item = FILTER_ITEM_TRACK(L"文字アニメ::Y", 0.0, -10000.0, 10000.0, 0.1);
+auto anim_z_item = FILTER_ITEM_TRACK(L"文字アニメ::Z", -300.0, -10000.0, 10000.0, 0.1);
+auto anim_rx_item = FILTER_ITEM_TRACK(L"文字アニメ::X軸回転", 0.0, -3600.0, 3600.0, 0.01);
+auto anim_ry_item = FILTER_ITEM_TRACK(L"文字アニメ::Y軸回転", 90.0, -3600.0, 3600.0, 0.01);
+auto anim_rz_item = FILTER_ITEM_TRACK(L"文字アニメ::Z軸回転", 0.0, -3600.0, 3600.0, 0.01);
+auto anim_scale_item = FILTER_ITEM_TRACK(L"文字アニメ::拡大率(%)", 0.0, 0.0, 1000.0, 0.1);
+#define TEXT3D_ANIM_HIDE(NAME) FILTER_ITEM_HIDE_RULE(NAME, kItemAnimEnable, FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0)
+FILTER_ITEM_HIDE_RULE anim_hide_rules[] = {
+    TEXT3D_ANIM_HIDE(kItemAnimCurve),            TEXT3D_ANIM_HIDE(L"文字アニメ::タイミング(秒)"),
+    TEXT3D_ANIM_HIDE(L"文字アニメ::時間(秒)"),   TEXT3D_ANIM_HIDE(L"文字アニメ::単位"),
+    TEXT3D_ANIM_HIDE(L"文字アニメ::順番"),       TEXT3D_ANIM_HIDE(L"文字アニメ::重なり(%)"),
+    TEXT3D_ANIM_HIDE(L"文字アニメ::カーブ"),     TEXT3D_ANIM_HIDE(L"文字アニメ::乱数"),
+    TEXT3D_ANIM_HIDE(L"文字アニメ::X"),          TEXT3D_ANIM_HIDE(L"文字アニメ::Y"),
+    TEXT3D_ANIM_HIDE(L"文字アニメ::Z"),          TEXT3D_ANIM_HIDE(L"文字アニメ::X軸回転"),
+    TEXT3D_ANIM_HIDE(L"文字アニメ::Y軸回転"),    TEXT3D_ANIM_HIDE(L"文字アニメ::Z軸回転"),
+    TEXT3D_ANIM_HIDE(L"文字アニメ::拡大率(%)"),
+};
+#undef TEXT3D_ANIM_HIDE
+
+auto group_rotation = FILTER_ITEM_GROUP(L"文字の向き");
+auto rx_item = FILTER_ITEM_TRACK(kItemRotX, 0.0, -3600.0, 3600.0, 0.01);
+auto ry_item = FILTER_ITEM_TRACK(kItemRotY, 0.0, -3600.0, 3600.0, 0.01);
+auto rz_item = FILTER_ITEM_TRACK(L"Z軸回転", 0.0, -3600.0, 3600.0, 0.01);
+
+auto group_output = FILTER_ITEM_GROUP(L"出力", false);
+auto out_width_item = FILTER_ITEM_TRACK(L"出力の幅", 0.0, 0.0, 8192.0, 1.0, L"シーン");
+auto out_height_item = FILTER_ITEM_TRACK(L"出力の高さ", 0.0, 0.0, 8192.0, 1.0, L"シーン");
+auto msaa_item = FILTER_ITEM_SELECT(L"アンチエイリアス", 4, msaa_list);
+auto culling_item = FILTER_ITEM_CHECK(L"裏面を描かない", true);
+auto log_item = FILTER_ITEM_CHECK(L"ログ出力", false);
+auto group_end = FILTER_ITEM_GROUP(L"");
+
+FILTER_ITEM_DATA<ViewData> view_item = {kItemView};
+
+void* items[] = {
+    &text_item, &font_item, &size_item, &letter_spacing_item, &line_spacing_item, &align_item,
+    &group_shape, &depth_item, &bevel_profile_item, &bevel_sides_item, &bevel_width_item, &bevel_depth_item,
+    &bevel_segments_item,
+    &group_material, &front_material_item, &bevel_material_item, &side_material_item, &roughness_item,
+    &group_border, &border_count_item, &border_join_item,
+    &border_items[0].group, &border_items[0].width, &border_items[0].step_back, &border_items[0].thickness,
+    &border_items[0].bevel, &border_items[0].material, &border_items[0].color,
+    &border_items[1].group, &border_items[1].width, &border_items[1].step_back, &border_items[1].thickness,
+    &border_items[1].bevel, &border_items[1].material, &border_items[1].color,
+    &border_items[2].group, &border_items[2].width, &border_items[2].step_back, &border_items[2].thickness,
+    &border_items[2].bevel, &border_items[2].material, &border_items[2].color,
+    &border_items[3].group, &border_items[3].width, &border_items[3].step_back, &border_items[3].thickness,
+    &border_items[3].bevel, &border_items[3].material, &border_items[3].color,
+    &group_light, &exposure_item, &env_intensity_item, &env_rotation_item, &key_light_item,
+    &group_anim, &anim_enable_item, &anim_duration_item, &anim_start_item, &anim_unit_item,
+    &anim_order_item, &anim_overlap_item, &anim_easing_item, &anim_curve_item, &anim_seed_item, &anim_x_item, &anim_y_item, &anim_z_item,
+    &anim_rx_item, &anim_ry_item, &anim_rz_item, &anim_scale_item,
+    &group_rotation, &rx_item, &ry_item, &rz_item,
+    &group_output, &out_width_item, &out_height_item, &msaa_item, &culling_item, &log_item,
+    &group_end, &view_item,
+    // 非表示の条件は最後に置く (SDK の CHANGELOG: 以前は HIDE_RULE より後の項目の値が反映されない不具合があった)
+#define TEXT3D_BORDER_HIDE(I)                                                                                      \
+    &border_items[I].hide, &border_items[I].hide_items[0], &border_items[I].hide_items[1], &border_items[I].hide_items[2], \
+        &border_items[I].hide_items[3], &border_items[I].hide_items[4], &border_items[I].hide_items[5]
+    TEXT3D_BORDER_HIDE(0), TEXT3D_BORDER_HIDE(1), TEXT3D_BORDER_HIDE(2), TEXT3D_BORDER_HIDE(3),
+#undef TEXT3D_BORDER_HIDE
+    &anim_hide_rules[0], &anim_hide_rules[1], &anim_hide_rules[2], &anim_hide_rules[3], &anim_hide_rules[4],
+    &anim_hide_rules[5], &anim_hide_rules[6], &anim_hide_rules[7], &anim_hide_rules[8], &anim_hide_rules[9],
+    &anim_hide_rules[10], &anim_hide_rules[11], &anim_hide_rules[12], &anim_hide_rules[13], &anim_hide_rules[14],
+    nullptr,
+};
+
+std::mutex g_render_mutex;
+win::Renderer g_filter_renderer;  // 本体のデバイスで描く (オブジェクトの画像)
+
+struct Instance {
+    std::mutex mutex;
+    std::wstring text_key;
+    std::shared_ptr<const MeshSource> source = std::make_shared<MeshSource>();
+    std::uint64_t version = 0;
+    AnimCache anim_cache;
+    OBJECT_HANDLE handle = nullptr;
+    std::wstring last_log;
+};
+
+void* func_create(int64_t) {
+    try {
+        return new Instance();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void func_destroy(int64_t, void* userdata) {
+    auto* inst = static_cast<Instance*>(userdata);
+    if (!inst) return;
+    {
+        const std::lock_guard lock(g_registry_mutex);
+        if (inst->handle) g_registry.erase(inst->handle);
+    }
+    {
+        const std::lock_guard lock(g_render_mutex);
+        g_filter_renderer.forget(inst);
+    }
+    delete inst;
+}
+
+int border_count() { return std::clamp(border_count_item.value, 0, kMaxBorderLayers); }
+
+MeshMaterials materials_from_items() {
+    MeshMaterials m;
+    m.text.front = win::material_from_item(front_material_item.value, roughness_item.value);
+    m.text.bevel = win::material_from_item(bevel_material_item.value, roughness_item.value);
+    m.text.side = win::material_from_item(side_material_item.value, roughness_item.value);
+    m.text.back = m.text.side;
+    for (int i = 0; i < kMaxBorderLayers; ++i) {
+        const BorderItems& b = border_items[i];
+        m.borders[static_cast<size_t>(i)] = uniform_face_materials(
+            tinted(win::material_from_item(b.material.value, roughness_item.value), win::color_item_to_linear(b.color)));
+    }
+    return m;
+}
+
+std::vector<BorderLayerParams> borders_from_items() {
+    std::vector<BorderLayerParams> out;
+    const auto join = static_cast<BorderJoin>(std::clamp(border_join_item.value, 0, 2));
+    for (int i = 0; i < border_count(); ++i) {
+        const BorderItems& b = border_items[i];
+        BorderLayerParams p;
+        p.width = static_cast<float>(b.width.value);  // 0 の縁は core が飛ばす (番号は詰めない)
+        p.step_back = static_cast<float>(b.step_back.value);
+        p.thickness = static_cast<float>(b.thickness.value);
+        p.join = join;
+        const float bevel = static_cast<float>(b.bevel.value);
+        if (bevel > 0.0f) p.bevel = {BevelSides::Front, BevelProfile::Round, bevel, bevel, 3};
+        out.push_back(p);
+    }
+    return out;
+}
+
+ViewData sanitize(ViewData v) {
+    if (!std::isfinite(v.yaw)) v.yaw = 0.0f;
+    if (!std::isfinite(v.pitch)) v.pitch = 0.0f;
+    v.pitch = std::clamp(v.pitch, -89.0f, 89.0f);
+    if (!std::isfinite(v.distance) || v.distance < 50.0f) v.distance = 1024.0f;
+    return v;
+}
+
+// 内蔵カメラ: 原点のまわりを回る。distance の位置で z=0 が等倍になるよう焦点距離 = 距離
+struct FrameCamera {
+    Mat4 view_proj;
+    Vec3 eye;
+};
+
+FrameCamera make_frame_camera(const ViewData& view, float width, float height) {
+    Camera cam;
+    cam.eye = orbit_eye({}, view.yaw, view.pitch, view.distance);
+    cam.target = {};
+    cam.focal_px = view.distance;
+    cam.far_z = view.distance + 20000.0f;
+    return {perspective_px(width, height, cam.focal_px, cam.near_z, cam.far_z) * view_matrix(cam), cam.eye};
+}
+
+win::FrameParams frame_params(const RenderedObject& r, float width, float height) {
+    const FrameCamera fc = make_frame_camera(r.view, width, height);
+    win::FrameParams p;
+    p.view_proj = fc.view_proj;
+    p.eye = fc.eye;
+    p.materials = r.materials;
+    p.exposure = r.exposure;
+    p.env_intensity = r.env_intensity;
+    p.env_rotation_deg = r.env_rotation;
+    p.key_light = r.key_light;
+    p.culling = r.culling;
+    p.msaa = 4;
+    return p;
+}
+
+// 「時間制御」のトラックバーの値を、オブジェクトの長さ全体で 65 点読んでカーブにする。
+// get_effect_track_value のフレーム番号がオブジェクト基準かシーン基準かは SDK のコメントからは分からないので、
+// 今のフレームの値 (current) と一致する方を使う (一度決まったら覚える)
+std::atomic<int> g_track_frame_base{0};  // 0 未確定, 1 オブジェクト基準, 2 シーン基準
+std::atomic<bool> g_curve_warned{false};
+
+std::vector<float> sample_custom_curve(FILTER_PROC_VIDEO* video, double current) {
+    constexpr int kSamples = 65;
+    EDIT_SECTION* edit = video->edit;
+    if (!edit || !edit->find_effect || !edit->get_effect_track_value) return {};
+    EFFECT_HANDLE effect = edit->find_effect(video->object->handle, kFilterName);
+    if (!effect) return {};
+    const double rel_now = video->object->frame;
+    const double scene_offset = video->object->frame_s;
+    int base = g_track_frame_base.load();
+    if (base == 0) {
+        double v_rel = 0.0, v_abs = 0.0;
+        const bool ok_rel = edit->get_effect_track_value(effect, kItemAnimCurve, rel_now, &v_rel);
+        const bool ok_abs = edit->get_effect_track_value(effect, kItemAnimCurve, rel_now + scene_offset, &v_abs);
+        const bool match_rel = ok_rel && std::abs(v_rel - current) < 1e-6;
+        const bool match_abs = ok_abs && std::abs(v_abs - current) < 1e-6;
+        if (match_rel != match_abs) {
+            base = match_rel ? 1 : 2;
+            g_track_frame_base.store(base);
+            log_info(format(L"[text3d_b] 時間制御: get_effect_track_value のフレームは%ls基準",
+                            base == 1 ? L"オブジェクト" : L"シーン"));
+        } else if (!ok_rel && !ok_abs) {
+            if (!g_curve_warned.exchange(true)) log_warn(L"[text3d_b] 時間制御のトラックバーを読めません (直線で動かします)");
+            return {};
+        }
+    }
+    const double start = base == 2 ? scene_offset : 0.0;
+    const double last = std::max(video->object->frame_total - 1, 1);
+    std::vector<float> samples;
+    samples.reserve(kSamples);
+    for (int i = 0; i < kSamples; ++i) {
+        double v = 0.0;
+        if (!edit->get_effect_track_value(effect, kItemAnimCurve, start + last * i / (kSamples - 1), &v)) return {};
+        samples.push_back(static_cast<float>(v));
+    }
+    return normalize_custom_curve(samples);
+}
+
+bool func_proc_video(FILTER_PROC_VIDEO* video) {
+    try {
+        Instance local;
+        Instance* inst = video->userdata ? static_cast<Instance*>(video->userdata) : &local;
+        const std::lock_guard lock(inst->mutex);
+        inst->handle = video->object->handle;
+
+        win::GpuTextParams tp;
+        tp.text = text_item.value ? text_item.value : L"";
+        tp.font = font_item.value ? font_item.value : L"";
+        tp.size = static_cast<float>(size_item.value);
+        tp.letter_spacing = static_cast<float>(letter_spacing_item.value);
+        tp.line_spacing = static_cast<float>(line_spacing_item.value);
+        tp.align = static_cast<Align>(std::clamp(align_item.value, 0, 2));
+        tp.depth = static_cast<float>(depth_item.value);
+        tp.bevel_profile = static_cast<BevelProfile>(std::clamp(bevel_profile_item.value, 0, 2));
+        tp.bevel_sides = static_cast<BevelSides>(std::clamp(bevel_sides_item.value, 1, 2));
+        tp.bevel_width = static_cast<float>(bevel_width_item.value);
+        tp.bevel_depth = static_cast<float>(bevel_depth_item.value);
+        tp.bevel_segments = static_cast<int>(std::lround(bevel_segments_item.value));
+        tp.borders = borders_from_items();
+        // 文字アニメで単位が「全体」以外なら、縁取りも文字と一緒に動くよう文字ごとに作る
+        const bool animated = anim_enable_item.value;
+        const auto anim_unit = static_cast<AnimUnit>(std::clamp(anim_unit_item.value, 0, 4));
+        tp.borders_per_glyph = animated && anim_unit != AnimUnit::Whole;
+        std::wstring key = tp.key();
+        if (key != inst->text_key) {
+            inst->text_key = std::move(key);
+            win::GpuTextMesh mesh = win::build_gpu_text_mesh(video->edit, g_dwrite.Get(), tp);
+            if (log_item.value) {
+                log_info(format(L"[text3d_b] メッシュ作成 triangles=%zu time=%.1fms host_font=%d", mesh.vertices.size() / 3,
+                                mesh.build_ms, mesh.host_font ? 1 : 0));
+            }
+            auto source = std::make_shared<MeshSource>();
+            source->rest = std::move(mesh.vertices);
+            source->mesh = std::move(mesh.mesh);
+            source->text = std::move(mesh.text);
+            inst->source = std::move(source);
+            inst->version = ++g_mesh_version;
+        }
+
+        RenderedObject r;
+        r.source = inst->source;
+        r.version = inst->version;
+        r.animated = animated && anim_progress_from_time(anim_duration_item.value, anim_start_item.value,
+                                                         video->object->time, video->object->time_total,
+                                                         r.anim.direction, r.progress);
+        if (r.animated) {
+            TextAnimParams& a = r.anim;
+            a.unit = anim_unit;
+            a.order = static_cast<AnimOrder>(std::clamp(anim_order_item.value, 0, 4));
+            a.easing = static_cast<Easing>(std::clamp(anim_easing_item.value, 0, 7));
+            a.overlap = static_cast<float>(anim_overlap_item.value / 100.0);
+            a.seed = static_cast<std::uint32_t>(std::max(1L, std::lround(anim_seed_item.value)));
+            a.transform.position = {static_cast<float>(anim_x_item.value), static_cast<float>(anim_y_item.value),
+                                    static_cast<float>(anim_z_item.value)};
+            a.transform.rotation_deg = {static_cast<float>(anim_rx_item.value), static_cast<float>(anim_ry_item.value),
+                                        static_cast<float>(anim_rz_item.value)};
+            const float sc = static_cast<float>(anim_scale_item.value / 100.0);
+            a.transform.scale = {sc, sc, sc};
+            if (a.easing == Easing::Custom) a.custom_curve = sample_custom_curve(video, anim_curve_item.value);
+        }
+        r.rx = static_cast<float>(rx_item.value);
+        r.ry = static_cast<float>(ry_item.value);
+        r.rz = static_cast<float>(rz_item.value);
+        r.view = sanitize(view_item.value ? *view_item.value : ViewData{});
+        r.materials = materials_from_items();
+        r.exposure = static_cast<float>(exposure_item.value);
+        r.env_intensity = static_cast<float>(env_intensity_item.value);
+        r.env_rotation = static_cast<float>(env_rotation_item.value);
+        r.key_light = static_cast<float>(key_light_item.value);
+        r.culling = culling_item.value;
+        const int ow = static_cast<int>(std::lround(out_width_item.value));
+        const int oh = static_cast<int>(std::lround(out_height_item.value));
+        r.out_width = ow > 0 ? ow : video->scene->width;
+        r.out_height = oh > 0 ? oh : video->scene->height;
+
+        video->set_image_data(nullptr, r.out_width, r.out_height);
+        ID3D11Texture2D* target = video->get_image_texture2d ? video->get_image_texture2d() : nullptr;
+        std::uint64_t vertex_version = 0;
+        const std::vector<GpuVertex>* vertices = resolve_vertices(r, inst->anim_cache, vertex_version);
+        const std::vector<win::DrawItem> draw_items = {
+            {vertices, vertex_version, inst, make_transform(rotation_xyz(r.rx, r.ry, r.rz), {})}};
+        win::FrameParams params = frame_params(r, static_cast<float>(r.out_width), static_cast<float>(r.out_height));
+        params.msaa = msaa_item.value;
+        win::RenderReport report;
+        bool ok = false;
+        {
+            const std::lock_guard render_lock(g_render_mutex);
+            ok = g_filter_renderer.render(target, draw_items, params, report);
+            if (inst == &local) g_filter_renderer.forget(inst);
+        }
+
+        // シーンチェンジ・モーションブラー用の参照フレームは覚えない
+        if (inst != &local && !(video->scene && video->scene->is_reference_frame())) {
+            remember_frame(inst->handle, video->object->frame_s + video->object->frame, r);
+        }
+        if (g_window) PostMessageW(g_window, WM_APP_RENDERED, 0, reinterpret_cast<LPARAM>(inst->handle));
+
+        // 失敗は常に、それ以外は「ログ出力」のときだけ。同じ内容は繰り返さない
+        std::wstring line;
+        if (!ok) {
+            line = L"[text3d_b] 描画に失敗: " + report.error;
+        } else if (log_item.value) {
+            line = format(L"[text3d_b] 描画 %dx%d msaa=%d triangles=%zu state=%ls", r.out_width, r.out_height, report.msaa_used,
+                          report.triangles, report.state_unchanged ? L"unchanged" : report.state_diff.c_str());
+            if (report.shader_compile_ms >= 0.0) line += format(L" shader=%.1fms", report.shader_compile_ms);
+            if (report.env_upload_ms >= 0.0) line += format(L" env=%.1fms", report.env_upload_ms);
+        }
+        if (!line.empty() && line != inst->last_log) {
+            inst->last_log = line;
+            if (ok) log_info(line); else log_warn(line);
+        }
+        return ok;
+    } catch (...) {
+        log_warn(L"[text3d_b] func_proc_video で例外が発生しました");
+        return false;
+    }
+}
+
+FILTER_PLUGIN_TABLE filter_plugin_table = {
+    FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
+    kFilterName,
+    L"3Dテキスト",
+    L"text3d_b v0.3.1 (text animation: time control)",
+    items,
+    func_proc_video,
+    nullptr,
+    func_create,
+    func_destroy,
+};
+
+//---------------------------------------------------------------------
+//	ウィンドウ「3Dテキスト エディタ」
+//---------------------------------------------------------------------
+struct EditorState {
+    HWND window = nullptr;
+    HWND view = nullptr;
+    HWND live_check = nullptr;
+    HWND reset_button = nullptr;
+    HWND status = nullptr;
+
+    // 自前のデバイス (本体のデバイスは本体の描画スレッドと同時に使うと安全か分からないため使わない)
+    ComPtr<ID3D11Device> device;
+    ComPtr<IDXGISwapChain1> swap_chain;
+    win::Renderer renderer;
+    std::wstring device_error;
+
+    OBJECT_HANDLE focus = nullptr;  // 選択中のオブジェクト
+    bool focus_is_ours = false;     // 「3Dテキスト（質感）」を持っているか
+    int edit_state = EDIT_HANDLE::EDIT_STATE_EDIT;
+
+    // ドラッグ中の上書き
+    enum class Drag { None, Rotate, Orbit } drag = Drag::None;
+    POINT drag_start{};
+    RenderedObject drag_base;  // ドラッグ開始時の値
+    // ドラッグ開始時の X軸回転・Y軸回転 の設定値の文字列 (移動を付けたまま、ずらす量だけ足して書き戻す)
+    std::string drag_base_rx_text, drag_base_ry_text;
+    RenderedObject live;       // 表示中の値 (ドラッグ中はこちらを描く)
+    bool has_live = false;
+    std::chrono::steady_clock::time_point last_live_commit{};
+
+    std::wstring last_commit;
+    bool initialized = false;
+    int shown_frame = -1;  // 表示中のフレーム (シーン基準)
+    AnimCache anim_cache;  // 文字アニメをかけた頂点
+};
+EditorState g_ed;
+
+void set_status() {
+    if (!g_ed.status) return;
+    std::wstring s = !g_ed.focus           ? L"オブジェクトを選んでください"
+                     : !g_ed.focus_is_ours ? L"選択中のオブジェクトは「3Dテキスト（質感）」ではありません"
+                                           : L"左ドラッグ: 文字を回す / 右ドラッグ: 視点を回す / ホイール: 近づく・離れる";
+    if (g_ed.edit_state == EDIT_HANDLE::EDIT_STATE_PLAY) s = L"再生中は操作できません";
+    if (g_ed.edit_state == EDIT_HANDLE::EDIT_STATE_SAVE) s = L"出力中は操作できません";
+    if (!g_ed.last_commit.empty()) s += L" | " + g_ed.last_commit;
+    if (!g_ed.device_error.empty()) s += L" | " + g_ed.device_error;
+    SetWindowTextW(g_ed.status, s.c_str());
+}
+
+bool ensure_view_device() {
+    if (g_ed.swap_chain) return true;
+    if (!g_ed.device_error.empty()) return false;
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels,
+                                   static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION, &g_ed.device, nullptr, nullptr);
+    if (FAILED(hr)) {
+        g_ed.device_error = format(L"D3D11CreateDevice 失敗 hr=0x%08lX", static_cast<unsigned long>(hr));
+        log_warn(L"[text3d_b] " + g_ed.device_error);
+        return false;
+    }
+    ComPtr<IDXGIDevice> dxgi_device;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<IDXGIFactory2> factory;
+    hr = g_ed.device.As(&dxgi_device);
+    if (SUCCEEDED(hr)) hr = dxgi_device->GetAdapter(&adapter);
+    if (SUCCEEDED(hr)) hr = adapter->GetParent(IID_PPV_ARGS(&factory));
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    if (SUCCEEDED(hr)) hr = factory->CreateSwapChainForHwnd(g_ed.device.Get(), g_ed.view, &desc, nullptr, nullptr, &g_ed.swap_chain);
+    if (FAILED(hr)) {
+        g_ed.device_error = format(L"スワップチェーン作成 失敗 hr=0x%08lX", static_cast<unsigned long>(hr));
+        log_warn(L"[text3d_b] " + g_ed.device_error);
+        g_ed.device.Reset();
+        return false;
+    }
+    return true;
+}
+
+// 本体の現在のフレーム (タイムラインのカーソル。シーン基準)。取れなければ -1
+int cursor_frame() {
+    if (!g_edit || !g_edit->get_edit_info) return -1;
+    EDIT_INFO info{};
+    g_edit->get_edit_info(&info, static_cast<int>(sizeof(info)));
+    return info.frame;
+}
+
+// 表示する値: ドラッグ中は手元の値、それ以外はフィルタが現在のフレームで描いた値
+bool current_object(RenderedObject& out) {
+    if (g_ed.has_live) {
+        out = g_ed.live;
+        return true;
+    }
+    if (!g_ed.focus || !g_ed.focus_is_ours) return false;
+    g_ed.shown_frame = cursor_frame();
+    return find_frame(g_ed.focus, g_ed.shown_frame, out);
+}
+
+void refresh_focus();
+
+void render_view() {
+    if (!g_ed.initialized) {
+        // WM_SHOWWINDOW が来ない表示のされ方でも、最初の描画で一度だけ調べる
+        g_ed.initialized = true;
+        refresh_focus();
+    }
+    if (!g_ed.view || !ensure_view_device()) return;
+    RECT rc{};
+    GetClientRect(g_ed.view, &rc);
+    const UINT w = static_cast<UINT>(std::max<LONG>(rc.right - rc.left, 1));
+    const UINT h = static_cast<UINT>(std::max<LONG>(rc.bottom - rc.top, 1));
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    g_ed.swap_chain->GetDesc1(&desc);
+    if (desc.Width != w || desc.Height != h) g_ed.swap_chain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0);
+
+    ComPtr<ID3D11Texture2D> back;
+    if (FAILED(g_ed.swap_chain->GetBuffer(0, IID_PPV_ARGS(&back)))) return;
+
+    RenderedObject r;
+    std::vector<win::DrawItem> draw_items;
+    if (current_object(r)) {
+        std::uint64_t vertex_version = 0;
+        const std::vector<GpuVertex>* vertices = resolve_vertices(r, g_ed.anim_cache, vertex_version);
+        if (vertices) {
+            draw_items.push_back({vertices, vertex_version, &g_ed, make_transform(rotation_xyz(r.rx, r.ry, r.rz), {})});
+        }
+    }
+    // 出力 (シーンの大きさ) と同じ写り方になるよう、ウィンドウの高さに合わせて焦点距離を縮める
+    win::FrameParams params = frame_params(r, static_cast<float>(w), static_cast<float>(h));
+    if (r.out_height > 0) {
+        const float scale = static_cast<float>(h) / static_cast<float>(r.out_height);
+        const FrameCamera fc = make_frame_camera(r.view, static_cast<float>(w) / scale, static_cast<float>(h) / scale);
+        params.view_proj = fc.view_proj;
+    }
+    params.guard = win::StateGuard::Manual;  // 自前のデバイスなので退避は不要だが、軽い方で
+    win::RenderReport report;
+    g_ed.renderer.render(back.Get(), draw_items, params, report);
+    back.Reset();
+    g_ed.swap_chain->Present(1, 0);
+}
+
+// call_edit_section で書き戻す (Undo できる)。live: ドラッグ中の途中経過。
+// 回転はドラッグ開始時の設定値の文字列に「回した量」を足して書く。移動 (中間点・直線移動など) を付けていても、
+// 移動はそのまま全体がずれる (12/07 ゆむさん報告: 一定の値で上書きして移動が消えていた)
+void commit(const RenderedObject& r, bool live, bool write_rotation) {
+    if (!g_edit || !g_ed.focus) return;
+    struct Param {
+        OBJECT_HANDLE object = nullptr;
+        RenderedObject r;
+        bool write_rotation = false;
+        double drx = 0.0, dry = 0.0;
+        std::string base_rx, base_ry;
+        bool ok_effect = false, ok_rx = true, ok_ry = true, ok_view = false;
+    } p;
+    p.object = g_ed.focus;
+    p.r = r;
+    p.write_rotation = write_rotation;
+    p.drx = static_cast<double>(r.rx) - static_cast<double>(g_ed.drag_base.rx);
+    p.dry = static_cast<double>(r.ry) - static_cast<double>(g_ed.drag_base.ry);
+    p.base_rx = g_ed.drag_base_rx_text;
+    p.base_ry = g_ed.drag_base_ry_text;
+    const bool called = g_edit->call_edit_section_param(&p, [](void* param, EDIT_SECTION* edit) {
+        auto& q = *static_cast<Param*>(param);
+        EFFECT_HANDLE effect = edit->find_effect ? edit->find_effect(q.object, kFilterName) : nullptr;
+        q.ok_effect = effect != nullptr;
+        if (!effect) return;
+        if (q.write_rotation) {
+            const auto write = [&](LPCWSTR item, const std::string& base, double delta) {
+                if (std::abs(delta) < 1e-6) return true;
+                // 開始時の文字列が取れていなければ、今の値を読み直す
+                std::string text = base;
+                if (text.empty() && edit->get_effect_item_value) {
+                    const char* now = edit->get_effect_item_value(effect, item);
+                    if (now) text = now;
+                }
+                const auto shifted = offset_track_value(text, delta, 2, -3600.0, 3600.0);
+                return shifted && edit->set_effect_item_value(effect, item, shifted->c_str());
+            };
+            q.ok_rx = write(kItemRotX, q.base_rx, q.drx);
+            q.ok_ry = write(kItemRotY, q.base_ry, q.dry);
+        }
+        ViewData v = q.r.view;
+        q.ok_view = edit->set_effect_data_value(effect, kItemView, &v, static_cast<int>(sizeof(v)));
+    });
+    const bool ok = called && p.ok_effect && p.ok_rx && p.ok_ry && p.ok_view;
+    g_ed.last_commit = ok ? L"" : !called ? L"書き戻せませんでした (再生・出力・ドラッグ中?)" : L"書き戻しに一部失敗";
+    if (!ok && !live) {
+        log_warn(format(L"[text3d_b] 書き戻しに失敗 called=%d effect=%d rx=%d ry=%d view=%d", called ? 1 : 0,
+                        p.ok_effect ? 1 : 0, p.ok_rx ? 1 : 0, p.ok_ry ? 1 : 0, p.ok_view ? 1 : 0));
+    }
+    set_status();
+}
+
+// ドラッグ開始時の X軸回転・Y軸回転 の設定値の文字列を読む
+void read_rotation_texts() {
+    g_ed.drag_base_rx_text.clear();
+    g_ed.drag_base_ry_text.clear();
+    if (!g_edit || !g_edit->call_read_section_param || !g_ed.focus) return;
+    struct Param {
+        OBJECT_HANDLE object = nullptr;
+        std::string rx, ry;
+    } p;
+    p.object = g_ed.focus;
+    g_edit->call_read_section_param(&p, [](void* param, EDIT_SECTION* edit) {
+        auto& q = *static_cast<Param*>(param);
+        EFFECT_HANDLE effect = edit->find_effect ? edit->find_effect(q.object, kFilterName) : nullptr;
+        if (!effect || !edit->get_effect_item_value) return;
+        if (const char* v = edit->get_effect_item_value(effect, kItemRotX)) q.rx = v;
+        if (const char* v = edit->get_effect_item_value(effect, kItemRotY)) q.ry = v;
+    });
+    g_ed.drag_base_rx_text = p.rx;
+    g_ed.drag_base_ry_text = p.ry;
+}
+
+// 選択中のオブジェクトを調べ直す
+void refresh_focus() {
+    if (!g_edit || !g_edit->call_read_section_param) return;
+    struct Param {
+        OBJECT_HANDLE focus = nullptr;
+        bool ours = false;
+    } p;
+    g_edit->call_read_section_param(&p, [](void* param, EDIT_SECTION* edit) {
+        auto& q = *static_cast<Param*>(param);
+        q.focus = edit->get_focus_object ? edit->get_focus_object() : nullptr;
+        if (!q.focus) return;
+        q.ours = edit->find_effect && edit->find_effect(q.focus, kFilterName) != nullptr;
+    });
+    if (p.focus != g_ed.focus) g_ed.has_live = false;
+    g_ed.focus = p.focus;
+    g_ed.focus_is_ours = p.ours;
+    if (g_edit->get_edit_state) g_ed.edit_state = g_edit->get_edit_state();
+    // 再生中はタイマーで現在のフレームを見て、変わったら描き直す
+    if (g_ed.window) {
+        if (g_ed.edit_state == EDIT_HANDLE::EDIT_STATE_PLAY) {
+            SetTimer(g_ed.window, kPlayTimer, kPlayTimerMs, nullptr);
+        } else {
+            KillTimer(g_ed.window, kPlayTimer);
+        }
+    }
+    set_status();
+    if (g_ed.view) InvalidateRect(g_ed.view, nullptr, FALSE);
+}
+
+// 視点を最初の状態 (正面、距離 1024) に戻す
+void reset_view() {
+    RenderedObject r;
+    if (!current_object(r) || g_ed.edit_state != EDIT_HANDLE::EDIT_STATE_EDIT) return;
+    r.view = ViewData{};
+    g_ed.live = r;
+    g_ed.has_live = true;
+    render_view();
+    commit(r, false, false);
+}
+
+void begin_drag(EditorState::Drag kind, LPARAM lparam) {
+    RenderedObject r;
+    if (!current_object(r)) return;
+    if (g_ed.edit_state != EDIT_HANDLE::EDIT_STATE_EDIT) {
+        g_ed.last_commit = L"再生・出力中は操作できません";
+        set_status();
+        return;
+    }
+    g_ed.drag = kind;
+    g_ed.drag_start = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+    g_ed.drag_base = r;
+    g_ed.live = r;
+    g_ed.has_live = true;
+    if (kind == EditorState::Drag::Rotate) read_rotation_texts();
+    SetCapture(g_ed.view);
+}
+
+void update_drag(LPARAM lparam) {
+    if (g_ed.drag == EditorState::Drag::None) return;
+    const float dx = static_cast<float>(GET_X_LPARAM(lparam) - g_ed.drag_start.x);
+    const float dy = static_cast<float>(GET_Y_LPARAM(lparam) - g_ed.drag_start.y);
+    g_ed.live = g_ed.drag_base;
+    if (g_ed.drag == EditorState::Drag::Rotate) {
+        g_ed.live.ry = g_ed.drag_base.ry - dx * 0.5f;
+        g_ed.live.rx = g_ed.drag_base.rx + dy * 0.5f;
+    } else {
+        g_ed.live.view.yaw = g_ed.drag_base.view.yaw + dx * 0.3f;
+        g_ed.live.view.pitch = std::clamp(g_ed.drag_base.view.pitch + dy * 0.3f, -89.0f, 89.0f);
+    }
+    render_view();
+    // 「ドラッグ中も反映」: 100ms ごとに書き戻す (Undo が細かく積まれる)
+    const auto now = std::chrono::steady_clock::now();
+    if (Button_GetCheck(g_ed.live_check) == BST_CHECKED && now - g_ed.last_live_commit > std::chrono::milliseconds(100)) {
+        g_ed.last_live_commit = now;
+        commit(g_ed.live, true, g_ed.drag == EditorState::Drag::Rotate);
+    }
+}
+
+void end_drag() {
+    if (g_ed.drag == EditorState::Drag::None) return;
+    const bool rotate = g_ed.drag == EditorState::Drag::Rotate;
+    g_ed.drag = EditorState::Drag::None;
+    ReleaseCapture();
+    commit(g_ed.live, false, rotate);
+    // 書き戻した値はフィルタが描き直したときにレジストリへ戻る。それまでは手元の値を見せ続ける
+}
+
+LRESULT CALLBACK view_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    switch (msg) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            BeginPaint(hwnd, &ps);
+            EndPaint(hwnd, &ps);
+            render_view();
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_SIZE:
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case WM_LBUTTONDOWN:
+            begin_drag(EditorState::Drag::Rotate, lparam);
+            return 0;
+        case WM_RBUTTONDOWN:
+            begin_drag(EditorState::Drag::Orbit, lparam);
+            return 0;
+        case WM_MOUSEMOVE:
+            update_drag(lparam);
+            return 0;
+        case WM_LBUTTONUP:
+        case WM_RBUTTONUP:
+            end_drag();
+            return 0;
+        case WM_CAPTURECHANGED:
+            if (g_ed.drag != EditorState::Drag::None && reinterpret_cast<HWND>(lparam) != hwnd) end_drag();
+            return 0;
+        case WM_MOUSEWHEEL: {
+            RenderedObject r;
+            if (!current_object(r) || g_ed.edit_state != EDIT_HANDLE::EDIT_STATE_EDIT) return 0;
+            const float steps = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wparam)) / WHEEL_DELTA;
+            r.view.distance = std::clamp(r.view.distance * std::pow(0.9f, steps), 100.0f, 20000.0f);
+            g_ed.live = r;
+            g_ed.has_live = true;
+            render_view();
+            commit(r, false, false);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    switch (msg) {
+        case WM_CREATE: {
+            const HINSTANCE inst = reinterpret_cast<LPCREATESTRUCTW>(lparam)->hInstance;
+            g_ed.live_check = CreateWindowExW(0, L"BUTTON", L"ドラッグ中も反映", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 6, 5,
+                                              140, 20, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LIVE)), inst,
+                                              nullptr);
+            g_ed.reset_button = CreateWindowExW(0, L"BUTTON", L"視点を戻す", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 150, 4,
+                                                90, 22, hwnd,
+                                                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_RESET_VIEW)), inst, nullptr);
+            g_ed.status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP, 248, 7, 2000, 18, hwnd,
+                                          reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_STATUS)), inst, nullptr);
+            const HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+            SendMessageW(g_ed.live_check, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+            SendMessageW(g_ed.reset_button, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+            SendMessageW(g_ed.status, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+            g_ed.view = CreateWindowExW(0, kViewClass, L"", WS_CHILD | WS_VISIBLE, 0, kBarHeight, 100, 100, hwnd, nullptr, inst,
+                                        nullptr);
+            return 0;
+        }
+        case WM_SIZE: {
+            const int w = LOWORD(lparam), h = HIWORD(lparam);
+            if (g_ed.view) MoveWindow(g_ed.view, 0, kBarHeight, w, std::max(h - kBarHeight, 1), TRUE);
+            return 0;
+        }
+        case WM_SHOWWINDOW:
+            if (wparam) refresh_focus();
+            break;
+        case WM_COMMAND:
+            if (LOWORD(wparam) == IDC_RESET_VIEW && HIWORD(wparam) == BN_CLICKED) {
+                reset_view();
+                return 0;
+            }
+            break;
+        case WM_APP_EVENT: {
+            const int type = static_cast<int>(wparam);
+            if (type == static_cast<int>(EVENT_TYPE::CHANGE_FOCUS_OBJECT) ||
+                type == static_cast<int>(EVENT_TYPE::CHANGE_EDIT_STATE) ||
+                type == static_cast<int>(EVENT_TYPE::UPDATE_OBJECT)) {
+                refresh_focus();
+            } else if (type == static_cast<int>(EVENT_TYPE::CHANGE_EDIT_FRAME)) {
+                // カーソルが動いた: そのフレームの内容を表示する
+                if (g_ed.drag == EditorState::Drag::None) g_ed.has_live = false;
+                if (g_ed.view) InvalidateRect(g_ed.view, nullptr, FALSE);
+            } else {
+                set_status();
+            }
+            return 0;
+        }
+        case WM_TIMER:
+            if (wparam == kPlayTimer && g_ed.view && cursor_frame() != g_ed.shown_frame) {
+                InvalidateRect(g_ed.view, nullptr, FALSE);
+            }
+            return 0;
+        case WM_APP_RENDERED:
+            // フィルタが描き直した: ドラッグしていなければ、レジストリの値 (= 書き戻した結果) を表示する
+            if (g_ed.drag == EditorState::Drag::None) g_ed.has_live = false;
+            if (reinterpret_cast<OBJECT_HANDLE>(lparam) == g_ed.focus) InvalidateRect(g_ed.view, nullptr, FALSE);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+// イベント通知スレッドから呼ばれる。call_edit_section は使えないので、ウィンドウのスレッドへ渡す
+void on_event(void* param) {
+    const auto type = static_cast<WPARAM>(reinterpret_cast<INT_PTR>(param));
+    if (g_window) PostMessageW(g_window, WM_APP_EVENT, type, 0);
+}
+
+void create_window(HOST_APP_TABLE* host) {
+    const HINSTANCE inst = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpfnWndProc = view_proc;
+    wc.lpszClassName = kViewClass;
+    if (!RegisterClassExW(&wc)) return;
+    wc.lpfnWndProc = window_proc;
+    wc.lpszClassName = kWindowClass;
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+    if (!RegisterClassExW(&wc)) return;
+    // 親を指定せずに WS_CHILD は作れないので WS_POPUP で作る (SDK サンプル WindowClient.cpp と同じ)
+    g_window = CreateWindowExW(0, kWindowClass, kWindowName, WS_POPUP, CW_USEDEFAULT, CW_USEDEFAULT, 640, 480, nullptr,
+                               nullptr, inst, nullptr);
+    if (!g_window) return;
+    g_ed.window = g_window;
+    host->register_window_client(kWindowName, g_window);
+}
+
+}  // namespace
+
+//---------------------------------------------------------------------
+//	公開関数
+//---------------------------------------------------------------------
+COMMON_PLUGIN_TABLE common_plugin_table = {
+    L"3Dテキスト（質感）",
+    L"text3d_b v0.3.1 (text animation: time control)",
+};
+
+EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }
+
+EXTERN_C __declspec(dllexport) bool InitializePlugin(DWORD version) {
+    g_dwrite = text3d::win::create_dwrite_factory();
+    log_info(format(L"[text3d_b] InitializePlugin host_version=%lu", static_cast<unsigned long>(version)));
+    return true;
+}
+
+EXTERN_C __declspec(dllexport) void UninitializePlugin() {
+    if (g_env_warmup.joinable()) g_env_warmup.join();
+    {
+        const std::lock_guard lock(g_render_mutex);
+        g_filter_renderer.reset();
+    }
+    g_ed.renderer.reset();
+    g_ed.swap_chain.Reset();
+    g_ed.device.Reset();
+    g_dwrite.Reset();
+}
+
+EXTERN_C __declspec(dllexport) COMMON_PLUGIN_TABLE* GetCommonPluginTable(void) { return &common_plugin_table; }
+
+EXTERN_C __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host) {
+    host->register_filter_plugin(&filter_plugin_table);
+    g_edit = host->create_edit_handle();
+    create_window(host);
+    if (host->register_event_listener) {
+        for (EVENT_TYPE t : {EVENT_TYPE::UPDATE_OBJECT, EVENT_TYPE::CHANGE_EDIT_FRAME, EVENT_TYPE::CHANGE_FOCUS_OBJECT,
+                             EVENT_TYPE::CHANGE_EDIT_STATE}) {
+            host->register_event_listener(t, reinterpret_cast<void*>(static_cast<INT_PTR>(t)), on_event);
+        }
+    }
+    // 既定の環境マップ (CPU で数百 ms) を先に作っておく。最初の描画で使うときは出来上がりを待つ (static の初期化)
+    try {
+        g_env_warmup = std::thread([] { text3d::win::default_environment(); });
+    } catch (...) {
+        // スレッドを作れなければ最初の描画で作る
+    }
+    if (!g_window) log_warn(L"[text3d_b] エディタのウィンドウを作れませんでした");
+}

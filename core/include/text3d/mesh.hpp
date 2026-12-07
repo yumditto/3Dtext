@@ -24,10 +24,15 @@ enum class FaceGroup : std::uint8_t {
     Back = 4,        // 背面 (+z を向くキャップ)
 };
 
+// 縁取りの本数の上限 (FaceId::layer は 0〜kMaxBorderLayers)
+inline constexpr int kMaxBorderLayers = 4;
+
 struct FaceId {
     FaceGroup group = FaceGroup::Front;
     // ベベルの段番号 (0 = 側面に接する外周側)。ベベル以外は 0
     std::uint8_t segment = 0;
+    // 0 = 文字そのもの、1 以上 = 外側の縁取りの番号 (内側から 1, 2, ...)
+    std::uint8_t layer = 0;
 };
 
 struct MeshVertex {

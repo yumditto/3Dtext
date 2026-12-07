@@ -41,9 +41,10 @@ struct SceneConstants {
     float key_light;
     float env_max_level;
     float key_dir[3];
-    GpuMaterial materials[4];  // core の face_material_slot の順
+    GpuMaterial materials[kMeshMaterialSlots];  // core の mesh_material_slot の順
 };
-static_assert(sizeof(SceneConstants) == 304);
+static_assert(kMeshMaterialSlots == 20, "scene.hlsl の materials[] の数と合わせる");
+static_assert(sizeof(SceneConstants) == 176 + 32 * kMeshMaterialSlots);
 
 GpuMaterial to_gpu(const PbrMaterial& m) {
     return {{m.base_color.x, m.base_color.y, m.base_color.z}, m.metallic, m.roughness, {0.0f, 0.0f, 0.0f}};
@@ -232,7 +233,8 @@ private:
 };
 
 std::uint32_t pack_face(FaceId f) {
-    return static_cast<std::uint32_t>(f.group) | (static_cast<std::uint32_t>(f.segment) << 8);
+    return static_cast<std::uint32_t>(f.group) | (static_cast<std::uint32_t>(f.segment) << 8) |
+           (static_cast<std::uint32_t>(f.layer) << 16);
 }
 
 GpuVertex to_gpu(const MeshVertex& v) {
@@ -591,10 +593,14 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
         c.key_dir[0] = params.key_dir.x;
         c.key_dir[1] = params.key_dir.y;
         c.key_dir[2] = params.key_dir.z;
-        c.materials[0] = to_gpu(params.materials.front);
-        c.materials[1] = to_gpu(params.materials.bevel);
-        c.materials[2] = to_gpu(params.materials.side);
-        c.materials[3] = to_gpu(params.materials.back);
+        for (int layer = 0; layer <= kMaxBorderLayers; ++layer) {
+            const FaceMaterials& fm =
+                layer == 0 ? params.materials.text : params.materials.borders[static_cast<size_t>(layer - 1)];
+            c.materials[layer * 4 + 0] = to_gpu(fm.front);
+            c.materials[layer * 4 + 1] = to_gpu(fm.bevel);
+            c.materials[layer * 4 + 2] = to_gpu(fm.side);
+            c.materials[layer * 4 + 3] = to_gpu(fm.back);
+        }
         std::memcpy(mapped.pData, &c, sizeof(c));
         ctx->Unmap(scene_cb_.Get(), 0);
 

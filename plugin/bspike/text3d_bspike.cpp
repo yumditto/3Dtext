@@ -376,7 +376,7 @@ bool render(FILTER_PROC_VIDEO* video, Instance& inst) {
     win::FrameParams params;
     params.view_proj = view_proj;
     params.eye = cam.eye;
-    params.materials = materials();
+    params.materials.text = materials();
     params.exposure = static_cast<float>(exposure_item.value);
     params.env_rotation_deg = static_cast<float>(env_rotation_item.value);
     params.key_light = static_cast<float>(key_light_item.value);

@@ -211,7 +211,7 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
     win::FrameParams p;
     p.view_proj = fc.view_proj;
     p.eye = fc.eye;
-    p.materials = r.materials;
+    p.materials.text = r.materials;
     p.msaa = 4;
     return p;
 }

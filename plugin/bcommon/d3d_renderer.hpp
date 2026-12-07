@@ -45,7 +45,8 @@ struct DrawItem {
 struct FrameParams {
     Mat4 view_proj;
     Vec3 eye;
-    FaceMaterials materials;  // 前面・ベベル・側面・背面ごとの質感 (core/include/text3d/pbr.hpp)
+    // 文字と縁取りの、前面・ベベル・側面・背面ごとの質感 (core/include/text3d/pbr.hpp)
+    MeshMaterials materials;
     // 環境マップ。null なら既定のスタジオ環境 (default_environment())。
     // 中身を変えたら別のオブジェクトを渡すこと (ポインタが変わったときだけ GPU へ送り直す)
     const EnvMips* environment = nullptr;

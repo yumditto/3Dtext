@@ -78,6 +78,26 @@ TEST_CASE("材質: 面の種類ごとに引ける (ベベルは前後共通)") {
     CHECK(face_material(fm, {FaceGroup::Back, 0}).roughness == doctest::Approx(0.4f));
 }
 
+TEST_CASE("材質: 縁取りの番号ごとに引け、GPU の番号は layer * 4 + 面") {
+    MeshMaterials mm;
+    mm.text.front.roughness = 0.1f;
+    for (int i = 0; i < kMaxBorderLayers; ++i) {
+        mm.borders[static_cast<size_t>(i)] = uniform_face_materials({{1, 1, 1}, 1.0f, 0.5f + 0.1f * static_cast<float>(i)});
+    }
+    CHECK(mesh_material(mm, {FaceGroup::Front, 0, 0}).roughness == doctest::Approx(0.1f));
+    CHECK(mesh_material(mm, {FaceGroup::Side, 0, 1}).roughness == doctest::Approx(0.5f));
+    CHECK(mesh_material(mm, {FaceGroup::Back, 0, 4}).roughness == doctest::Approx(0.8f));
+    CHECK(mesh_material(mm, {FaceGroup::Back, 0, 9}).roughness == doctest::Approx(0.8f));  // 範囲外は一番外側
+    CHECK(mesh_material_slot({FaceGroup::Front, 0, 0}) == 0);
+    CHECK(mesh_material_slot({FaceGroup::BackBevel, 2, 2}) == 9);
+    CHECK(mesh_material_slot({FaceGroup::Back, 0, 4}) == kMeshMaterialSlots - 1);
+
+    const PbrMaterial t = tinted(preset_material(MaterialPreset::Silver), {0.5f, 0.0f, 1.0f});
+    CHECK(t.base_color.x == doctest::Approx(0.972f * 0.5f));
+    CHECK(t.base_color.y == doctest::Approx(0.0f));
+    CHECK(t.roughness == doctest::Approx(0.15f));
+}
+
 TEST_CASE("反射の式: 環境の BRDF 近似は 0〜1 で、正面より斜めが強い") {
     const Vec3 f0{0.04f, 0.04f, 0.04f};
     const Vec3 head_on = env_brdf_approx(f0, 0.2f, 1.0f);

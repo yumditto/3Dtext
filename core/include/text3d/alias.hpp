@@ -33,4 +33,10 @@ std::vector<AliasSection> parse_alias(std::string_view text);
 // その場合は先頭の値を読む。数値でなければ nullopt
 std::optional<double> parse_alias_number(std::string_view value);
 
+// トラックバーの値の文字列 ("12.34" や "始点,中間点…,終点,移動方法,…") の、先頭から続く数値すべてに delta を足す。
+// 移動 (アニメーション) を付けたまま全体をずらすのに使う。数値は decimals 桁で書き、[min_value, max_value] に収める。
+// 移動方法など数値でない項目とその後ろはそのまま残す。先頭が数値でなければ nullopt
+std::optional<std::string> offset_track_value(std::string_view value, double delta, int decimals, double min_value,
+                                              double max_value);
+
 }  // namespace text3d

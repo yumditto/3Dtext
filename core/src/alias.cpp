@@ -1,6 +1,9 @@
 #include "text3d/alias.hpp"
 
+#include <algorithm>
 #include <charconv>
+#include <cmath>
+#include <cstdio>
 #include <system_error>
 
 namespace text3d {
@@ -55,6 +58,35 @@ std::optional<double> parse_alias_number(std::string_view value) {
     double out = 0.0;
     const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), out);
     if (ec != std::errc{} || ptr != value.data() + value.size()) return std::nullopt;
+    return out;
+}
+
+std::optional<std::string> offset_track_value(std::string_view value, double delta, int decimals, double min_value,
+                                              double max_value) {
+    std::string out;
+    std::size_t numbers = 0;
+    bool in_numbers = true;
+    std::size_t pos = 0;
+    while (pos <= value.size()) {
+        const std::size_t comma = value.find(',', pos);
+        const std::string_view token = value.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos);
+        if (numbers > 0) out += ',';
+        std::optional<double> number = in_numbers ? parse_alias_number(token) : std::nullopt;
+        if (number && std::isfinite(*number)) {
+            const double v = std::clamp(*number + delta, min_value, max_value);
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.*f", std::clamp(decimals, 0, 6), v);
+            out += buf;
+        } else {
+            in_numbers = false;
+            out += token;
+        }
+        ++numbers;
+        if (comma == std::string_view::npos) break;
+        pos = comma + 1;
+    }
+    // 先頭が数値でなければ変えない
+    if (!parse_alias_number(value.substr(0, value.find(',')))) return std::nullopt;
     return out;
 }
 

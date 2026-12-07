@@ -6,6 +6,7 @@ add_executable(text3d_core_tests
   main.cpp
   test_alias.cpp
   test_bevel.cpp
+  test_border.cpp
   test_camera.cpp
   test_extrude.cpp
   test_layout.cpp
@@ -15,6 +16,7 @@ add_executable(text3d_core_tests
   test_pbr.cpp
   test_render_order_raster.cpp
   test_tessellate.cpp
+  test_text_animator.cpp
   test_text_mesh.cpp
 )
 target_link_libraries(text3d_core_tests PRIVATE text3d::core text3d_doctest)
