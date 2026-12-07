@@ -20,6 +20,8 @@ using TessPtr = std::unique_ptr<TESStesselator, TessDeleter>;
 constexpr float kMaxCoordinate = 1.0e6f;
 // これより小さい面積の三角形・輪郭は捨てる (px^2)
 constexpr float kMinArea = 1.0e-6f;
+// 一直線とみなす前後の辺の角度 (sin)。約 0.0006 度
+constexpr float kCollinearSin = 1.0e-5f;
 
 bool valid_point(Vec2 p) {
     return std::isfinite(p.x) && std::isfinite(p.y) && std::abs(p.x) < kMaxCoordinate && std::abs(p.y) < kMaxCoordinate;
@@ -73,6 +75,9 @@ FlatShape tessellate(const Outline& outline) {
                 const size_t k = static_cast<size_t>(base + j) * 2;
                 c.push_back({verts[k], verts[k + 1]});
             }
+            // 直線の途中の点は、キャップに面積ゼロの三角形と T字接合を作るので取り除く
+            c = remove_collinear_points(c, kCollinearSin);
+            if (c.size() < 3) continue;
             const float area = signed_area(c);
             if (std::abs(area) < kMinArea) continue;
             total_area += area;
@@ -107,7 +112,8 @@ FlatShape tessellate(const Outline& outline) {
         auto b = static_cast<std::uint32_t>(tri[1]);
         auto c = static_cast<std::uint32_t>(tri[2]);
         const float area2 = cross(shape.cap_vertices[b] - shape.cap_vertices[a], shape.cap_vertices[c] - shape.cap_vertices[a]);
-        if (std::abs(area2) < kMinArea * 2.0f) continue;
+        // 面積ゼロの三角形も捨てない。3点が一直線に並ぶ三角形 (穴の辺と対角線が重なる場合など) を捨てると、
+        // 隣の三角形の辺の途中に頂点が残り (T字接合)、ラスタライズで点状の隙間が出ることがある
         // 規約: y 下向き画面で時計回り (2D 外積が正)
         if (area2 < 0.0f) std::swap(b, c);
         shape.cap_indices.insert(shape.cap_indices.end(), {a, b, c});

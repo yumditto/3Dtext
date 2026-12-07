@@ -26,6 +26,45 @@ int segments_from_wang(float second_difference, float factor, float tolerance) {
 
 float length(Vec2 a) { return std::sqrt(dot(a, a)); }
 
+Contour remove_short_edges(const Contour& raw, float min_edge) {
+    Contour c;
+    c.reserve(raw.size());
+    for (const auto& p : raw) {
+        if (c.empty() || length(p - c.back()) >= min_edge) c.push_back(p);
+    }
+    while (c.size() > 1 && length(c.back() - c.front()) < min_edge) c.pop_back();
+    return c;
+}
+
+Contour remove_collinear_points(const Contour& raw, float sin_epsilon) {
+    Contour c = raw;
+    bool changed = true;
+    while (changed && c.size() > 3) {
+        changed = false;
+        Contour kept;
+        kept.reserve(c.size());
+        const size_t n = c.size();
+        for (size_t i = 0; i < n; ++i) {
+            const Vec2 prev = kept.empty() ? c[(i + n - 1) % n] : kept.back();
+            const Vec2 cur = c[i];
+            const Vec2 next = c[(i + 1) % n];
+            const Vec2 a = cur - prev;
+            const Vec2 b = next - cur;
+            const float la = length(a);
+            const float lb = length(b);
+            const bool straight = la > 0.0f && lb > 0.0f && dot(a, b) > 0.0f &&
+                                  std::abs(cross(a, b)) <= sin_epsilon * la * lb;
+            if (straight && kept.size() + (n - i - 1) >= 3) {
+                changed = true;
+                continue;
+            }
+            kept.push_back(cur);
+        }
+        c = std::move(kept);
+    }
+    return c;
+}
+
 float signed_area(const Contour& c) {
     const size_t n = c.size();
     if (n < 3) return 0.0f;
