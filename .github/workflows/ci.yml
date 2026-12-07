@@ -84,3 +84,10 @@ jobs:
           path: build/plugin/bspike/Release/text3d_bspike.auf2
           if-no-files-found: error
           retention-days: 30
+      - name: 3D編集ウィンドウ検証用プラグインを成果物として保存
+        uses: actions/upload-artifact@v4
+        with:
+          name: text3d_editor_spike-aux2
+          path: build/plugin/editor_spike/Release/text3d_editor_spike.aux2
+          if-no-files-found: error
+          retention-days: 30
