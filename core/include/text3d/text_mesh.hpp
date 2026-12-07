@@ -1,0 +1,47 @@
+#pragma once
+// 3Dテキスト コア: 文字列から押し出し済みの 3D メッシュを作る
+//
+// 字形の取得 (DirectWrite など) は GlyphSource として外から渡す。コアは Windows に依存しない
+#include <cstddef>
+#include <string_view>
+#include <vector>
+
+#include "text3d/extrude.hpp"
+#include "text3d/layout.hpp"
+#include "text3d/outline.hpp"
+
+namespace text3d {
+
+struct GlyphData {
+    float advance = 0.0f;  // 文字送り (px)
+    Outline outline;       // ベースライン左端が原点のアウトライン (px)。空白なら空
+};
+
+// 字形の供給元。プラグイン層で DirectWrite を使って実装する
+class GlyphSource {
+public:
+    virtual ~GlyphSource() = default;
+    virtual FontMetrics metrics() = 0;
+    // 戻り値は次に glyph() を呼ぶまで有効であればよい。
+    // 未対応の文字でも nullptr は返さず、代わりの字形 (フォールバック先や .notdef) を返すこと
+    virtual const GlyphData& glyph(char32_t code_point) = 0;
+};
+
+struct TextMeshParams {
+    LayoutParams layout;
+    ExtrudeParams extrude;
+};
+
+struct TextMesh {
+    std::vector<ExtrudedGlyph> glyphs;  // 形のある文字だけ (空白などは含まない)
+    Bounds bounds;                      // 全頂点の外接直方体。空なら 0
+    TextLayout layout;
+    std::size_t triangle_count = 0;
+    std::size_t failed_glyphs = 0;      // アウトラインはあるのに三角形分割できなかった文字の数
+
+    bool empty() const { return glyphs.empty(); }
+};
+
+TextMesh build_text_mesh(std::u32string_view text, GlyphSource& source, const TextMeshParams& params);
+
+}  // namespace text3d

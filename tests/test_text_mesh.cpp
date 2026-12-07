@@ -1,0 +1,130 @@
+#include <doctest.h>
+
+#include <map>
+
+#include "test_helpers.hpp"
+#include "text3d/math.hpp"
+#include "text3d/render_order.hpp"
+#include "text3d/shading.hpp"
+#include "text3d/text_mesh.hpp"
+
+using namespace text3d;
+using namespace text3d::test;
+
+namespace {
+
+// テスト用の字形: 'O' = 穴あき正方形, '#' = 重なった2つの正方形, ' ' = 空白, '?' = 未対応 (.notdef = 小さな正方形)
+class FakeGlyphs : public GlyphSource {
+public:
+    FontMetrics metrics() override { return {40.0f, 10.0f, 0.0f}; }
+    const GlyphData& glyph(char32_t c) override {
+        ++calls[c];
+        auto it = cache_.find(c);
+        if (it != cache_.end()) return it->second;
+        GlyphData d;
+        d.advance = 40.0f;
+        if (c == U'O') {
+            d.outline.contours = {square(0, -30, 30), reversed(square(10, -20, 10))};
+        } else if (c == U'#') {
+            d.outline.contours = {square(0, -30, 20), square(10, -30, 20)};
+        } else if (c == U'!') {
+            d.outline.contours = {{{0, 0}, {10, 0}, {20, 0}}};  // 面積ゼロ → 分割失敗
+        } else if (c != U' ') {
+            d.outline.contours = {square(5, -20, 10)};
+        }
+        return cache_.emplace(c, d).first->second;
+    }
+    std::map<char32_t, int> calls;
+
+private:
+    std::map<char32_t, GlyphData> cache_;
+};
+
+TextMeshParams params() {
+    TextMeshParams p;
+    p.extrude.depth = 20.0f;
+    p.extrude.front_color = {1, 1, 1, 1};
+    p.extrude.side_color = {0.5f, 0.5f, 0.5f, 1};
+    p.extrude.back_color = {1, 1, 1, 1};
+    return p;
+}
+
+}  // namespace
+
+TEST_CASE("build_text_mesh: 空文字列・空白のみは空のメッシュ") {
+    FakeGlyphs src;
+    CHECK(build_text_mesh(U"", src, params()).empty());
+    const TextMesh m = build_text_mesh(U"  \n ", src, params());
+    CHECK(m.empty());
+    CHECK(m.bounds.min.x == 0.0f);
+    CHECK(m.layout.line_count == 2);
+}
+
+TEST_CASE("build_text_mesh: 文字ごとに閉じた立体を作り、全体は中央に置かれる") {
+    FakeGlyphs src;
+    const TextMesh m = build_text_mesh(U"O#O?", src, params());
+    REQUIRE(m.glyphs.size() == 4);
+    for (const auto& g : m.glyphs) {
+        TriangleList t = g.walls;
+        t.insert(t.end(), g.caps.begin(), g.caps.end());
+        check_triangle_winding(t);
+        CHECK(is_closed_manifold(t));
+    }
+    // 幅 160 の行が中央揃え → x は -80 から
+    CHECK(m.bounds.min.x == doctest::Approx(-80.0f));
+    CHECK(m.bounds.min.z == doctest::Approx(-10.0f));
+    CHECK(m.bounds.max.z == doctest::Approx(10.0f));
+    CHECK(m.failed_glyphs == 0);
+    CHECK(m.triangle_count > 0);
+}
+
+TEST_CASE("build_text_mesh: 分割できない字形は数えて飛ばす") {
+    FakeGlyphs src;
+    const TextMesh m = build_text_mesh(U"O!O", src, params());
+    CHECK(m.glyphs.size() == 2);
+    CHECK(m.failed_glyphs == 1);
+}
+
+TEST_CASE("painter_order: 文字は奥から、各文字の中では側面→キャップの順") {
+    FakeGlyphs src;
+    const TextMesh m = build_text_mesh(U"OO", src, params());
+    REQUIRE(m.glyphs.size() == 2);
+
+    // 回転なし: 2文字の中心の奥行きは同じ → 元の順。最後の頂点群は2文字目のキャップ
+    TriangleList t = painter_order(m, Mat3{});
+    REQUIRE(t.size() == concat_triangles(m).size());
+    const size_t caps = m.glyphs[1].caps.size();
+    for (size_t i = t.size() - caps; i < t.size(); ++i) CHECK(t[i].normal.z != 0.0f);
+
+    // Y軸 +60度: x が大きい文字 (右) が rotation_y で奥 (z+) に行く → 右の文字から描く
+    const Mat3 r = rotation_y(60.0f);
+    const float z0 = (r * m.glyphs[0].center).z;
+    const float z1 = (r * m.glyphs[1].center).z;
+    REQUIRE(z0 != z1);
+    t = painter_order(m, r);
+    const size_t first_glyph = z1 > z0 ? 1 : 0;
+    CHECK(t.front().pos.x * (first_glyph == 1 ? 1.0f : -1.0f) > 0.0f);
+
+    // 各文字の側面は奥 → 手前の順
+    const size_t walls = m.glyphs[first_glyph].walls.size();
+    float prev = 1e9f;
+    for (size_t i = 0; i < walls; i += 3) {
+        const Vec3 c = (t[i].pos + t[i + 1].pos + t[i + 2].pos) * (1.0f / 3.0f);
+        const float d = (r * c).z;
+        CHECK(d <= prev + 1e-4f);
+        prev = d;
+    }
+}
+
+TEST_CASE("bake_lambert_view: 視点座標の光で焼き込む (オブジェクトを回すと陰も変わる)") {
+    TriangleList t = {{{0, 0, 0}, {0, 0, -1}, {1, 1, 1, 1}}};  // 手前を向いた頂点
+    // 光が画面の奥へ進む (視点の真後ろから当たる) → 回転なしなら最大の明るさ
+    TriangleList a = t;
+    bake_lambert_view(a, Mat3{}, {0, 0, 1}, 0.2f);
+    CHECK(a[0].color.r == doctest::Approx(1.0f));
+    // 180度回して背を向けると環境光だけ
+    TriangleList b = t;
+    bake_lambert_view(b, rotation_y(180.0f), {0, 0, 1}, 0.2f);
+    CHECK(b[0].color.r == doctest::Approx(0.2f));
+    CHECK(b[0].color.a == 1.0f);
+}

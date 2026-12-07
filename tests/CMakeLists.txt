@@ -4,8 +4,13 @@ target_include_directories(text3d_doctest SYSTEM INTERFACE ${PROJECT_SOURCE_DIR}
 
 add_executable(text3d_core_tests
   main.cpp
+  test_extrude.cpp
+  test_layout.cpp
   test_math.cpp
   test_mesh.cpp
+  test_outline.cpp
+  test_tessellate.cpp
+  test_text_mesh.cpp
 )
 target_link_libraries(text3d_core_tests PRIVATE text3d::core text3d_doctest)
 text3d_configure_target(text3d_core_tests)
