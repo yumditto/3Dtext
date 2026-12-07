@@ -1,0 +1,41 @@
+#pragma once
+// B方式共通: 文字列 → (DirectWrite) → core の押し出し・ベベル → GPU 頂点
+//
+// フォントは本体の get_font() (EDIT_SECTION) で探し、無ければシステムのフォントから探す (text3d.auf2 と同じ順)。
+#include "aviutl2_sdk.hpp"
+
+#include <dwrite_2.h>
+
+#include <string>
+#include <vector>
+
+#include "d3d_renderer.hpp"
+#include "text3d/mesh.hpp"
+
+namespace text3d::win {
+
+struct GpuTextParams {
+    std::wstring text;
+    std::wstring font;
+    float size = 100.0f;
+    float depth = 30.0f;
+    float bevel_width = 4.0f;
+    float bevel_depth = 4.0f;
+    int bevel_segments = 4;
+
+    // 形が変わったかどうかの比較用
+    std::wstring key() const;
+};
+
+struct GpuTextMesh {
+    std::vector<GpuVertex> vertices;
+    Bounds bounds;
+    bool host_font = false;  // get_font() で見つかったか
+    bool ok = false;
+    double build_ms = 0.0;
+};
+
+// edit が nullptr ならシステムのフォントだけで探す
+GpuTextMesh build_gpu_text_mesh(EDIT_SECTION* edit, IDWriteFactory2* factory, const GpuTextParams& params);
+
+}  // namespace text3d::win

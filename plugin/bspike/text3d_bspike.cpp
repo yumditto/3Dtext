@@ -9,7 +9,7 @@
 //	  #12 object 画像の画素形式 (GetDesc の Format)。プレビューと書き出しで変わるか
 //	  #13 描画時間 (CPU と GPU)
 //
-//	メッシュは text3d.auf2 と同じ core (押し出し・ベベル) をそのまま使う。
+//	メッシュは text3d.auf2 と同じ core (押し出し・ベベル) をそのまま使う (plugin/bcommon/gpu_text_mesh)。
 //----------------------------------------------------------------------------------
 #include "aviutl2_sdk.hpp"
 
@@ -24,10 +24,10 @@
 
 #include "../text3d/dwrite_glyph_source.hpp"
 #include "d3d_renderer.hpp"
+#include "gpu_text_mesh.hpp"
 #include "text3d/alias.hpp"
 #include "text3d/camera.hpp"
-#include "text3d/render_order.hpp"
-#include "text3d/text_mesh.hpp"
+#include "text3d/bevel.hpp"
 
 namespace {
 
@@ -230,62 +230,28 @@ int bevel_segments() {
     return std::clamp(static_cast<int>(std::lround(bevel_segments_item.value)), 1, kMaxBevelSegments);
 }
 
-std::u16string to_u16(const wchar_t* s) {
-    std::u16string out;
-    if (!s) return out;
-    for (; *s; ++s) out.push_back(static_cast<char16_t>(*s));
-    return out;
+win::GpuTextParams text_params() {
+    win::GpuTextParams p;
+    p.text = text_item.value ? text_item.value : L"";
+    p.font = font_item.value ? font_item.value : L"";
+    p.size = static_cast<float>(size_item.value);
+    p.depth = static_cast<float>(depth_item.value);
+    p.bevel_width = static_cast<float>(bevel_width_item.value);
+    p.bevel_depth = static_cast<float>(bevel_depth_item.value);
+    p.bevel_segments = bevel_segments();
+    return p;
 }
 
-std::wstring text_mesh_key() {
-    std::wstring key = format(L"%.4f|%.4f|%.4f|%.4f|%d|", size_item.value, depth_item.value, bevel_width_item.value,
-                              bevel_depth_item.value, bevel_segments());
-    key += font_item.value ? font_item.value : L"";
-    key += L'\x1f';
-    key += text_item.value ? text_item.value : L"";
-    return key;
-}
-
-void rebuild_text(FILTER_PROC_VIDEO* video, Instance& inst, std::wstring key) {
-    const auto t0 = std::chrono::steady_clock::now();
+void rebuild_text(FILTER_PROC_VIDEO* video, Instance& inst, const win::GpuTextParams& params, std::wstring key) {
     inst.text_key = std::move(key);
-    inst.text_vertices.clear();
-    inst.text_bounds = {};
     ++inst.text_version;
-
-    const wchar_t* font_name = font_item.value ? font_item.value : L"";
-    IDWriteFont* host_font = (video->edit && video->edit->get_font) ? video->edit->get_font(font_name) : nullptr;
-    ComPtr<IDWriteFont> system_font;
-    IDWriteFont* font = host_font;
-    if (!font) {
-        system_font = win::find_system_font(g_dwrite.Get(), font_name);
-        font = system_font.Get();
-    }
-    if (!font) {
-        log_warn(format(L"[bspike] フォントが見つかりません: '%ls'", font_name));
-        return;
-    }
-    // 曲線の許容誤差は text3d.auf2 の既定値と同じ 0.25px
-    win::DWriteGlyphSource source(g_dwrite.Get(), font, static_cast<float>(size_item.value), 0.25f);
-    if (!source.valid()) return;
-
-    TextMeshParams params;
-    params.layout.align = Align::Center;
-    params.extrude.depth = static_cast<float>(depth_item.value);
-    params.extrude.bevel.sides = BevelSides::Front;
-    params.extrude.bevel.profile = BevelProfile::Round;
-    params.extrude.bevel.width = static_cast<float>(bevel_width_item.value);
-    params.extrude.bevel.depth = static_cast<float>(bevel_depth_item.value);
-    params.extrude.bevel.segments = bevel_segments();
-
-    const TextMesh mesh = build_text_mesh(utf16_to_utf32(to_u16(text_item.value)), source, params);
-    inst.text_vertices = win::to_gpu_vertices(concat_triangles(mesh));
+    win::GpuTextMesh mesh = win::build_gpu_text_mesh(video->edit, g_dwrite.Get(), params);
+    if (!mesh.ok) log_warn(format(L"[bspike] フォントが見つかりません: '%ls'", params.font.c_str()));
+    inst.text_vertices = std::move(mesh.vertices);
     inst.text_bounds = mesh.bounds;
-
-    if (log_item.value) {
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        log_info(format(L"[bspike] メッシュ作成 font='%ls' triangles=%zu time=%.1fms", font_name,
-                        inst.text_vertices.size() / 3, ms));
+    if (log_item.value && mesh.ok) {
+        log_info(format(L"[bspike] メッシュ作成 font='%ls' get_font=%ls triangles=%zu time=%.1fms", params.font.c_str(),
+                        mesh.host_font ? L"ok" : L"null→system", inst.text_vertices.size() / 3, mesh.build_ms));
     }
 }
 
@@ -385,8 +351,9 @@ bool render(FILTER_PROC_VIDEO* video, Instance& inst) {
     const bool want_sphere = content == 1 || content == 2;
 
     if (want_text) {
-        std::wstring key = text_mesh_key();
-        if (key != inst.text_key) rebuild_text(video, inst, std::move(key));
+        const win::GpuTextParams params = text_params();
+        std::wstring key = params.key();
+        if (key != inst.text_key) rebuild_text(video, inst, params, std::move(key));
     }
     const float radius = static_cast<float>(sphere_radius_item.value);
     if (want_sphere && radius != inst.sphere_radius) rebuild_sphere(inst, radius);

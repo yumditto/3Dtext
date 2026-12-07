@@ -59,7 +59,7 @@ jobs:
           Write-Host "fxc: $($fxc.FullName)"
           foreach ($s in @("scene", "post")) {
             foreach ($e in @(@("vsmain", "vs_5_0"), @("psmain", "ps_5_0"))) {
-              & $fxc.FullName /nologo /O3 /E $e[0] /T $e[1] /Fo "$env:RUNNER_TEMP\$s.$($e[0]).cso" "plugin/bspike/shaders/$s.hlsl"
+              & $fxc.FullName /nologo /O3 /E $e[0] /T $e[1] /Fo "$env:RUNNER_TEMP\$s.$($e[0]).cso" "plugin/bcommon/shaders/$s.hlsl"
               if ($LASTEXITCODE -ne 0) { exit 1 }
             }
           }
