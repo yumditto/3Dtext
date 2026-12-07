@@ -1,0 +1,11 @@
+# doctest は third_party に版固定で同梱 (v2.5.3, MIT)
+add_library(text3d_doctest INTERFACE)
+target_include_directories(text3d_doctest SYSTEM INTERFACE ${PROJECT_SOURCE_DIR}/third_party/doctest)
+
+add_executable(text3d_core_tests
+  main.cpp
+  test_math.cpp
+)
+target_link_libraries(text3d_core_tests PRIVATE text3d::core text3d_doctest)
+text3d_configure_target(text3d_core_tests)
+add_test(NAME text3d_core_tests COMMAND text3d_core_tests)
