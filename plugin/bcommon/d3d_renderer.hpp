@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "text3d/bloom.hpp"
 #include "text3d/camera.hpp"
 #include "text3d/environment.hpp"
 #include "text3d/mesh.hpp"
@@ -74,6 +75,7 @@ struct FrameParams {
     bool tonemap = true;
     float output_gamma = 1.0f / 2.2f;
     int msaa = 4;  // 1/2/4/8。使えない値は下げる
+    BloomParams bloom;  // ブルーム (core/include/text3d/bloom.hpp)。intensity 0 ならなし
     StateGuard guard = StateGuard::Swap;
     bool measure_gpu = false;  // GPU の完了を待って時間を測る (重くなる)
 };
@@ -122,6 +124,14 @@ private:
     bool ensure_targets(UINT width, UINT height, int msaa, RenderReport& report);
     ID3D11Buffer* vertex_buffer(const DrawItem& item, RenderReport& report);
     bool ensure_environment(const EnvMips& env, RenderReport& report);
+    struct BloomLevel {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+        UINT width = 0, height = 0;
+    };
+    bool ensure_bloom(int levels, RenderReport& report);
+    ID3D11ShaderResourceView* run_bloom(ID3D11DeviceContext* ctx, const FrameParams& params, RenderReport& report);
     std::size_t draw_translucent(ID3D11DeviceContext* ctx, const DrawItem& item, UINT vertex_count,
                                  const FrameParams& params);
     bool draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, const std::vector<DrawItem>& items,
@@ -148,6 +158,12 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Query> q_begin_;
     Microsoft::WRL::ComPtr<ID3D11Query> q_end_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> env_sampler_;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> linear_clamp_;  // ブルームと最後の変換
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> bloom_vs_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> bloom_prefilter_ps_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> bloom_down_ps_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> bloom_up_ps_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> bloom_cb_;
 
     // 環境マップ (R16G16B16A16_FLOAT、ミップ = 粗さ)
     const EnvMips* env_source_ = nullptr;
@@ -166,6 +182,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> resolved_rtv_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> resolved_srv_;
 
+    std::vector<BloomLevel> bloom_down_;  // 縮小 (1/2, 1/4, …)
+    std::vector<BloomLevel> bloom_up_;    // 拡大して重ねた結果 (段の数 - 1)
     std::vector<MeshBuffer> meshes_;
     std::wstring device_summary_;
 };

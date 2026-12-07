@@ -43,6 +43,8 @@ Vec3 shade_surface(const PbrMaterial& m, Vec3 n_in, Vec3 v_in, const EnvMips& en
         const Vec3 light = ambient + Vec3{1, 1, 1} * (n_dot_l * p.key_light);
         color = color + Vec3{diff.x * light.x, diff.y * light.y, diff.z * light.z};
     }
+    // 発光 (光を受けなくても見える明るさ)
+    color = color + m.emission;
     return color * p.exposure;
 }
 

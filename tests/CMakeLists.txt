@@ -6,6 +6,7 @@ add_executable(text3d_core_tests
   main.cpp
   test_alias.cpp
   test_bevel.cpp
+  test_bloom.cpp
   test_border.cpp
   test_camera.cpp
   test_extrude.cpp

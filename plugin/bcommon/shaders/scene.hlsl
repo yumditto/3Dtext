@@ -8,7 +8,7 @@
 // ミップレベル i が粗さ i / env_max_level に対応する (core/include/text3d/environment.hpp)。
 struct Material {
     float3 base_color;  float metallic;
-    float roughness;    float3 pad;
+    float roughness;    float3 emission;  // 発光 (リニア HDR。core の PbrMaterial::emission)
 };
 
 cbuffer Scene : register(b0) {
@@ -149,5 +149,6 @@ float4 psmain(VSOut i) : SV_Target {
     // 拡散 (非金属のみ)。周囲の光は一番ぼかしたレベルで近似する
     float3 diff = m.base_color * (1.0 - metal);
     color += diff * (sample_env(N, 1.0) + n_dot_l * key_light);
+    color += m.emission;  // 発光
     return float4(color * exposure, 1.0) * alpha;
 }

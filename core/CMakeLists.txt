@@ -3,6 +3,7 @@
 add_library(text3d_core STATIC
   src/alias.cpp
   src/bevel.cpp
+  src/bloom.cpp
   src/border.cpp
   src/camera.cpp
   src/environment.cpp

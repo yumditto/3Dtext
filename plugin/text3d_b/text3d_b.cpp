@@ -120,6 +120,7 @@ struct RenderedObject {
     float env_intensity = 1.0f;
     float env_rotation = 0.0f;
     float key_light = 1.0f;
+    BloomParams bloom;
     bool culling = true;
     int out_width = 1920, out_height = 1080;
 };
@@ -301,9 +302,10 @@ struct BorderItems {
     FILTER_ITEM_TRACK bevel;
     FILTER_ITEM_SELECT material;
     FILTER_ITEM_COLOR color;
+    FILTER_ITEM_TRACK glow;  // 発光 (%): 色 × この割合の明るさで光る (ネオンの縁)。ブルームでにじむ
     FILTER_ITEM_HIDE_RULE hide;  // まとまり (グループ) を隠す
     // 項目も 1 つずつ隠す (実機ではグループを隠しても中の項目が残ったため。12/07 ゆむさん報告)
-    FILTER_ITEM_HIDE_RULE hide_items[6];
+    FILTER_ITEM_HIDE_RULE hide_items[7];
 };
 #define TEXT3D_BORDER_ITEMS(N, WIDTH, MATERIAL, COLOR)                                                          \
     BorderItems {                                                                                               \
@@ -313,13 +315,15 @@ struct BorderItems {
             FILTER_ITEM_TRACK(L"縁取り" #N L"::ベベル", 2.0, 0.0, 100.0, 0.1, L"なし"),                          \
             FILTER_ITEM_SELECT(L"縁取り" #N L"::質感", static_cast<int>(MATERIAL), win::kMaterialPresetItems), \
             FILTER_ITEM_COLOR(L"縁取り" #N L"::色", COLOR),                                                      \
+            FILTER_ITEM_TRACK(L"縁取り" #N L"::発光(%)", 0.0, 0.0, 1000.0, 0.1),                                 \
             FILTER_ITEM_HIDE_RULE(L"縁取り" #N, kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N),     \
             {FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::太さ", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
              FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::奥ずらし", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
              FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::厚み", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
              FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::ベベル", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
              FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::質感", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
-             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::色", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N)} \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::色", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::発光(%)", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N)} \
     }
 // 既定は遊技文字の定番に寄せた 黒 → 紫 → 緑 → 黒
 BorderItems border_items[kMaxBorderLayers] = {
@@ -335,6 +339,12 @@ auto exposure_item = FILTER_ITEM_TRACK(L"露出", 1.0, 0.0, 8.0, 0.01);
 auto env_intensity_item = FILTER_ITEM_TRACK(L"環境の明るさ", 1.0, 0.0, 8.0, 0.01);
 auto env_rotation_item = FILTER_ITEM_TRACK(L"環境の回転", 0.0, -3600.0, 3600.0, 0.1);
 auto key_light_item = FILTER_ITEM_TRACK(L"キーライト", 1.0, 0.0, 8.0, 0.01);
+
+// ブルーム: しきい値より明るい所 (発光する縁・強いハイライト) が周りににじむ
+auto group_bloom = FILTER_ITEM_GROUP(L"ブルーム", false);
+auto bloom_intensity_item = FILTER_ITEM_TRACK(L"ブルーム::強さ(%)", 0.0, 0.0, 1000.0, 0.1, L"なし");
+auto bloom_threshold_item = FILTER_ITEM_TRACK(L"ブルーム::しきい値", 1.0, 0.0, 10.0, 0.01);
+auto bloom_scatter_item = FILTER_ITEM_TRACK(L"ブルーム::広がり(%)", 70.0, 0.0, 100.0, 0.1);
 
 // 文字アニメ (文字ごとの登場・退場)。OFF のときは中の項目を隠す
 FILTER_ITEM_SELECT::ITEM anim_unit_list[] = {
@@ -421,14 +431,15 @@ void* items[] = {
     &group_material, &front_material_item, &bevel_material_item, &side_material_item, &roughness_item,
     &group_border, &border_count_item, &border_join_item,
     &border_items[0].group, &border_items[0].width, &border_items[0].step_back, &border_items[0].thickness,
-    &border_items[0].bevel, &border_items[0].material, &border_items[0].color,
+    &border_items[0].bevel, &border_items[0].material, &border_items[0].color, &border_items[0].glow,
     &border_items[1].group, &border_items[1].width, &border_items[1].step_back, &border_items[1].thickness,
-    &border_items[1].bevel, &border_items[1].material, &border_items[1].color,
+    &border_items[1].bevel, &border_items[1].material, &border_items[1].color, &border_items[1].glow,
     &border_items[2].group, &border_items[2].width, &border_items[2].step_back, &border_items[2].thickness,
-    &border_items[2].bevel, &border_items[2].material, &border_items[2].color,
+    &border_items[2].bevel, &border_items[2].material, &border_items[2].color, &border_items[2].glow,
     &border_items[3].group, &border_items[3].width, &border_items[3].step_back, &border_items[3].thickness,
-    &border_items[3].bevel, &border_items[3].material, &border_items[3].color,
+    &border_items[3].bevel, &border_items[3].material, &border_items[3].color, &border_items[3].glow,
     &group_light, &exposure_item, &env_intensity_item, &env_rotation_item, &key_light_item,
+    &group_bloom, &bloom_intensity_item, &bloom_threshold_item, &bloom_scatter_item,
     &group_anim, &anim_enable_item, &anim_duration_item, &anim_start_item, &anim_unit_item,
     &anim_order_item, &anim_overlap_item, &anim_easing_item, &anim_curve_item, &anim_seed_item, &anim_x_item, &anim_y_item, &anim_z_item,
     &anim_rx_item, &anim_ry_item, &anim_rz_item, &anim_scale_item, &anim_opacity_item,
@@ -439,7 +450,8 @@ void* items[] = {
     // 非表示の条件は最後に置く (SDK の CHANGELOG: 以前は HIDE_RULE より後の項目の値が反映されない不具合があった)
 #define TEXT3D_BORDER_HIDE(I)                                                                                      \
     &border_items[I].hide, &border_items[I].hide_items[0], &border_items[I].hide_items[1], &border_items[I].hide_items[2], \
-        &border_items[I].hide_items[3], &border_items[I].hide_items[4], &border_items[I].hide_items[5]
+        &border_items[I].hide_items[3], &border_items[I].hide_items[4], &border_items[I].hide_items[5],              \
+        &border_items[I].hide_items[6]
     TEXT3D_BORDER_HIDE(0), TEXT3D_BORDER_HIDE(1), TEXT3D_BORDER_HIDE(2), TEXT3D_BORDER_HIDE(3),
 #undef TEXT3D_BORDER_HIDE
     &anim_hide_rules[0], &anim_hide_rules[1], &anim_hide_rules[2], &anim_hide_rules[3], &anim_hide_rules[4],
@@ -494,8 +506,10 @@ MeshMaterials materials_from_items() {
     m.text.back = m.text.side;
     for (int i = 0; i < kMaxBorderLayers; ++i) {
         const BorderItems& b = border_items[i];
-        m.borders[static_cast<size_t>(i)] = uniform_face_materials(
-            tinted(win::material_from_item(b.material.value, roughness_item.value), win::color_item_to_linear(b.color)));
+        const Vec3 color = win::color_item_to_linear(b.color);
+        PbrMaterial mat = tinted(win::material_from_item(b.material.value, roughness_item.value), color);
+        mat.emission = color * static_cast<float>(std::max(0.0, b.glow.value) / 100.0);
+        m.borders[static_cast<size_t>(i)] = uniform_face_materials(mat);
     }
     return m;
 }
@@ -550,6 +564,7 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
     p.env_intensity = r.env_intensity;
     p.env_rotation_deg = r.env_rotation;
     p.key_light = r.key_light;
+    p.bloom = r.bloom;
     p.culling = r.culling;
     p.msaa = 4;
     return p;
@@ -672,6 +687,9 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         r.env_intensity = static_cast<float>(env_intensity_item.value);
         r.env_rotation = static_cast<float>(env_rotation_item.value);
         r.key_light = static_cast<float>(key_light_item.value);
+        r.bloom.intensity = static_cast<float>(bloom_intensity_item.value / 100.0);
+        r.bloom.threshold = static_cast<float>(bloom_threshold_item.value);
+        r.bloom.scatter = static_cast<float>(bloom_scatter_item.value / 100.0);
         r.culling = culling_item.value;
         const int ow = static_cast<int>(std::lround(out_width_item.value));
         const int oh = static_cast<int>(std::lround(out_height_item.value));
@@ -722,7 +740,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.4.0 (text animation: fade, pivot)",
+    L"text3d_b v0.5.0 (glow borders, bloom)",
     items,
     func_proc_video,
     nullptr,
@@ -1174,7 +1192,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.4.0 (text animation: fade, pivot)",
+    L"text3d_b v0.5.0 (glow borders, bloom)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }
