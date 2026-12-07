@@ -3,7 +3,8 @@
 AviUtl ExEdit2 (AviUtl2) 向けの 3D テキスト拡張機能です。
 フォントのアウトラインを押し出し・ベベルした立体文字を、ネイティブ処理で軽く描くことを目指しています。
 
-現在は **フェーズB2a (B方式の金属の質感: 環境マップの映り込み・面ごとの質感)** の段階です。
+現在は **フェーズB2b (B方式の本番プラグイン `text3d_b.aux2`)** の段階です。
+メディアオブジェクト「3Dテキスト（質感）」と、マウスで向きを変えられる「3Dテキスト エディタ」ウィンドウが入っています。
 A方式 (本体の `draw_poly` で描く `text3d.auf2`) はフェーズA2 (ベベルと面ごとの色) までで区切り、
 金属の映り込みなどの質感は B方式 (自前 D3D11 描画) で作ります。
 
@@ -18,6 +19,7 @@ plugin/               AviUtl2 プラグイン層 (Windows 専用)。ロジック
   bcommon/            B方式の共通部品 (自前 D3D11 レンダラ、シェーダ shaders/*.hlsl、文字メッシュの GPU 頂点化)
   bspike/             フェーズB1 の検証用メディアオブジェクト text3d_bspike.auf2
   editor_spike/       フェーズB1.5 の検証用汎用プラグイン text3d_editor_spike.aux2 (3D編集ウィンドウ + メディアオブジェクト)
+  text3d_b/           B方式の本番プラグイン text3d_b.aux2 (メディアオブジェクト「3Dテキスト（質感）」+ 3Dテキスト エディタ)
 tests/                core の単体テスト (doctest)
 tools/preview/        CPU 試し描きツール (Linux 用。FreeType で字形を読み、core の式で金属の質感を画像にする)
 third_party/
@@ -49,7 +51,7 @@ cmake --build build --config Release
 ctest --test-dir build -C Release
 ```
 
-`build\plugin\text3d\Release\text3d.auf2` (本体)、`build\plugin\spike\Release\text3d_spike.auf2` と
+`build\plugin\text3d_b\Release\text3d_b.aux2` (B方式の本体)、`build\plugin\text3d\Release\text3d.auf2` (A方式)、`build\plugin\spike\Release\text3d_spike.auf2` と
 `build\plugin\bspike\Release\text3d_bspike.auf2`・`build\plugin\editor_spike\Release\text3d_editor_spike.aux2` (検証用) ができます。
 
 ### Linux (コアのテストのみ)
@@ -121,6 +123,7 @@ B方式の明るさの式は core の `lighting` (`shade_surface`) が基準で�
 - フェーズB1 (B方式の検証 #9〜#13): [docs/phaseB1-spike.md](docs/phaseB1-spike.md)
 - フェーズB1.5 (3D編集ウィンドウの検証 #14〜#18): [docs/phaseB1_5-editor-window.md](docs/phaseB1_5-editor-window.md)
 - フェーズB2a (金属の質感): [docs/phaseB2a-material.md](docs/phaseB2a-material.md)
+- フェーズB2b (本番プラグイン `text3d_b.aux2`): [docs/phaseB2b-plugin.md](docs/phaseB2b-plugin.md)
 
 ## フェーズ0 の検証
 

@@ -79,6 +79,13 @@ jobs:
           path: build/plugin/spike/Release/text3d_spike.auf2
           if-no-files-found: error
           retention-days: 30
+      - name: 3Dテキスト（質感）プラグインを成果物として保存
+        uses: actions/upload-artifact@v4
+        with:
+          name: text3d_b-aux2
+          path: build/plugin/text3d_b/Release/text3d_b.aux2
+          if-no-files-found: error
+          retention-days: 30
       - name: B方式検証用プラグインを成果物として保存
         uses: actions/upload-artifact@v4
         with:

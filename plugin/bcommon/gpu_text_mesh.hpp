@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "d3d_renderer.hpp"
+#include "text3d/bevel.hpp"
+#include "text3d/layout.hpp"
 #include "text3d/mesh.hpp"
 
 namespace text3d::win {
@@ -22,6 +24,11 @@ struct GpuTextParams {
     float bevel_width = 4.0f;
     float bevel_depth = 4.0f;
     int bevel_segments = 4;
+    BevelProfile bevel_profile = BevelProfile::Round;
+    BevelSides bevel_sides = BevelSides::Front;
+    float letter_spacing = 0.0f;
+    float line_spacing = 0.0f;
+    Align align = Align::Center;
 
     // 形が変わったかどうかの比較用
     std::wstring key() const;
