@@ -9,6 +9,7 @@ add_executable(text3d_core_tests
   test_math.cpp
   test_mesh.cpp
   test_outline.cpp
+  test_render_order_raster.cpp
   test_tessellate.cpp
   test_text_mesh.cpp
 )

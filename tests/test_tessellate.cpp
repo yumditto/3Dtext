@@ -1,6 +1,7 @@
 #include <doctest.h>
 
 #include <cmath>
+#include <limits>
 
 #include "test_helpers.hpp"
 #include "text3d/tessellate.hpp"
@@ -38,7 +39,7 @@ TEST_CASE("tessellate: 空・面積ゼロの入力は空を返す") {
     line.contours.push_back({{0, 0}, {10, 0}, {20, 0}});
     CHECK(tessellate(line).empty());
     Outline nan;
-    nan.contours.push_back({{0, 0}, {NAN, 0}, {0, 10}});
+    nan.contours.push_back({{0, 0}, {std::numeric_limits<float>::quiet_NaN(), 0}, {0, 10}});
     CHECK(tessellate(nan).empty());
 }
 

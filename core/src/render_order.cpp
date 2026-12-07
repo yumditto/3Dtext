@@ -1,7 +1,9 @@
 #include "text3d/render_order.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <numeric>
+#include <vector>
 
 namespace text3d {
 

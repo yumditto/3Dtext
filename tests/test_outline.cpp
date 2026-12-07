@@ -1,6 +1,7 @@
 #include <doctest.h>
 
 #include <cmath>
+#include <limits>
 
 #include "text3d/outline.hpp"
 
@@ -35,7 +36,7 @@ TEST_CASE("OutlineBuilder: 3点未満・NaN の輪郭は捨て、閉じ忘れは
     b.line_to({1, 0});
     b.close();  // 2点しかない
     b.move_to({0, 0});
-    b.line_to({NAN, 5});
+    b.line_to({std::numeric_limits<float>::quiet_NaN(), 5});
     b.line_to({5, 5});
     b.line_to({0, 5});
     const Outline o = b.finish();  // close 無し
