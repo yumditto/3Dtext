@@ -1,7 +1,9 @@
 # text3d_core: Windows非依存の純粋C++ライブラリ
 # ルール: このディレクトリでは <windows.h> や SDK ヘッダを include しない (CIで検査)
 add_library(text3d_core STATIC
+  src/alias.cpp
   src/bevel.cpp
+  src/camera.cpp
   src/extrude.cpp
   src/layout.cpp
   src/material.cpp

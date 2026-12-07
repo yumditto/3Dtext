@@ -1,0 +1,69 @@
+#include "gpu_text_mesh.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <iterator>
+
+#include "../text3d/dwrite_glyph_source.hpp"
+#include "text3d/render_order.hpp"
+#include "text3d/text_mesh.hpp"
+
+using Microsoft::WRL::ComPtr;
+
+namespace text3d::win {
+
+namespace {
+
+std::u16string to_u16(const std::wstring& s) {
+    std::u16string out;
+    out.reserve(s.size());
+    for (wchar_t c : s) out.push_back(static_cast<char16_t>(c));
+    return out;
+}
+
+}  // namespace
+
+std::wstring GpuTextParams::key() const {
+    wchar_t buf[160];
+    std::swprintf(buf, std::size(buf), L"%.4f|%.4f|%.4f|%.4f|%d|", static_cast<double>(size), static_cast<double>(depth),
+                  static_cast<double>(bevel_width), static_cast<double>(bevel_depth), bevel_segments);
+    return buf + font + L'\x1f' + text;
+}
+
+GpuTextMesh build_gpu_text_mesh(EDIT_SECTION* edit, IDWriteFactory2* factory, const GpuTextParams& params) {
+    const auto t0 = std::chrono::steady_clock::now();
+    GpuTextMesh out;
+
+    IDWriteFont* host_font = (edit && edit->get_font) ? edit->get_font(params.font.c_str()) : nullptr;
+    ComPtr<IDWriteFont> system_font;
+    IDWriteFont* font = host_font;
+    if (!font) {
+        system_font = find_system_font(factory, params.font.c_str());
+        font = system_font.Get();
+    }
+    out.host_font = host_font != nullptr;
+    if (!font) return out;
+
+    // 曲線の許容誤差は text3d.auf2 の既定値と同じ 0.25px
+    DWriteGlyphSource source(factory, font, params.size, 0.25f);
+    if (!source.valid()) return out;
+
+    TextMeshParams mp;
+    mp.layout.align = Align::Center;
+    mp.extrude.depth = params.depth;
+    mp.extrude.bevel.sides = BevelSides::Front;
+    mp.extrude.bevel.profile = BevelProfile::Round;
+    mp.extrude.bevel.width = params.bevel_width;
+    mp.extrude.bevel.depth = params.bevel_depth;
+    mp.extrude.bevel.segments = std::clamp(params.bevel_segments, 1, kMaxBevelSegments);
+
+    const TextMesh mesh = build_text_mesh(utf16_to_utf32(to_u16(params.text)), source, mp);
+    out.vertices = to_gpu_vertices(concat_triangles(mesh));
+    out.bounds = mesh.bounds;
+    out.ok = true;
+    out.build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return out;
+}
+
+}  // namespace text3d::win

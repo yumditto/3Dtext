@@ -3,7 +3,9 @@
 AviUtl ExEdit2 (AviUtl2) 向けの 3D テキスト拡張機能です。
 フォントのアウトラインを押し出し・ベベルした立体文字を、ネイティブ処理で軽く描くことを目指しています。
 
-現在は **フェーズA2 (ベベルと面ごとの色)** の段階です。
+現在は **フェーズB1 (B方式 = 自前 D3D11 描画の検証)** の段階です。
+A方式 (本体の `draw_poly` で描く `text3d.auf2`) はフェーズA2 (ベベルと面ごとの色) までで区切り、
+金属の映り込みなどの質感は B方式で作ります。
 
 ## 構成
 
@@ -13,6 +15,9 @@ plugin/               AviUtl2 プラグイン層 (Windows 専用)。ロジック
   common/             SDK ヘッダを正しい順で include するラッパー
   text3d/             3Dテキストのメディアオブジェクト text3d.auf2 (DirectWrite で字形を取得)
   spike/              フェーズ0 の検証用メディアオブジェクト text3d_spike.auf2
+  bcommon/            B方式の共通部品 (自前 D3D11 レンダラ、シェーダ shaders/*.hlsl、文字メッシュの GPU 頂点化)
+  bspike/             フェーズB1 の検証用メディアオブジェクト text3d_bspike.auf2
+  editor_spike/       フェーズB1.5 の検証用汎用プラグイン text3d_editor_spike.aux2 (3D編集ウィンドウ + メディアオブジェクト)
 tests/                core の単体テスト (doctest)
 third_party/
   aviutl2_sdk_mirror/ AviUtl2 SDK (submodule、2026/12/6 版に固定)
@@ -43,7 +48,8 @@ cmake --build build --config Release
 ctest --test-dir build -C Release
 ```
 
-`build\plugin\text3d\Release\text3d.auf2` (本体) と `build\plugin\spike\Release\text3d_spike.auf2` (検証用) ができます。
+`build\plugin\text3d\Release\text3d.auf2` (本体)、`build\plugin\spike\Release\text3d_spike.auf2` と
+`build\plugin\bspike\Release\text3d_bspike.auf2`・`build\plugin\editor_spike\Release\text3d_editor_spike.aux2` (検証用) ができます。
 
 ### Linux (コアのテストのみ)
 
@@ -91,6 +97,8 @@ submodule を上げるときは `third_party/aviutl2_sdk_mirror/CHANGELOG.md` �
 
 - フェーズ1: [docs/phase1-extrude.md](docs/phase1-extrude.md)
 - フェーズA2 (ベベル・面ごとの色): [docs/phaseA2-bevel.md](docs/phaseA2-bevel.md)
+- フェーズB1 (B方式の検証 #9〜#13): [docs/phaseB1-spike.md](docs/phaseB1-spike.md)
+- フェーズB1.5 (3D編集ウィンドウの検証 #14〜#18): [docs/phaseB1_5-editor-window.md](docs/phaseB1_5-editor-window.md)
 
 ## フェーズ0 の検証
 
