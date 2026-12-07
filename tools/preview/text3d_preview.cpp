@@ -26,6 +26,7 @@
 #include "text3d/lighting.hpp"
 #include "text3d/pbr.hpp"
 #include "text3d/render_order.hpp"
+#include "text3d/text_animator.hpp"
 #include "text3d/text_mesh.hpp"
 
 using namespace text3d;
@@ -151,6 +152,11 @@ struct Options {
     };
     std::vector<Border> borders;
     std::string border_join = "round";
+    // 文字アニメ: --progress を指定すると有効 (0〜1)
+    float progress = -1.0f;
+    std::string anim_unit = "chars", anim_order = "forward", anim_easing = "backout", anim_direction = "in";
+    float anim_overlap = 0.6f;
+    float anim_from[7] = {0, 0, -300, 0, 90, 0, 0};  // x,y,z,rx,ry,rz,拡大率(0〜)
     std::string out = "preview.ppm";
 };
 
@@ -239,6 +245,23 @@ bool parse(int argc, char** argv, Options& o) {
         else if (k == "--background") o.background = next();
         else if (k == "--border") o.borders.push_back(parse_border(next()));
         else if (k == "--border-join") o.border_join = next();
+        else if (k == "--progress") o.progress = f();
+        else if (k == "--anim-unit") o.anim_unit = next();
+        else if (k == "--anim-order") o.anim_order = next();
+        else if (k == "--anim-easing") o.anim_easing = next();
+        else if (k == "--anim-direction") o.anim_direction = next();
+        else if (k == "--anim-overlap") o.anim_overlap = f();
+        else if (k == "--anim-from") {
+            // x,y,z,rx,ry,rz,scale
+            std::string v = next();
+            size_t start = 0;
+            for (int n = 0; n < 7; ++n) {
+                const size_t comma = v.find(',', start);
+                o.anim_from[n] = static_cast<float>(std::atof(v.substr(start, comma - start).c_str()));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+        }
         else if (k == "--out") o.out = next();
         else {
             std::fprintf(stderr, "unknown option %s\n", k.c_str());
@@ -288,8 +311,36 @@ int main(int argc, char** argv) {
         b.params.join = join;
         mp.borders.layers.push_back(b.params);
     }
-    const TextMesh mesh = build_text_mesh(utf8_to_utf32(o.text), source, mp);
-    TriangleList tris = concat_triangles(mesh);
+    const bool animated = o.progress >= 0.0f;
+    mp.borders_per_glyph = animated && o.anim_unit != "whole";
+    const std::u32string text32 = utf8_to_utf32(o.text);
+    const TextMesh mesh = build_text_mesh(text32, source, mp);
+    TriangleList tris;
+    if (animated) {
+        TextAnimParams ap;
+        ap.unit = o.anim_unit == "words"    ? AnimUnit::Words
+                  : o.anim_unit == "lines"  ? AnimUnit::Lines
+                  : o.anim_unit == "whole"  ? AnimUnit::Whole
+                                            : AnimUnit::CharactersExcludingSpaces;
+        ap.order = o.anim_order == "reverse"  ? AnimOrder::Reverse
+                   : o.anim_order == "random" ? AnimOrder::Random
+                   : o.anim_order == "center" ? AnimOrder::CenterOut
+                   : o.anim_order == "outside" ? AnimOrder::OutsideIn
+                                               : AnimOrder::Forward;
+        ap.easing = o.anim_easing == "linear"     ? Easing::Linear
+                    : o.anim_easing == "easeout"  ? Easing::EaseOut
+                    : o.anim_easing == "elastic"  ? Easing::ElasticOut
+                    : o.anim_easing == "bounce"   ? Easing::BounceOut
+                                                  : Easing::BackOut;
+        ap.direction = o.anim_direction == "out" ? AnimDirection::Out : AnimDirection::In;
+        ap.overlap = o.anim_overlap;
+        ap.transform.position = {o.anim_from[0], o.anim_from[1], o.anim_from[2]};
+        ap.transform.rotation_deg = {o.anim_from[3], o.anim_from[4], o.anim_from[5]};
+        ap.transform.scale = {o.anim_from[6], o.anim_from[6], o.anim_from[6]};
+        tris = animate_text_mesh(mesh, text32, ap, o.progress);
+    } else {
+        tris = concat_triangles(mesh);
+    }
     const auto t_mesh = std::chrono::steady_clock::now();
 
     const EnvMips env = prefilter_environment(make_studio_environment(1024), 6, 64);

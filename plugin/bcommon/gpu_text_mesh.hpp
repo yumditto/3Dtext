@@ -6,6 +6,7 @@
 
 #include <dwrite_2.h>
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -14,6 +15,7 @@
 #include "text3d/border.hpp"
 #include "text3d/layout.hpp"
 #include "text3d/mesh.hpp"
+#include "text3d/text_mesh.hpp"
 
 namespace text3d::win {
 
@@ -31,6 +33,7 @@ struct GpuTextParams {
     float line_spacing = 0.0f;
     Align align = Align::Center;
     std::vector<BorderLayerParams> borders;  // 縁取り (内側から順)
+    bool borders_per_glyph = false;          // 縁取りを文字ごとに作る (文字アニメ用)
 
     // 形が変わったかどうかの比較用
     std::wstring key() const;
@@ -38,6 +41,9 @@ struct GpuTextParams {
 
 struct GpuTextMesh {
     std::vector<GpuVertex> vertices;
+    // 文字アニメで文字ごとに動かすための元のメッシュと、それを作った文字列 (コードポイント列)
+    std::shared_ptr<const TextMesh> mesh;
+    std::u32string text;
     Bounds bounds;
     bool host_font = false;  // get_font() で見つかったか
     bool ok = false;

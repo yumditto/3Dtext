@@ -6,7 +6,8 @@ AviUtl ExEdit2 (AviUtl2) 向けの 3D テキスト拡張機能です。
 現在は **フェーズB3 (複数の縁取り)** の段階です。
 B方式の本番プラグイン `text3d_b.aux2` に、メディアオブジェクト「3Dテキスト（質感）」と、
 マウスで向きを変えられる「3Dテキスト エディタ」ウィンドウが入っています。
-「3Dテキスト（質感）」には、遊技文字のような縁取りを最大 4 本 (1 本ずつ質感・色・太さ・奥ずらしなど) 付けられます。
+「3Dテキスト（質感）」には、遊技文字のような縁取りを最大 4 本 (1 本ずつ質感・色・太さ・奥ずらしなど) 付けられ、
+文字ごとの登場・退場アニメーション (単位・順番・重なり・カーブ + 位置・回転・拡大率) も内蔵しています。
 A方式 (本体の `draw_poly` で描く `text3d.auf2`) はフェーズA2 (ベベルと面ごとの色) までで区切り、
 金属の映り込みなどの質感は B方式 (自前 D3D11 描画) で作ります。
 
@@ -88,6 +89,7 @@ cmake --build build
 
 縁取りは `--border 太さ,奥ずらし,質感[,色 RRGGBB[,ベベル[,厚み]]]` を内側から順に並べます (最大 4 本)。
 角の形は `--border-join round|miter|square`。
+文字アニメは `--progress 0〜1` で有効になり、`--anim-from x,y,z,rx,ry,rz,拡大率` `--anim-unit` `--anim-order` `--anim-easing` `--anim-overlap` で指定します。
 
 ```sh
 ./build/tools/preview/text3d_preview --text 激熱 --embolden 10 --material gold \
@@ -116,6 +118,7 @@ submodule を上げるときは `third_party/aviutl2_sdk_mirror/CHANGELOG.md` �
 フォント (plugin: DirectWrite) ─ outline (曲線の平坦化) ─ tessellate (重なり解消・三角形分割)
    ─ bevel (段ごとの輪郭を Clipper2 で作り、帯を三角形分割) ─ extrude (押し出し + ベベル、頂点に面の種類 FaceId)
    ─ border (全文字の輪郭を合わせて外へ広げ、縁取りごとに押し出す。FaceId::layer = 縁取りの番号)
+   ─ text_animator (文字・単語・行ごとの重みから、文字ごとの位置・回転・拡大を頂点にかける)
    └→ render_order (カメラなし用の並べ替え) → material (面ごとの色) → draw_poly   … A方式
    └→ GPU 頂点 (面の種類つき) → 自前 D3D11 (environment の映り込み + pbr の質感 = lighting) … B方式
 ```
@@ -136,6 +139,7 @@ B方式の明るさの式は core の `lighting` (`shade_surface`) が基準で�
 - フェーズB2a (金属の質感): [docs/phaseB2a-material.md](docs/phaseB2a-material.md)
 - フェーズB2b (本番プラグイン `text3d_b.aux2`): [docs/phaseB2b-plugin.md](docs/phaseB2b-plugin.md)
 - フェーズB3 (複数の縁取り): [docs/phaseB3-borders.md](docs/phaseB3-borders.md)
+- 文字アニメ (内蔵): [docs/text-animation.md](docs/text-animation.md)
 
 ## フェーズ0 の検証
 

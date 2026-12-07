@@ -41,6 +41,7 @@
 #include "text3d/alias.hpp"
 #include "text3d/bevel.hpp"
 #include "text3d/camera.hpp"
+#include "text3d/text_animator.hpp"
 
 namespace {
 
@@ -97,10 +98,21 @@ struct ViewData {
     float distance = 1024.0f;
 };
 
-// フィルタが最後に描いた内容。ウィンドウはこれを同じシェーダで描く
+// 文字列から作ったメッシュ。文字アニメはこれを元にフレームごとに頂点を動かす
+struct MeshSource {
+    std::vector<GpuVertex> rest;  // 動かしていない頂点
+    std::shared_ptr<const TextMesh> mesh;
+    std::u32string text;
+};
+
+// フィルタが描いた内容 (フレームごと)。ウィンドウはこれを同じシェーダで描く。
+// 頂点そのものはフレームごとに持たず (メモリを食うため)、元のメッシュと文字アニメの進み具合を持つ
 struct RenderedObject {
-    std::shared_ptr<const std::vector<GpuVertex>> vertices;
+    std::shared_ptr<const MeshSource> source;
     std::uint64_t version = 0;  // 全インスタンスで一意 (頂点バッファのキャッシュ判定用)
+    bool animated = false;      // 文字アニメあり
+    TextAnimParams anim;
+    float progress = 1.0f;
     float rx = 0.0f, ry = 0.0f, rz = 0.0f;
     ViewData view;
     MeshMaterials materials;  // 文字と縁取りごとの質感
@@ -160,6 +172,48 @@ std::atomic<std::uint64_t> g_mesh_version{0};
 HWND g_window = nullptr;
 EDIT_HANDLE* g_edit = nullptr;
 std::thread g_env_warmup;  // 既定の環境マップを先に作っておく (最初の描画で止まらないように)
+
+// 文字アニメをかけた頂点の作り置き (フィルタはインスタンスごと、ウィンドウは 1 つ)
+struct AnimCache {
+    const MeshSource* source = nullptr;
+    std::wstring key;
+    std::vector<GpuVertex> vertices;
+    std::uint64_t version = 0;
+};
+
+std::wstring anim_key(const RenderedObject& r) {
+    const TextAnimParams& a = r.anim;
+    const AnimTransform& t = a.transform;
+    wchar_t buf[512];
+    std::swprintf(buf, std::size(buf), L"%llu|%d|%d|%d|%d|%.5f|%u|%.4f,%.4f,%.4f|%.4f,%.4f,%.4f|%.5f,%.5f,%.5f|%.6f",
+                  static_cast<unsigned long long>(r.version), static_cast<int>(a.unit), static_cast<int>(a.order),
+                  static_cast<int>(a.direction), static_cast<int>(a.easing), static_cast<double>(a.overlap), a.seed,
+                  static_cast<double>(t.position.x), static_cast<double>(t.position.y), static_cast<double>(t.position.z),
+                  static_cast<double>(t.rotation_deg.x), static_cast<double>(t.rotation_deg.y),
+                  static_cast<double>(t.rotation_deg.z), static_cast<double>(t.scale.x), static_cast<double>(t.scale.y),
+                  static_cast<double>(t.scale.z), static_cast<double>(r.progress));
+    return buf;
+}
+
+// 描く頂点と、頂点バッファのキャッシュ判定用の版 (version) を決める
+const std::vector<GpuVertex>* resolve_vertices(const RenderedObject& r, AnimCache& cache, std::uint64_t& version) {
+    version = r.version;
+    if (!r.source) return nullptr;
+    const MeshSource& src = *r.source;
+    // 文字アニメなし、または動き終わり (登場の最後・退場の前) なら元の頂点
+    const bool at_rest = !r.animated || !src.mesh ||
+                         (r.anim.direction == AnimDirection::In ? r.progress >= 1.0f : r.progress <= 0.0f);
+    if (at_rest) return &src.rest;
+    std::wstring key = anim_key(r);
+    if (cache.source != &src || cache.key != key) {
+        cache.vertices = win::to_gpu_vertices(animate_text_mesh(*src.mesh, src.text, r.anim, r.progress));
+        cache.source = &src;
+        cache.key = std::move(key);
+        cache.version = ++g_mesh_version;
+    }
+    version = cache.version;
+    return &cache.vertices;
+}
 
 //---------------------------------------------------------------------
 //	メディアオブジェクト「3Dテキスト（質感）」
@@ -265,6 +319,60 @@ auto env_intensity_item = FILTER_ITEM_TRACK(L"環境の明るさ", 1.0, 0.0, 8.0
 auto env_rotation_item = FILTER_ITEM_TRACK(L"環境の回転", 0.0, -3600.0, 3600.0, 0.1);
 auto key_light_item = FILTER_ITEM_TRACK(L"キーライト", 1.0, 0.0, 8.0, 0.01);
 
+// 文字アニメ (文字ごとの登場・退場)。OFF のときは中の項目を隠す
+FILTER_ITEM_SELECT::ITEM anim_direction_list[] = {
+    {L"登場", static_cast<int>(AnimDirection::In)}, {L"退場", static_cast<int>(AnimDirection::Out)}, {nullptr, 0},
+};
+FILTER_ITEM_SELECT::ITEM anim_unit_list[] = {
+    {L"文字", static_cast<int>(AnimUnit::Characters)},
+    {L"文字 (空白を除く)", static_cast<int>(AnimUnit::CharactersExcludingSpaces)},
+    {L"単語", static_cast<int>(AnimUnit::Words)},
+    {L"行", static_cast<int>(AnimUnit::Lines)},
+    {L"全体", static_cast<int>(AnimUnit::Whole)},
+    {nullptr, 0},
+};
+FILTER_ITEM_SELECT::ITEM anim_order_list[] = {
+    {L"先頭から", static_cast<int>(AnimOrder::Forward)},  {L"末尾から", static_cast<int>(AnimOrder::Reverse)},
+    {L"ランダム", static_cast<int>(AnimOrder::Random)},    {L"中央から", static_cast<int>(AnimOrder::CenterOut)},
+    {L"外側から", static_cast<int>(AnimOrder::OutsideIn)}, {nullptr, 0},
+};
+FILTER_ITEM_SELECT::ITEM anim_easing_list[] = {
+    {L"直線", static_cast<int>(Easing::Linear)},        {L"加速", static_cast<int>(Easing::EaseIn)},
+    {L"減速", static_cast<int>(Easing::EaseOut)},       {L"加速→減速", static_cast<int>(Easing::EaseInOut)},
+    {L"行き過ぎて戻る", static_cast<int>(Easing::BackOut)}, {L"ばね", static_cast<int>(Easing::ElasticOut)},
+    {L"バウンド", static_cast<int>(Easing::BounceOut)},  {nullptr, 0},
+};
+constexpr wchar_t kItemAnimEnable[] = L"文字アニメを使う";
+auto group_anim = FILTER_ITEM_GROUP(L"文字アニメ", false);
+auto anim_enable_item = FILTER_ITEM_CHECK(kItemAnimEnable, false);
+auto anim_direction_item = FILTER_ITEM_SELECT(L"文字アニメ::種類", static_cast<int>(AnimDirection::In), anim_direction_list);
+auto anim_start_item = FILTER_ITEM_TRACK(L"文字アニメ::タイミング(秒)", 0.0, -100.0, 100.0, 0.01);
+auto anim_duration_item = FILTER_ITEM_TRACK(L"文字アニメ::長さ(秒)", 1.0, 0.01, 100.0, 0.01);
+auto anim_unit_item = FILTER_ITEM_SELECT(L"文字アニメ::単位", static_cast<int>(AnimUnit::CharactersExcludingSpaces), anim_unit_list);
+auto anim_order_item = FILTER_ITEM_SELECT(L"文字アニメ::順番", static_cast<int>(AnimOrder::Forward), anim_order_list);
+auto anim_overlap_item = FILTER_ITEM_TRACK(L"文字アニメ::重なり(%)", 60.0, 0.0, 100.0, 0.1);
+auto anim_easing_item = FILTER_ITEM_SELECT(L"文字アニメ::カーブ", static_cast<int>(Easing::BackOut), anim_easing_list);
+auto anim_seed_item = FILTER_ITEM_TRACK(L"文字アニメ::乱数", 1.0, 1.0, 10000.0, 1.0);
+auto anim_x_item = FILTER_ITEM_TRACK(L"文字アニメ::X", 0.0, -10000.0, 10000.0, 0.1);
+auto anim_y_item = FILTER_ITEM_TRACK(L"文字アニメ::Y", 0.0, -10000.0, 10000.0, 0.1);
+auto anim_z_item = FILTER_ITEM_TRACK(L"文字アニメ::Z", -300.0, -10000.0, 10000.0, 0.1);
+auto anim_rx_item = FILTER_ITEM_TRACK(L"文字アニメ::X軸回転", 0.0, -3600.0, 3600.0, 0.01);
+auto anim_ry_item = FILTER_ITEM_TRACK(L"文字アニメ::Y軸回転", 90.0, -3600.0, 3600.0, 0.01);
+auto anim_rz_item = FILTER_ITEM_TRACK(L"文字アニメ::Z軸回転", 0.0, -3600.0, 3600.0, 0.01);
+auto anim_scale_item = FILTER_ITEM_TRACK(L"文字アニメ::拡大率(%)", 0.0, 0.0, 1000.0, 0.1);
+#define TEXT3D_ANIM_HIDE(NAME) FILTER_ITEM_HIDE_RULE(NAME, kItemAnimEnable, FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0)
+FILTER_ITEM_HIDE_RULE anim_hide_rules[] = {
+    TEXT3D_ANIM_HIDE(L"文字アニメ::種類"),       TEXT3D_ANIM_HIDE(L"文字アニメ::タイミング(秒)"),
+    TEXT3D_ANIM_HIDE(L"文字アニメ::長さ(秒)"),   TEXT3D_ANIM_HIDE(L"文字アニメ::単位"),
+    TEXT3D_ANIM_HIDE(L"文字アニメ::順番"),       TEXT3D_ANIM_HIDE(L"文字アニメ::重なり(%)"),
+    TEXT3D_ANIM_HIDE(L"文字アニメ::カーブ"),     TEXT3D_ANIM_HIDE(L"文字アニメ::乱数"),
+    TEXT3D_ANIM_HIDE(L"文字アニメ::X"),          TEXT3D_ANIM_HIDE(L"文字アニメ::Y"),
+    TEXT3D_ANIM_HIDE(L"文字アニメ::Z"),          TEXT3D_ANIM_HIDE(L"文字アニメ::X軸回転"),
+    TEXT3D_ANIM_HIDE(L"文字アニメ::Y軸回転"),    TEXT3D_ANIM_HIDE(L"文字アニメ::Z軸回転"),
+    TEXT3D_ANIM_HIDE(L"文字アニメ::拡大率(%)"),
+};
+#undef TEXT3D_ANIM_HIDE
+
 auto group_rotation = FILTER_ITEM_GROUP(L"文字の向き");
 auto rx_item = FILTER_ITEM_TRACK(kItemRotX, 0.0, -3600.0, 3600.0, 0.01);
 auto ry_item = FILTER_ITEM_TRACK(kItemRotY, 0.0, -3600.0, 3600.0, 0.01);
@@ -295,6 +403,9 @@ void* items[] = {
     &border_items[3].group, &border_items[3].width, &border_items[3].step_back, &border_items[3].thickness,
     &border_items[3].bevel, &border_items[3].material, &border_items[3].color,
     &group_light, &exposure_item, &env_intensity_item, &env_rotation_item, &key_light_item,
+    &group_anim, &anim_enable_item, &anim_direction_item, &anim_start_item, &anim_duration_item, &anim_unit_item,
+    &anim_order_item, &anim_overlap_item, &anim_easing_item, &anim_seed_item, &anim_x_item, &anim_y_item, &anim_z_item,
+    &anim_rx_item, &anim_ry_item, &anim_rz_item, &anim_scale_item,
     &group_rotation, &rx_item, &ry_item, &rz_item,
     &group_output, &out_width_item, &out_height_item, &msaa_item, &culling_item, &log_item,
     &group_end, &view_item,
@@ -304,6 +415,9 @@ void* items[] = {
         &border_items[I].hide_items[3], &border_items[I].hide_items[4], &border_items[I].hide_items[5]
     TEXT3D_BORDER_HIDE(0), TEXT3D_BORDER_HIDE(1), TEXT3D_BORDER_HIDE(2), TEXT3D_BORDER_HIDE(3),
 #undef TEXT3D_BORDER_HIDE
+    &anim_hide_rules[0], &anim_hide_rules[1], &anim_hide_rules[2], &anim_hide_rules[3], &anim_hide_rules[4],
+    &anim_hide_rules[5], &anim_hide_rules[6], &anim_hide_rules[7], &anim_hide_rules[8], &anim_hide_rules[9],
+    &anim_hide_rules[10], &anim_hide_rules[11], &anim_hide_rules[12], &anim_hide_rules[13], &anim_hide_rules[14],
     nullptr,
 };
 
@@ -313,8 +427,9 @@ win::Renderer g_filter_renderer;  // 本体のデバイスで描く (オブジ�
 struct Instance {
     std::mutex mutex;
     std::wstring text_key;
-    std::shared_ptr<const std::vector<GpuVertex>> vertices = std::make_shared<std::vector<GpuVertex>>();
+    std::shared_ptr<const MeshSource> source = std::make_shared<MeshSource>();
     std::uint64_t version = 0;
+    AnimCache anim_cache;
     OBJECT_HANDLE handle = nullptr;
     std::wstring last_log;
 };
@@ -433,6 +548,10 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         tp.bevel_depth = static_cast<float>(bevel_depth_item.value);
         tp.bevel_segments = static_cast<int>(std::lround(bevel_segments_item.value));
         tp.borders = borders_from_items();
+        // 文字アニメで単位が「全体」以外なら、縁取りも文字と一緒に動くよう文字ごとに作る
+        const bool animated = anim_enable_item.value;
+        const auto anim_unit = static_cast<AnimUnit>(std::clamp(anim_unit_item.value, 0, 4));
+        tp.borders_per_glyph = animated && anim_unit != AnimUnit::Whole;
         std::wstring key = tp.key();
         if (key != inst->text_key) {
             inst->text_key = std::move(key);
@@ -441,13 +560,39 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
                 log_info(format(L"[text3d_b] メッシュ作成 triangles=%zu time=%.1fms host_font=%d", mesh.vertices.size() / 3,
                                 mesh.build_ms, mesh.host_font ? 1 : 0));
             }
-            inst->vertices = std::make_shared<std::vector<GpuVertex>>(std::move(mesh.vertices));
+            auto source = std::make_shared<MeshSource>();
+            source->rest = std::move(mesh.vertices);
+            source->mesh = std::move(mesh.mesh);
+            source->text = std::move(mesh.text);
+            inst->source = std::move(source);
             inst->version = ++g_mesh_version;
         }
 
         RenderedObject r;
-        r.vertices = inst->vertices;
+        r.source = inst->source;
         r.version = inst->version;
+        r.animated = animated;
+        if (animated) {
+            TextAnimParams& a = r.anim;
+            a.unit = anim_unit;
+            a.direction = static_cast<AnimDirection>(std::clamp(anim_direction_item.value, 0, 1));
+            a.order = static_cast<AnimOrder>(std::clamp(anim_order_item.value, 0, 4));
+            a.easing = static_cast<Easing>(std::clamp(anim_easing_item.value, 0, 6));
+            a.overlap = static_cast<float>(anim_overlap_item.value / 100.0);
+            a.seed = static_cast<std::uint32_t>(std::max(1L, std::lround(anim_seed_item.value)));
+            a.transform.position = {static_cast<float>(anim_x_item.value), static_cast<float>(anim_y_item.value),
+                                    static_cast<float>(anim_z_item.value)};
+            a.transform.rotation_deg = {static_cast<float>(anim_rx_item.value), static_cast<float>(anim_ry_item.value),
+                                        static_cast<float>(anim_rz_item.value)};
+            const float sc = static_cast<float>(anim_scale_item.value / 100.0);
+            a.transform.scale = {sc, sc, sc};
+            // 時間 → 進み具合。登場: オブジェクトの始まり + タイミングから。退場: 終わり - タイミング で動き終わる
+            const double duration = std::max(anim_duration_item.value, 0.01);
+            const double start = a.direction == AnimDirection::In
+                                     ? anim_start_item.value
+                                     : video->object->time_total - anim_start_item.value - duration;
+            r.progress = static_cast<float>(std::clamp((video->object->time - start) / duration, 0.0, 1.0));
+        }
         r.rx = static_cast<float>(rx_item.value);
         r.ry = static_cast<float>(ry_item.value);
         r.rz = static_cast<float>(rz_item.value);
@@ -465,8 +610,10 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
 
         video->set_image_data(nullptr, r.out_width, r.out_height);
         ID3D11Texture2D* target = video->get_image_texture2d ? video->get_image_texture2d() : nullptr;
+        std::uint64_t vertex_version = 0;
+        const std::vector<GpuVertex>* vertices = resolve_vertices(r, inst->anim_cache, vertex_version);
         const std::vector<win::DrawItem> draw_items = {
-            {r.vertices.get(), r.version, inst, make_transform(rotation_xyz(r.rx, r.ry, r.rz), {})}};
+            {vertices, vertex_version, inst, make_transform(rotation_xyz(r.rx, r.ry, r.rz), {})}};
         win::FrameParams params = frame_params(r, static_cast<float>(r.out_width), static_cast<float>(r.out_height));
         params.msaa = msaa_item.value;
         win::RenderReport report;
@@ -508,7 +655,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.2.1 (PhaseB3: multiple borders, editor fixes)",
+    L"text3d_b v0.3.0 (text animation)",
     items,
     func_proc_video,
     nullptr,
@@ -549,6 +696,7 @@ struct EditorState {
     std::wstring last_commit;
     bool initialized = false;
     int shown_frame = -1;  // 表示中のフレーム (シーン基準)
+    AnimCache anim_cache;  // 文字アニメをかけた頂点
 };
 EditorState g_ed;
 
@@ -639,8 +787,12 @@ void render_view() {
 
     RenderedObject r;
     std::vector<win::DrawItem> draw_items;
-    if (current_object(r) && r.vertices) {
-        draw_items.push_back({r.vertices.get(), r.version, &g_ed, make_transform(rotation_xyz(r.rx, r.ry, r.rz), {})});
+    if (current_object(r)) {
+        std::uint64_t vertex_version = 0;
+        const std::vector<GpuVertex>* vertices = resolve_vertices(r, g_ed.anim_cache, vertex_version);
+        if (vertices) {
+            draw_items.push_back({vertices, vertex_version, &g_ed, make_transform(rotation_xyz(r.rx, r.ry, r.rz), {})});
+        }
     }
     // 出力 (シーンの大きさ) と同じ写り方になるよう、ウィンドウの高さに合わせて焦点距離を縮める
     win::FrameParams params = frame_params(r, static_cast<float>(w), static_cast<float>(h));
@@ -958,7 +1110,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.2.1 (PhaseB3: multiple borders, editor fixes)",
+    L"text3d_b v0.3.0 (text animation)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

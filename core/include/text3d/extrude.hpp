@@ -1,5 +1,7 @@
 #pragma once
 // 3Dテキスト コア: 平面形状の押し出し (前面・背面のキャップ + 側面 + ベベル)
+#include <cstddef>
+
 #include "text3d/bevel.hpp"
 #include "text3d/mesh.hpp"
 #include "text3d/tessellate.hpp"
@@ -22,6 +24,8 @@ struct ExtrudedGlyph {
     TriangleList walls;  // 側面とベベル (視点によって奥行きの順が変わる面)
     TriangleList caps;   // 前面と背面 (平面)
     Vec3 center;         // 頂点の外接直方体の中心 (並べ替え用)
+    // build_text_mesh() が付ける: 入力の文字列での位置 (文字アニメの単位を決めるため)
+    std::size_t text_index = 0;
 
     bool empty() const { return walls.empty() && caps.empty(); }
 };

@@ -32,10 +32,17 @@ struct TextMeshParams {
     LayoutParams layout;
     ExtrudeParams extrude;
     BorderParams borders;  // 縁取り。layers が空なら作らない
+    // 縁取りを文字ごとに作り、各文字 (glyphs[i]) に含める (文字アニメで文字と一緒に動かすため)。
+    // false なら全文字でつながった 1 つの形 (borders)。
+    // 文字ごとのときは隣の文字の縁と面が重なってちらつかないよう、奇数番目の文字の縁を kGlyphBorderParityGap だけ奥へずらす
+    bool borders_per_glyph = false;
 };
 
+inline constexpr float kGlyphBorderParityGap = 0.25f;
+
 struct TextMesh {
-    std::vector<ExtrudedGlyph> glyphs;  // 形のある文字だけ (空白などは含まない)
+    // 形のある文字だけ (空白などは含まない)。center は文字そのもの (縁取りを除く) の中心
+    std::vector<ExtrudedGlyph> glyphs;
     // 縁取り (内側から順、全文字でつながった 1 つの形)。頂点の face.layer に縁の番号 (1〜) が入る。
     // painter_order() (カメラなしの A方式) は縁取りを扱わない
     std::vector<ExtrudedGlyph> borders;

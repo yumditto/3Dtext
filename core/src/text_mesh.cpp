@@ -16,7 +16,12 @@ TextMesh build_text_mesh(std::u32string_view text, GlyphSource& source, const Te
     struct Prepared {
         FlatShape shape;
         BevelShape bevel;
+        bool borders_ready = false;
+        std::vector<ExtrudedGlyph> borders;  // 文字ごとの縁取り (原点の位置。borders_per_glyph のとき)
     };
+    const bool per_glyph_borders = params.borders_per_glyph && !params.borders.layers.empty();
+    const bool text_bevel = params.extrude.bevel.sides != BevelSides::None && params.extrude.bevel.width > 0.0f;
+    const ExtrudeZ text_z = extrude_z_range(params.extrude, text_bevel);
     std::unordered_map<char32_t, Prepared> shapes;
     bool has_bounds = false;
     const auto add_bounds = [&](const ExtrudedGlyph& g) {
@@ -50,9 +55,29 @@ TextMesh build_text_mesh(std::u32string_view text, GlyphSource& source, const Te
         if (it->second.shape.empty()) continue;
         ExtrudedGlyph g = extrude(it->second.shape, it->second.bevel, params.extrude, placed.origin);
         if (g.empty()) continue;
+        g.text_index = placed.text_index;
+        if (per_glyph_borders) {
+            Prepared& pr = it->second;
+            if (!pr.borders_ready) {
+                pr.borders_ready = true;
+                BorderBase base;
+                base.boundaries = pr.shape.boundaries;
+                base.z = text_z;
+                for (auto& layer : build_borders(base, params.borders)) pr.borders.push_back(std::move(layer.mesh));
+            }
+            const Vec3 shift{placed.origin.x, placed.origin.y, (mesh.glyphs.size() % 2 == 1) ? kGlyphBorderParityGap : 0.0f};
+            for (const auto& b : pr.borders) {
+                TriangleList walls = b.walls;
+                TriangleList caps = b.caps;
+                translate(walls, shift);
+                translate(caps, shift);
+                g.walls.insert(g.walls.end(), walls.begin(), walls.end());
+                g.caps.insert(g.caps.end(), caps.begin(), caps.end());
+            }
+        }
         mesh.triangle_count += (g.walls.size() + g.caps.size()) / 3;
         add_bounds(g);
-        if (want_borders) {
+        if (want_borders && !per_glyph_borders) {
             for (const auto& c : it->second.shape.boundaries) {
                 Contour moved;
                 moved.reserve(c.size());
@@ -63,10 +88,9 @@ TextMesh build_text_mesh(std::u32string_view text, GlyphSource& source, const Te
         mesh.glyphs.push_back(std::move(g));
     }
 
-    if (want_borders && !border_base.boundaries.empty()) {
+    if (want_borders && !per_glyph_borders && !border_base.boundaries.empty()) {
         // 文字の z の範囲は extrude() と同じ規則。ベベルの 2D が作れなかった文字があっても、指定どおりとみなす
-        const bool text_bevel = params.extrude.bevel.sides != BevelSides::None && params.extrude.bevel.width > 0.0f;
-        border_base.z = extrude_z_range(params.extrude, text_bevel);
+        border_base.z = text_z;
         for (auto& layer : build_borders(border_base, params.borders)) {
             if (layer.mesh.empty()) continue;
             mesh.triangle_count += (layer.mesh.walls.size() + layer.mesh.caps.size()) / 3;

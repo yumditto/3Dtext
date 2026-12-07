@@ -38,6 +38,7 @@ std::wstring GpuTextParams::key() const {
                       static_cast<double>(b.bevel.width), static_cast<double>(b.bevel.depth), b.bevel.segments);
         k += buf;
     }
+    if (borders_per_glyph) k += L"G|";
     return k + font + L'\x1f' + text;
 }
 
@@ -70,10 +71,13 @@ GpuTextMesh build_gpu_text_mesh(EDIT_SECTION* edit, IDWriteFactory2* factory, co
     mp.extrude.bevel.depth = params.bevel_depth;
     mp.extrude.bevel.segments = std::clamp(params.bevel_segments, 1, kMaxBevelSegments);
     mp.borders.layers = params.borders;
+    mp.borders_per_glyph = params.borders_per_glyph;
 
-    const TextMesh mesh = build_text_mesh(utf16_to_utf32(to_u16(params.text)), source, mp);
-    out.vertices = to_gpu_vertices(concat_triangles(mesh));
-    out.bounds = mesh.bounds;
+    out.text = utf16_to_utf32(to_u16(params.text));
+    auto mesh = std::make_shared<TextMesh>(build_text_mesh(out.text, source, mp));
+    out.vertices = to_gpu_vertices(concat_triangles(*mesh));
+    out.bounds = mesh->bounds;
+    out.mesh = std::move(mesh);
     out.ok = true;
     out.build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return out;
