@@ -23,6 +23,14 @@ Mat3 operator*(const Mat3& a, const Mat3& b) {
     return r;
 }
 
+Mat3 transpose(const Mat3& a) {
+    Mat3 r;
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) r.m[i][j] = a.m[j][i];
+    }
+    return r;
+}
+
 Vec3 operator*(const Mat3& a, Vec3 v) {
     return {a.m[0][0] * v.x + a.m[0][1] * v.y + a.m[0][2] * v.z,
             a.m[1][0] * v.x + a.m[1][1] * v.y + a.m[1][2] * v.z,

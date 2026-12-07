@@ -27,8 +27,14 @@ struct MeshVertex {
 // x右/y下/z奥 の座標では winding_normal() が外向き法線の「逆向き」になる。
 using QuadList = std::vector<MeshVertex>;
 
+// 三角形リスト: 3頂点ずつで1枚 (SDK の TRIANGLE_* 頂点リストと同じ並び)。頂点順の規約は QuadList と同じ。
+// QuadList と同じ型なので rotate() などの頂点単位の関数はそのまま使える
+using TriangleList = std::vector<MeshVertex>;
+
 // 四角形 (q[0..3]) の頂点順から決まる向き。対角線の外積なので極などの縮退辺にも強い
 Vec3 winding_normal(const MeshVertex* quad);
+// 三角形 (t[0..2]) の頂点順から決まる向き。規約どおりなら外向き法線の逆向きになる
+Vec3 triangle_winding_normal(const MeshVertex* tri);
 
 void rotate(QuadList& quads, const Mat3& rot);
 void translate(QuadList& quads, Vec3 offset);

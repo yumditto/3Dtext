@@ -10,6 +10,10 @@ Vec3 winding_normal(const MeshVertex* quad) {
     return cross(quad[2].pos - quad[0].pos, quad[3].pos - quad[1].pos);
 }
 
+Vec3 triangle_winding_normal(const MeshVertex* tri) {
+    return cross(tri[1].pos - tri[0].pos, tri[2].pos - tri[0].pos);
+}
+
 void rotate(QuadList& quads, const Mat3& rot) {
     for (auto& v : quads) {
         v.pos = rot * v.pos;

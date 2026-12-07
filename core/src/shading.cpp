@@ -19,4 +19,9 @@ void bake_lambert(QuadList& quads, Vec3 light_dir, float ambient) {
     }
 }
 
+void bake_lambert_view(TriangleList& tris, const Mat3& view_rotation, Vec3 light_dir_view, float ambient) {
+    // 回転行列の逆 = 転置。dot(R n, L) = dot(n, R^T L)
+    bake_lambert(tris, transpose(view_rotation) * light_dir_view, ambient);
+}
+
 }  // namespace text3d
