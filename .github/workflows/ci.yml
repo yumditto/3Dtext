@@ -31,8 +31,10 @@ jobs:
             echo "::error::core/ は Windows / SDK ヘッダを include してはいけません"
             exit 1
           fi
+      - name: CPU 試し描きツール用に FreeType を入れる
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfreetype-dev
       - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DTEXT3D_WARNINGS_AS_ERRORS=ON
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DTEXT3D_WARNINGS_AS_ERRORS=ON -DTEXT3D_BUILD_TOOLS=ON
       - name: Build
         run: cmake --build build
       - name: Test

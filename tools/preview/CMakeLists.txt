@@ -1,0 +1,5 @@
+# CPU 試し描きツール (Linux の開発用。FreeType が必要)
+find_package(Freetype REQUIRED)
+add_executable(text3d_preview text3d_preview.cpp)
+target_link_libraries(text3d_preview PRIVATE text3d::core Freetype::Freetype)
+text3d_configure_target(text3d_preview)

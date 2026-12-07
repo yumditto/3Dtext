@@ -9,6 +9,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 option(TEXT3D_BUILD_TESTS "コアの単体テストをビルドする" ${PROJECT_IS_TOP_LEVEL})
+option(TEXT3D_BUILD_TOOLS "開発用ツール (CPU 試し描き。FreeType が必要) をビルドする" OFF)
 option(TEXT3D_WARNINGS_AS_ERRORS "警告をエラーとして扱う (CI用)" OFF)
 if(WIN32)
   set(_text3d_plugins_default ON)
@@ -26,6 +27,10 @@ add_subdirectory(core)
 if(TEXT3D_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
+endif()
+
+if(TEXT3D_BUILD_TOOLS)
+  add_subdirectory(tools/preview)
 endif()
 
 if(TEXT3D_BUILD_PLUGINS)

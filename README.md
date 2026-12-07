@@ -3,9 +3,9 @@
 AviUtl ExEdit2 (AviUtl2) 向けの 3D テキスト拡張機能です。
 フォントのアウトラインを押し出し・ベベルした立体文字を、ネイティブ処理で軽く描くことを目指しています。
 
-現在は **フェーズB1 (B方式 = 自前 D3D11 描画の検証)** の段階です。
+現在は **フェーズB2a (B方式の金属の質感: 環境マップの映り込み・面ごとの質感)** の段階です。
 A方式 (本体の `draw_poly` で描く `text3d.auf2`) はフェーズA2 (ベベルと面ごとの色) までで区切り、
-金属の映り込みなどの質感は B方式で作ります。
+金属の映り込みなどの質感は B方式 (自前 D3D11 描画) で作ります。
 
 ## 構成
 
@@ -19,6 +19,7 @@ plugin/               AviUtl2 プラグイン層 (Windows 専用)。ロジック
   bspike/             フェーズB1 の検証用メディアオブジェクト text3d_bspike.auf2
   editor_spike/       フェーズB1.5 の検証用汎用プラグイン text3d_editor_spike.aux2 (3D編集ウィンドウ + メディアオブジェクト)
 tests/                core の単体テスト (doctest)
+tools/preview/        CPU 試し描きツール (Linux 用。FreeType で字形を読み、core の式で金属の質感を画像にする)
 third_party/
   aviutl2_sdk_mirror/ AviUtl2 SDK (submodule、2026/12/6 版に固定)
   doctest/            doctest v2.5.3 (単一ヘッダ)
@@ -67,12 +68,27 @@ cmake -S . -B build-mingw -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/mingw
 cmake --build build-mingw
 ```
 
+### CPU 試し描き (Linux)
+
+GPU や本体なしで質感の見え方を確かめるためのツールです。シェーダと同じ式 (core の `shade_surface`) で描きます。
+
+```sh
+sudo apt-get install libfreetype-dev
+cmake -S . -B build -G Ninja -DTEXT3D_BUILD_TOOLS=ON
+cmake --build build
+./build/tools/preview/text3d_preview --text 大当り --font /usr/share/fonts/opentype/ipafont-gothic/ipag.ttf \
+    --embolden 10 --size 260 --front gold --bevel silver --side gold --out sample.ppm
+```
+
+質感の名前: `gold` `silver` `copper` `chrome` `red` `blue` `green` `pinkgold` `white` `black`。
+
 ### CMake オプション
 
 | オプション | 既定 | 内容 |
 |---|---|---|
 | `TEXT3D_BUILD_TESTS` | ON | コアの単体テストをビルドする |
 | `TEXT3D_BUILD_PLUGINS` | Windows のみ ON | `.auf2` をビルドする |
+| `TEXT3D_BUILD_TOOLS` | OFF | 開発用ツール (CPU 試し描き) をビルドする。FreeType が必要 |
 | `TEXT3D_WARNINGS_AS_ERRORS` | OFF | 警告をエラーにする (CI では ON) |
 
 ## SDK の更新
@@ -87,8 +103,13 @@ submodule を上げるときは `third_party/aviutl2_sdk_mirror/CHANGELOG.md` �
 文字列 ─ layout (改行・字間・揃え) ─┐
 フォント (plugin: DirectWrite) ─ outline (曲線の平坦化) ─ tessellate (重なり解消・三角形分割)
    ─ bevel (段ごとの輪郭を Clipper2 で作り、帯を三角形分割) ─ extrude (押し出し + ベベル、頂点に面の種類 FaceId)
-   └→ render_order (カメラなし用の並べ替え) → material (面ごとの色) → draw_poly
+   └→ render_order (カメラなし用の並べ替え) → material (面ごとの色) → draw_poly   … A方式
+   └→ GPU 頂点 (面の種類つき) → 自前 D3D11 (environment の映り込み + pbr の質感 = lighting) … B方式
 ```
+
+B方式の明るさの式は core の `lighting` (`shade_surface`) が基準で、シェーダ
+(`plugin/bcommon/shaders/scene.hlsl`) はそれを写したものです。環境マップは core の `environment` で
+作ってぼかし (粗さごとのミップ)、GPU には半精度 (`half`) で渡します。
 
 文字ごとの 2D の処理 (tessellate・bevel) は同じ文字で1回だけ行います。色はメッシュに焼き込まず
 描く直前に付けるので、色を変えてもメッシュは作り直しません。
@@ -99,6 +120,7 @@ submodule を上げるときは `third_party/aviutl2_sdk_mirror/CHANGELOG.md` �
 - フェーズA2 (ベベル・面ごとの色): [docs/phaseA2-bevel.md](docs/phaseA2-bevel.md)
 - フェーズB1 (B方式の検証 #9〜#13): [docs/phaseB1-spike.md](docs/phaseB1-spike.md)
 - フェーズB1.5 (3D編集ウィンドウの検証 #14〜#18): [docs/phaseB1_5-editor-window.md](docs/phaseB1_5-editor-window.md)
+- フェーズB2a (金属の質感): [docs/phaseB2a-material.md](docs/phaseB2a-material.md)
 
 ## フェーズ0 の検証
 
