@@ -106,13 +106,20 @@ float3 face_debug_color(uint face) {
     return c[min(group, 4u)] * shade;
 }
 
+// face の上位 8 ビット = 透明度 (0 = 不透明, 255 = 透明)。文字アニメの不透明度 (d3d_renderer の to_gpu_vertices)
+float face_alpha(uint face) {
+    return 1.0 - float((face >> 24) & 0xff) / 255.0;
+}
+
+// 乗算済みαで出す (半透明の文字は ONE, INV_SRC_ALPHA で重ねる。post.hlsl で割り戻す)
 float4 psmain(VSOut i) : SV_Target {
     float3 N = normalize(i.nrm);
     float3 V = normalize(eye_pos - i.wpos);
     if (dot(N, V) < 0.0) N = -N;  // 裏面カリングを切ったとき用 (両面)
+    float alpha = face_alpha(i.face);
 
-    if (view_mode == 1) return float4(N * 0.5 + 0.5, 1.0);          // 法線 (検証用)
-    if (view_mode == 2) return float4(face_debug_color(i.face), 1.0);  // 面の種類 (検証用)
+    if (view_mode == 1) return float4(N * 0.5 + 0.5, 1.0) * alpha;          // 法線 (検証用)
+    if (view_mode == 2) return float4(face_debug_color(i.face), 1.0) * alpha;  // 面の種類 (検証用)
 
     Material m = materials[mesh_material_slot(i.face)];
     float rough = saturate(m.roughness);
@@ -142,5 +149,5 @@ float4 psmain(VSOut i) : SV_Target {
     // 拡散 (非金属のみ)。周囲の光は一番ぼかしたレベルで近似する
     float3 diff = m.base_color * (1.0 - metal);
     color += diff * (sample_env(N, 1.0) + n_dot_l * key_light);
-    return float4(color * exposure, 1.0);
+    return float4(color * exposure, 1.0) * alpha;
 }

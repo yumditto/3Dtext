@@ -149,6 +149,56 @@ TEST_CASE("文字アニメ: メッシュの文字ごとに動き、終わると�
     CHECK(mid[n0].pos.z == doctest::Approx(rest[n0].pos.z - 500.0f));
 }
 
+TEST_CASE("文字アニメ: 不透明度で、不透明な文字 → 半透明の文字の順に分ける") {
+    SquareGlyphs src;
+    TextMeshParams mp;
+    mp.extrude.depth = 10.0f;
+    const std::u32string text = U"ABC";
+    const TextMesh mesh = build_text_mesh(text, src, mp);
+    REQUIRE(mesh.glyphs.size() == 3);
+    const size_t per_glyph = mesh.glyphs[0].walls.size() + mesh.glyphs[0].caps.size();
+
+    TextAnimParams p;
+    p.unit = AnimUnit::Characters;
+    p.overlap = 0.0f;
+    p.easing = Easing::Linear;
+    p.transform.opacity = 0.0f;
+    p.transform.position = {0, -100, 0};
+
+    // 終わり: 全部不透明、半透明なし
+    const AnimatedTextMesh done = animate_text_mesh_layered(mesh, text, p, 1.0f);
+    CHECK(done.translucent.empty());
+    CHECK(done.opaque_count == done.triangles.size());
+    CHECK(done.triangles.size() == concat_triangles(mesh).size());
+
+    // 1/3 + 半区間: 1 文字目は元のまま、2 文字目は半分 (不透明度 0.5)、3 文字目は不透明度 0 で描かない
+    const AnimatedTextMesh mid = animate_text_mesh_layered(mesh, text, p, 0.5f);
+    CHECK(mid.opaque_count == per_glyph);
+    REQUIRE(mid.translucent.size() == 1);
+    const TranslucentGlyph& tg = mid.translucent[0];
+    CHECK(tg.first == per_glyph);
+    CHECK(tg.count == per_glyph);
+    CHECK(tg.opacity == doctest::Approx(0.5f));
+    CHECK(mid.triangles.size() == 2 * per_glyph);
+    // 中心は動かした後の位置 (y が -100 * 0.5 ずれる)
+    CHECK(tg.center.y == doctest::Approx(mesh.glyphs[1].center.y - 50.0f));
+    CHECK(tg.center.x == doctest::Approx(mesh.glyphs[1].center.x));
+}
+
+TEST_CASE("文字アニメ: 回転の中心を pivot でずらす") {
+    AnimTransform tr;
+    tr.rotation_deg = {0, 0, 180};
+    tr.pivot = {10, 0, 0};
+    const GlyphPose pose = make_glyph_pose(tr, 1.0f, {0, 0, 0});
+    // 中心 (10,0,0) のまわりに 180 度: 原点は (20,0,0) へ
+    TriangleList tris(1);
+    tris[0].pos = {0, 0, 0};
+    tris[0].normal = {0, 0, -1};
+    apply_glyph_pose(tris, pose);
+    CHECK(tris[0].pos.x == doctest::Approx(20.0f));
+    CHECK(tris[0].pos.y == doctest::Approx(0.0f).epsilon(1e-4));
+}
+
 TEST_CASE("build_text_mesh: 縁取りを文字ごとに作ると各文字に含まれ、奇数番目は少し奥") {
     SquareGlyphs src;
     TextMeshParams mp;
