@@ -3,7 +3,7 @@
 AviUtl ExEdit2 (AviUtl2) 向けの 3D テキスト拡張機能です。
 フォントのアウトラインを押し出し・ベベルした立体文字を、ネイティブ処理で軽く描くことを目指しています。
 
-現在は **フェーズ0 (描画方式の検証)** の段階です。
+現在は **フェーズ1 (文字の押し出し表示)** の段階です。
 
 ## 構成
 
@@ -11,11 +11,13 @@ AviUtl ExEdit2 (AviUtl2) 向けの 3D テキスト拡張機能です。
 core/                 Windows 非依存の純粋 C++20 ライブラリ (text3d_core)。Linux でも単体テストする
 plugin/               AviUtl2 プラグイン層 (Windows 専用)。ロジックは持たせない
   common/             SDK ヘッダを正しい順で include するラッパー
+  text3d/             3Dテキストのメディアオブジェクト text3d.auf2 (DirectWrite で字形を取得)
   spike/              フェーズ0 の検証用メディアオブジェクト text3d_spike.auf2
 tests/                core の単体テスト (doctest)
 third_party/
   aviutl2_sdk_mirror/ AviUtl2 SDK (submodule、2026/12/6 版に固定)
   doctest/            doctest v2.5.3 (単一ヘッダ)
+  libtess2/           libtess2 (三角形分割、コミット 8dbd648 を同梱)
 docs/                 検証手順など
 ```
 
@@ -40,7 +42,7 @@ cmake --build build --config Release
 ctest --test-dir build -C Release
 ```
 
-`build\plugin\spike\Release\text3d_spike.auf2` ができます。
+`build\plugin\text3d\Release\text3d.auf2` (本体) と `build\plugin\spike\Release\text3d_spike.auf2` (検証用) ができます。
 
 ### Linux (コアのテストのみ)
 
@@ -72,6 +74,18 @@ SDK はほぼ毎週更新され、構造体メンバの追加や関数の差し�
 submodule を上げるときは `third_party/aviutl2_sdk_mirror/CHANGELOG.md` の差分を読み、
 ビルドとテストが通ることを確認してからコミットしてください。
 
+## core の処理の流れ
+
+```
+文字列 ─ layout (改行・字間・揃え) ─┐
+フォント (plugin: DirectWrite) ─ outline (曲線の平坦化) ─ tessellate (重なり解消・三角形分割) ─ extrude (押し出し)
+                                                                    └→ render_order (カメラなし用の並べ替え) → draw_poly
+```
+
+## 実機確認
+
+- フェーズ1: [docs/phase1-extrude.md](docs/phase1-extrude.md)
+
 ## フェーズ0 の検証
 
 [docs/phase0-spike.md](docs/phase0-spike.md) の手順で、本体の `draw_poly` の深度テスト・
@@ -79,4 +93,5 @@ submodule を上げるときは `third_party/aviutl2_sdk_mirror/CHANGELOG.md` �
 
 ## ライセンス
 
-同梱のサードパーティ: AviUtl ExEdit2 Plugin SDK (MIT, ＫＥＮくん)、doctest (MIT)。
+同梱のサードパーティ: AviUtl ExEdit2 Plugin SDK (MIT, ＫＥＮくん)、doctest (MIT)、
+libtess2 (SGI Free Software License B v2.0、`third_party/libtess2/LICENSE.txt`)。

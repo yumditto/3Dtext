@@ -51,6 +51,13 @@ jobs:
         run: cmake --build build --config Release
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
+      - name: 3Dテキストプラグインを成果物として保存
+        uses: actions/upload-artifact@v4
+        with:
+          name: text3d-auf2
+          path: build/plugin/text3d/Release/text3d.auf2
+          if-no-files-found: error
+          retention-days: 30
       - name: 検証用プラグインを成果物として保存
         uses: actions/upload-artifact@v4
         with:
