@@ -178,6 +178,7 @@ struct AnimCache {
     const MeshSource* source = nullptr;
     std::wstring key;
     std::vector<GpuVertex> vertices;
+    std::vector<win::TranslucentRange> translucent;  // 半透明の文字 (文字アニメの不透明度)
     std::uint64_t version = 0;
 };
 
@@ -185,13 +186,15 @@ std::wstring anim_key(const RenderedObject& r) {
     const TextAnimParams& a = r.anim;
     const AnimTransform& t = a.transform;
     wchar_t buf[512];
-    std::swprintf(buf, std::size(buf), L"%llu|%d|%d|%d|%d|%.5f|%u|%.4f,%.4f,%.4f|%.4f,%.4f,%.4f|%.5f,%.5f,%.5f|%.6f",
+    std::swprintf(buf, std::size(buf),
+                  L"%llu|%d|%d|%d|%d|%.5f|%u|%.4f,%.4f,%.4f|%.4f,%.4f,%.4f|%.5f,%.5f,%.5f|%.5f|%.4f,%.4f,%.4f|%.6f",
                   static_cast<unsigned long long>(r.version), static_cast<int>(a.unit), static_cast<int>(a.order),
                   static_cast<int>(a.direction), static_cast<int>(a.easing), static_cast<double>(a.overlap), a.seed,
                   static_cast<double>(t.position.x), static_cast<double>(t.position.y), static_cast<double>(t.position.z),
                   static_cast<double>(t.rotation_deg.x), static_cast<double>(t.rotation_deg.y),
                   static_cast<double>(t.rotation_deg.z), static_cast<double>(t.scale.x), static_cast<double>(t.scale.y),
-                  static_cast<double>(t.scale.z), static_cast<double>(r.progress));
+                  static_cast<double>(t.scale.z), static_cast<double>(t.opacity), static_cast<double>(t.pivot.x),
+                  static_cast<double>(t.pivot.y), static_cast<double>(t.pivot.z), static_cast<double>(r.progress));
     std::wstring key = buf;
     for (float c : a.custom_curve) {
         std::swprintf(buf, std::size(buf), L",%.5f", static_cast<double>(c));
@@ -200,24 +203,33 @@ std::wstring anim_key(const RenderedObject& r) {
     return key;
 }
 
-// 描く頂点と、頂点バッファのキャッシュ判定用の版 (version) を決める
-const std::vector<GpuVertex>* resolve_vertices(const RenderedObject& r, AnimCache& cache, std::uint64_t& version) {
-    version = r.version;
-    if (!r.source) return nullptr;
+// 描く頂点と、頂点バッファのキャッシュ判定用の版 (version) を決め、DrawItem にする
+win::DrawItem resolve_draw_item(const RenderedObject& r, AnimCache& cache, const void* cache_key) {
+    win::DrawItem item;
+    item.cache_key = cache_key;
+    item.world = make_transform(rotation_xyz(r.rx, r.ry, r.rz), {});
+    item.version = r.version;
+    if (!r.source) return item;
     const MeshSource& src = *r.source;
     // 文字アニメなし、または動き終わり (登場の最後・退場の前) なら元の頂点
     const bool at_rest = !r.animated || !src.mesh ||
                          (r.anim.direction == AnimDirection::In ? r.progress >= 1.0f : r.progress <= 0.0f);
-    if (at_rest) return &src.rest;
+    if (at_rest) {
+        item.vertices = &src.rest;
+        return item;
+    }
     std::wstring key = anim_key(r);
     if (cache.source != &src || cache.key != key) {
-        cache.vertices = win::to_gpu_vertices(animate_text_mesh(*src.mesh, src.text, r.anim, r.progress));
+        cache.vertices = win::to_gpu_vertices(animate_text_mesh_layered(*src.mesh, src.text, r.anim, r.progress),
+                                              cache.translucent);
         cache.source = &src;
         cache.key = std::move(key);
         cache.version = ++g_mesh_version;
     }
-    version = cache.version;
-    return &cache.vertices;
+    item.version = cache.version;
+    item.vertices = &cache.vertices;
+    item.translucent = &cache.translucent;
+    return item;
 }
 
 //---------------------------------------------------------------------
@@ -366,6 +378,11 @@ auto anim_rx_item = FILTER_ITEM_TRACK(L"文字アニメ::X軸回転", 0.0, -3600
 auto anim_ry_item = FILTER_ITEM_TRACK(L"文字アニメ::Y軸回転", 90.0, -3600.0, 3600.0, 0.01);
 auto anim_rz_item = FILTER_ITEM_TRACK(L"文字アニメ::Z軸回転", 0.0, -3600.0, 3600.0, 0.01);
 auto anim_scale_item = FILTER_ITEM_TRACK(L"文字アニメ::拡大率(%)", 0.0, 0.0, 1000.0, 0.1);
+auto anim_opacity_item = FILTER_ITEM_TRACK(L"文字アニメ::不透明度(%)", 100.0, 0.0, 100.0, 0.1);
+// 回転・拡大の中心を、文字の中心からずらす量 (px)
+auto anim_pivot_x_item = FILTER_ITEM_TRACK(L"文字アニメ::中心X", 0.0, -10000.0, 10000.0, 0.1);
+auto anim_pivot_y_item = FILTER_ITEM_TRACK(L"文字アニメ::中心Y", 0.0, -10000.0, 10000.0, 0.1);
+auto anim_pivot_z_item = FILTER_ITEM_TRACK(L"文字アニメ::中心Z", 0.0, -10000.0, 10000.0, 0.1);
 #define TEXT3D_ANIM_HIDE(NAME) FILTER_ITEM_HIDE_RULE(NAME, kItemAnimEnable, FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0)
 FILTER_ITEM_HIDE_RULE anim_hide_rules[] = {
     TEXT3D_ANIM_HIDE(kItemAnimCurve),            TEXT3D_ANIM_HIDE(L"文字アニメ::タイミング(秒)"),
@@ -375,9 +392,12 @@ FILTER_ITEM_HIDE_RULE anim_hide_rules[] = {
     TEXT3D_ANIM_HIDE(L"文字アニメ::X"),          TEXT3D_ANIM_HIDE(L"文字アニメ::Y"),
     TEXT3D_ANIM_HIDE(L"文字アニメ::Z"),          TEXT3D_ANIM_HIDE(L"文字アニメ::X軸回転"),
     TEXT3D_ANIM_HIDE(L"文字アニメ::Y軸回転"),    TEXT3D_ANIM_HIDE(L"文字アニメ::Z軸回転"),
-    TEXT3D_ANIM_HIDE(L"文字アニメ::拡大率(%)"),
+    TEXT3D_ANIM_HIDE(L"文字アニメ::拡大率(%)"),   TEXT3D_ANIM_HIDE(L"文字アニメ::不透明度(%)"),
+    TEXT3D_ANIM_HIDE(L"文字アニメ::中心X"),       TEXT3D_ANIM_HIDE(L"文字アニメ::中心Y"),
+    TEXT3D_ANIM_HIDE(L"文字アニメ::中心Z"),
 };
 #undef TEXT3D_ANIM_HIDE
+static_assert(std::size(anim_hide_rules) == 19, "items[] の anim_hide_rules の並びと合わせる");
 
 auto group_rotation = FILTER_ITEM_GROUP(L"文字の向き");
 auto rx_item = FILTER_ITEM_TRACK(kItemRotX, 0.0, -3600.0, 3600.0, 0.01);
@@ -411,7 +431,8 @@ void* items[] = {
     &group_light, &exposure_item, &env_intensity_item, &env_rotation_item, &key_light_item,
     &group_anim, &anim_enable_item, &anim_duration_item, &anim_start_item, &anim_unit_item,
     &anim_order_item, &anim_overlap_item, &anim_easing_item, &anim_curve_item, &anim_seed_item, &anim_x_item, &anim_y_item, &anim_z_item,
-    &anim_rx_item, &anim_ry_item, &anim_rz_item, &anim_scale_item,
+    &anim_rx_item, &anim_ry_item, &anim_rz_item, &anim_scale_item, &anim_opacity_item,
+    &anim_pivot_x_item, &anim_pivot_y_item, &anim_pivot_z_item,
     &group_rotation, &rx_item, &ry_item, &rz_item,
     &group_output, &out_width_item, &out_height_item, &msaa_item, &culling_item, &log_item,
     &group_end, &view_item,
@@ -424,6 +445,7 @@ void* items[] = {
     &anim_hide_rules[0], &anim_hide_rules[1], &anim_hide_rules[2], &anim_hide_rules[3], &anim_hide_rules[4],
     &anim_hide_rules[5], &anim_hide_rules[6], &anim_hide_rules[7], &anim_hide_rules[8], &anim_hide_rules[9],
     &anim_hide_rules[10], &anim_hide_rules[11], &anim_hide_rules[12], &anim_hide_rules[13], &anim_hide_rules[14],
+    &anim_hide_rules[15], &anim_hide_rules[16], &anim_hide_rules[17], &anim_hide_rules[18],
     nullptr,
 };
 
@@ -636,6 +658,9 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
                                         static_cast<float>(anim_rz_item.value)};
             const float sc = static_cast<float>(anim_scale_item.value / 100.0);
             a.transform.scale = {sc, sc, sc};
+            a.transform.opacity = static_cast<float>(anim_opacity_item.value / 100.0);
+            a.transform.pivot = {static_cast<float>(anim_pivot_x_item.value), static_cast<float>(anim_pivot_y_item.value),
+                                 static_cast<float>(anim_pivot_z_item.value)};
             if (a.easing == Easing::Custom) a.custom_curve = sample_custom_curve(video, anim_curve_item.value);
         }
         r.rx = static_cast<float>(rx_item.value);
@@ -655,10 +680,7 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
 
         video->set_image_data(nullptr, r.out_width, r.out_height);
         ID3D11Texture2D* target = video->get_image_texture2d ? video->get_image_texture2d() : nullptr;
-        std::uint64_t vertex_version = 0;
-        const std::vector<GpuVertex>* vertices = resolve_vertices(r, inst->anim_cache, vertex_version);
-        const std::vector<win::DrawItem> draw_items = {
-            {vertices, vertex_version, inst, make_transform(rotation_xyz(r.rx, r.ry, r.rz), {})}};
+        const std::vector<win::DrawItem> draw_items = {resolve_draw_item(r, inst->anim_cache, inst)};
         win::FrameParams params = frame_params(r, static_cast<float>(r.out_width), static_cast<float>(r.out_height));
         params.msaa = msaa_item.value;
         win::RenderReport report;
@@ -700,7 +722,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.3.1 (text animation: time control)",
+    L"text3d_b v0.4.0 (text animation: fade, pivot)",
     items,
     func_proc_video,
     nullptr,
@@ -833,11 +855,8 @@ void render_view() {
     RenderedObject r;
     std::vector<win::DrawItem> draw_items;
     if (current_object(r)) {
-        std::uint64_t vertex_version = 0;
-        const std::vector<GpuVertex>* vertices = resolve_vertices(r, g_ed.anim_cache, vertex_version);
-        if (vertices) {
-            draw_items.push_back({vertices, vertex_version, &g_ed, make_transform(rotation_xyz(r.rx, r.ry, r.rz), {})});
-        }
+        win::DrawItem item = resolve_draw_item(r, g_ed.anim_cache, &g_ed);
+        if (item.vertices) draw_items.push_back(item);
     }
     // 出力 (シーンの大きさ) と同じ写り方になるよう、ウィンドウの高さに合わせて焦点距離を縮める
     win::FrameParams params = frame_params(r, static_cast<float>(w), static_cast<float>(h));
@@ -1155,7 +1174,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.3.1 (text animation: time control)",
+    L"text3d_b v0.4.0 (text animation: fade, pivot)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

@@ -19,10 +19,12 @@
 #include "text3d/environment.hpp"
 #include "text3d/mesh.hpp"
 #include "text3d/pbr.hpp"
+#include "text3d/text_animator.hpp"
 
 namespace text3d::win {
 
-// GPU に渡す頂点。face = FaceGroup | (段番号 << 8)
+// GPU に渡す頂点。face = FaceGroup | (段番号 << 8) | (縁の番号 << 16) | (透明度 << 24)。
+// 透明度は 0 = 不透明、255 = 透明 (文字アニメの不透明度。scene.hlsl の face_alpha)
 struct GpuVertex {
     float px, py, pz;
     float nx, ny, nz;
@@ -30,6 +32,16 @@ struct GpuVertex {
 };
 
 std::vector<GpuVertex> to_gpu_vertices(const TriangleList& tris);
+
+// 半透明の文字 1 つ分の頂点の範囲。描くときに奥から順に並べ、文字ごとに「深度だけ → 色」の 2 回描く
+struct TranslucentRange {
+    std::uint32_t first = 0;
+    std::uint32_t count = 0;
+    Vec3 center;  // オブジェクト座標での文字の中心
+};
+
+// 文字アニメの結果 (不透明 → 半透明の順) を GPU の頂点にする。半透明の文字は face に透明度を入れ、範囲を ranges に返す
+std::vector<GpuVertex> to_gpu_vertices(const AnimatedTextMesh& mesh, std::vector<TranslucentRange>& ranges);
 // 四角形リスト (core の make_uv_sphere など) を三角形 2 枚ずつに分けて変換する。頂点順の規約は保つ
 std::vector<GpuVertex> quads_to_gpu_vertices(const QuadList& quads);
 
@@ -40,6 +52,8 @@ struct DrawItem {
     std::uint64_t version = 0;                         // 頂点バッファを作り直すかどうかの判断に使う
     const void* cache_key = nullptr;                   // 頂点バッファのキャッシュの持ち主 (インスタンスなど)
     Mat4 world;
+    // 半透明の範囲 (null か空なら全部不透明)。範囲は不透明な頂点より後ろに置くこと: 先頭の範囲の first までを不透明として描く
+    const std::vector<TranslucentRange>* translucent = nullptr;
 };
 
 struct FrameParams {
@@ -108,6 +122,8 @@ private:
     bool ensure_targets(UINT width, UINT height, int msaa, RenderReport& report);
     ID3D11Buffer* vertex_buffer(const DrawItem& item, RenderReport& report);
     bool ensure_environment(const EnvMips& env, RenderReport& report);
+    std::size_t draw_translucent(ID3D11DeviceContext* ctx, const DrawItem& item, UINT vertex_count,
+                                 const FrameParams& params);
     bool draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, const std::vector<DrawItem>& items,
                     const FrameParams& params, RenderReport& report);
 
@@ -125,6 +141,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> rs_post_;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> ds_test_;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> ds_off_;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> ds_equal_;      // 半透明の色: 深度が同じ所だけ、書き込まない
+    Microsoft::WRL::ComPtr<ID3D11BlendState> blend_premultiplied_;  // 半透明の色: ONE, INV_SRC_ALPHA
+    Microsoft::WRL::ComPtr<ID3D11BlendState> blend_no_color_;       // 半透明の深度だけ: 色を書かない
     Microsoft::WRL::ComPtr<ID3D11Query> q_disjoint_;
     Microsoft::WRL::ComPtr<ID3D11Query> q_begin_;
     Microsoft::WRL::ComPtr<ID3D11Query> q_end_;

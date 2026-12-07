@@ -281,37 +281,92 @@ void apply_glyph_pose(TriangleList& tris, const GlyphPose& pose) {
     }
 }
 
-TriangleList animate_text_mesh(const TextMesh& mesh, std::u32string_view text, const TextAnimParams& params,
-                               float progress, std::vector<float>* opacities) {
+namespace {
+
+// 文字ごとの変形 (mesh.glyphs と同じ並び)
+std::vector<GlyphPose> glyph_poses(const TextMesh& mesh, std::u32string_view text, const TextAnimParams& params,
+                                   float progress) {
     std::vector<std::size_t> indices;
     indices.reserve(mesh.glyphs.size());
     for (const auto& g : mesh.glyphs) indices.push_back(g.text_index);
     int count = 0;
     const std::vector<int> units = assign_anim_units(text, indices, params.unit, count);
     const std::vector<int> ranks = anim_unit_ranks(count, params.order, params.seed);
+    std::vector<GlyphPose> poses;
+    poses.reserve(mesh.glyphs.size());
+    for (std::size_t i = 0; i < mesh.glyphs.size(); ++i) {
+        const int unit = units[i];
+        const float w = unit < 0 ? 0.0f : anim_unit_weight(ranks[static_cast<std::size_t>(unit)], count, progress, params);
+        poses.push_back(make_glyph_pose(params.transform, w, mesh.glyphs[i].center));
+    }
+    return poses;
+}
 
-    TriangleList out;
+void append_posed(TriangleList& out, TriangleList& tmp, const ExtrudedGlyph& g, const GlyphPose& pose) {
+    tmp.assign(g.walls.begin(), g.walls.end());
+    tmp.insert(tmp.end(), g.caps.begin(), g.caps.end());
+    apply_glyph_pose(tmp, pose);
+    out.insert(out.end(), tmp.begin(), tmp.end());
+}
+
+void append_rest(TriangleList& out, const ExtrudedGlyph& g) {
+    out.insert(out.end(), g.walls.begin(), g.walls.end());
+    out.insert(out.end(), g.caps.begin(), g.caps.end());
+}
+
+std::size_t total_vertices(const TextMesh& mesh) {
     std::size_t total = 0;
     for (const auto& g : mesh.glyphs) total += g.walls.size() + g.caps.size();
     for (const auto& g : mesh.borders) total += g.walls.size() + g.caps.size();
-    out.reserve(total);
-    if (opacities) opacities->assign(mesh.glyphs.size(), 1.0f);
+    return total;
+}
 
+Vec3 posed_point(const GlyphPose& pose, Vec3 p) {
+    if (pose.identity) return p;
+    return pose.linear * (p - pose.anchor) + pose.anchor + pose.offset;
+}
+
+}  // namespace
+
+TriangleList animate_text_mesh(const TextMesh& mesh, std::u32string_view text, const TextAnimParams& params,
+                               float progress, std::vector<float>* opacities) {
+    const std::vector<GlyphPose> poses = glyph_poses(mesh, text, params, progress);
+    TriangleList out;
+    out.reserve(total_vertices(mesh));
+    if (opacities) opacities->assign(mesh.glyphs.size(), 1.0f);
     TriangleList tmp;
     for (std::size_t i = 0; i < mesh.glyphs.size(); ++i) {
-        const ExtrudedGlyph& g = mesh.glyphs[i];
-        const int unit = units[i];
-        const float w = unit < 0 ? 0.0f : anim_unit_weight(ranks[static_cast<std::size_t>(unit)], count, progress, params);
-        const GlyphPose pose = make_glyph_pose(params.transform, w, g.center);
-        if (opacities) (*opacities)[i] = pose.opacity;
-        tmp.assign(g.walls.begin(), g.walls.end());
-        tmp.insert(tmp.end(), g.caps.begin(), g.caps.end());
-        apply_glyph_pose(tmp, pose);
-        out.insert(out.end(), tmp.begin(), tmp.end());
+        if (opacities) (*opacities)[i] = poses[i].opacity;
+        append_posed(out, tmp, mesh.glyphs[i], poses[i]);
     }
-    for (const auto& g : mesh.borders) {
-        out.insert(out.end(), g.walls.begin(), g.walls.end());
-        out.insert(out.end(), g.caps.begin(), g.caps.end());
+    for (const auto& g : mesh.borders) append_rest(out, g);
+    return out;
+}
+
+AnimatedTextMesh animate_text_mesh_layered(const TextMesh& mesh, std::u32string_view text, const TextAnimParams& params,
+                                           float progress) {
+    const std::vector<GlyphPose> poses = glyph_poses(mesh, text, params, progress);
+    AnimatedTextMesh out;
+    out.triangles.reserve(total_vertices(mesh));
+    TriangleList tmp;
+    // 1. 不透明な文字と、つながった縁取り
+    for (std::size_t i = 0; i < mesh.glyphs.size(); ++i) {
+        if (poses[i].opacity >= 1.0f - kOpacityEpsilon) append_posed(out.triangles, tmp, mesh.glyphs[i], poses[i]);
+    }
+    for (const auto& g : mesh.borders) append_rest(out.triangles, g);
+    out.opaque_count = out.triangles.size();
+    // 2. 半透明の文字 (文字ごとの範囲)
+    for (std::size_t i = 0; i < mesh.glyphs.size(); ++i) {
+        const GlyphPose& pose = poses[i];
+        if (pose.opacity >= 1.0f - kOpacityEpsilon || pose.opacity <= kOpacityEpsilon) continue;
+        TranslucentGlyph tg;
+        tg.first = out.triangles.size();
+        append_posed(out.triangles, tmp, mesh.glyphs[i], pose);
+        tg.count = out.triangles.size() - tg.first;
+        if (tg.count == 0) continue;
+        tg.opacity = pose.opacity;
+        tg.center = posed_point(pose, mesh.glyphs[i].center);
+        out.translucent.push_back(tg);
     }
     return out;
 }

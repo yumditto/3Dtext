@@ -89,7 +89,7 @@ cmake --build build
 
 縁取りは `--border 太さ,奥ずらし,質感[,色 RRGGBB[,ベベル[,厚み]]]` を内側から順に並べます (最大 4 本)。
 角の形は `--border-join round|miter|square`。
-文字アニメは `--progress 0〜1` で有効になり、`--anim-from x,y,z,rx,ry,rz,拡大率` `--anim-unit` `--anim-order` `--anim-easing` `--anim-overlap` で指定します。
+文字アニメは `--progress 0〜1` で有効になり、`--anim-from x,y,z,rx,ry,rz,拡大率` `--anim-opacity 0〜1` `--anim-pivot x,y,z` `--anim-unit` `--anim-order` `--anim-easing` `--anim-overlap` で指定します。
 
 ```sh
 ./build/tools/preview/text3d_preview --text 激熱 --embolden 10 --material gold \

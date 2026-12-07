@@ -18,6 +18,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "text3d/camera.hpp"
@@ -157,6 +158,8 @@ struct Options {
     std::string anim_unit = "chars", anim_order = "forward", anim_easing = "backout", anim_direction = "in";
     float anim_overlap = 0.6f;
     float anim_from[7] = {0, 0, -300, 0, 90, 0, 0};  // x,y,z,rx,ry,rz,拡大率(0〜)
+    float anim_opacity = 1.0f;                       // 動き始めの不透明度 (0〜1)
+    float anim_pivot[3] = {0, 0, 0};                 // 回転・拡大の中心のずれ
     std::string out = "preview.ppm";
 };
 
@@ -262,6 +265,17 @@ bool parse(int argc, char** argv, Options& o) {
                 start = comma + 1;
             }
         }
+        else if (k == "--anim-opacity") o.anim_opacity = f();
+        else if (k == "--anim-pivot") {
+            std::string v = next();
+            size_t start = 0;
+            for (int n = 0; n < 3; ++n) {
+                const size_t comma = v.find(',', start);
+                o.anim_pivot[n] = static_cast<float>(std::atof(v.substr(start, comma - start).c_str()));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+        }
         else if (k == "--out") o.out = next();
         else {
             std::fprintf(stderr, "unknown option %s\n", k.c_str());
@@ -275,8 +289,8 @@ bool parse(int argc, char** argv, Options& o) {
 
 struct Pixel {
     float depth = 1.0f;
-    Vec3 color;
-    bool covered = false;
+    Vec3 color;          // 乗算済みα (GPU の scene.hlsl と同じ)
+    float alpha = 0.0f;  // 0 = 何も描いていない
 };
 
 Vec4 mul(const Mat4& m, Vec3 p) { return m * Vec4{p.x, p.y, p.z, 1.0f}; }
@@ -316,6 +330,8 @@ int main(int argc, char** argv) {
     const std::u32string text32 = utf8_to_utf32(o.text);
     const TextMesh mesh = build_text_mesh(text32, source, mp);
     TriangleList tris;
+    std::size_t opaque_count = 0;  // 先頭から不透明な頂点の数 (後ろは半透明の文字)
+    std::vector<TranslucentGlyph> translucent;
     if (animated) {
         TextAnimParams ap;
         ap.unit = o.anim_unit == "words"    ? AnimUnit::Words
@@ -337,9 +353,15 @@ int main(int argc, char** argv) {
         ap.transform.position = {o.anim_from[0], o.anim_from[1], o.anim_from[2]};
         ap.transform.rotation_deg = {o.anim_from[3], o.anim_from[4], o.anim_from[5]};
         ap.transform.scale = {o.anim_from[6], o.anim_from[6], o.anim_from[6]};
-        tris = animate_text_mesh(mesh, text32, ap, o.progress);
+        ap.transform.opacity = o.anim_opacity;
+        ap.transform.pivot = {o.anim_pivot[0], o.anim_pivot[1], o.anim_pivot[2]};
+        AnimatedTextMesh am = animate_text_mesh_layered(mesh, text32, ap, o.progress);
+        tris = std::move(am.triangles);
+        opaque_count = am.opaque_count;
+        translucent = std::move(am.translucent);
     } else {
         tris = concat_triangles(mesh);
+        opaque_count = tris.size();
     }
     const auto t_mesh = std::chrono::steady_clock::now();
 
@@ -377,54 +399,77 @@ int main(int argc, char** argv) {
         Vec3 wpos, n;
         FaceId face;
     };
-    for (size_t i = 0; i + 2 < tris.size(); i += 3) {
-        SV v[3];
-        bool clip = false;
-        for (int k = 0; k < 3; ++k) {
-            const MeshVertex& mv = tris[i + static_cast<size_t>(k)];
-            const Vec4 c = mul(wvp, mv.pos);
-            if (c.w <= cam.near_z * 0.5f) clip = true;
-            const float iw = 1.0f / c.w;
-            v[k].sx = (c.x * iw * 0.5f + 0.5f) * static_cast<float>(W);
-            v[k].sy = (0.5f - c.y * iw * 0.5f) * static_cast<float>(H);
-            v[k].z = c.z * iw;
-            v[k].inv_w = iw;
-            v[k].wpos = rot * mv.pos;
-            v[k].n = rot * mv.normal;
-            v[k].face = mv.face;
-        }
-        if (clip) continue;
-        // 裏面カリング: 規約は「表面を見て画面上で時計回り」= y下の画面で符号付き面積が正
-        const float area = (v[1].sx - v[0].sx) * (v[2].sy - v[0].sy) - (v[2].sx - v[0].sx) * (v[1].sy - v[0].sy);
-        if (area <= 0.0f) continue;
-        const int x0 = std::max(0, static_cast<int>(std::floor(std::min({v[0].sx, v[1].sx, v[2].sx}))));
-        const int x1 = std::min(W - 1, static_cast<int>(std::ceil(std::max({v[0].sx, v[1].sx, v[2].sx}))));
-        const int y0 = std::max(0, static_cast<int>(std::floor(std::min({v[0].sy, v[1].sy, v[2].sy}))));
-        const int y1 = std::min(H - 1, static_cast<int>(std::ceil(std::max({v[0].sy, v[1].sy, v[2].sy}))));
-        const PbrMaterial& mat = mesh_material(mm, v[0].face);
-        for (int y = y0; y <= y1; ++y) {
-            for (int x = x0; x <= x1; ++x) {
-                const float px = static_cast<float>(x) + 0.5f, py = static_cast<float>(y) + 0.5f;
-                float w0 = (v[2].sx - v[1].sx) * (py - v[1].sy) - (v[2].sy - v[1].sy) * (px - v[1].sx);
-                float w1 = (v[0].sx - v[2].sx) * (py - v[2].sy) - (v[0].sy - v[2].sy) * (px - v[2].sx);
-                float w2 = (v[1].sx - v[0].sx) * (py - v[0].sy) - (v[1].sy - v[0].sy) * (px - v[0].sx);
-                if (w0 < 0 || w1 < 0 || w2 < 0) continue;
-                w0 /= area;
-                w1 /= area;
-                w2 /= area;
-                const float z = w0 * v[0].z + w1 * v[1].z + w2 * v[2].z;
-                Pixel& p = fb[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)];
-                if (z >= p.depth) continue;
-                // 透視補正の補間
-                const float a = w0 * v[0].inv_w, b = w1 * v[1].inv_w, c = w2 * v[2].inv_w;
-                const float s = 1.0f / (a + b + c);
-                const Vec3 wpos = (v[0].wpos * a + v[1].wpos * b + v[2].wpos * c) * s;
-                const Vec3 n = (v[0].n * a + v[1].n * b + v[2].n * c) * s;
-                p.depth = z;
-                p.covered = true;
-                p.color = shade_surface(mat, n, cam.eye - wpos, env, lp);
+    // mode: 0 不透明 (深度 LESS で色と深度) / 1 深度だけ / 2 深度が同じ所だけ色を重ねる (GPU の半透明の描き方と同じ)
+    auto raster = [&](std::size_t begin, std::size_t end, int mode, float opacity) {
+        for (size_t i = begin; i + 2 < end; i += 3) {
+            SV v[3];
+            bool clip = false;
+            for (int k = 0; k < 3; ++k) {
+                const MeshVertex& mv = tris[i + static_cast<size_t>(k)];
+                const Vec4 c = mul(wvp, mv.pos);
+                if (c.w <= cam.near_z * 0.5f) clip = true;
+                const float iw = 1.0f / c.w;
+                v[k].sx = (c.x * iw * 0.5f + 0.5f) * static_cast<float>(W);
+                v[k].sy = (0.5f - c.y * iw * 0.5f) * static_cast<float>(H);
+                v[k].z = c.z * iw;
+                v[k].inv_w = iw;
+                v[k].wpos = rot * mv.pos;
+                v[k].n = rot * mv.normal;
+                v[k].face = mv.face;
+            }
+            if (clip) continue;
+            // 裏面カリング: 規約は「表面を見て画面上で時計回り」= y下の画面で符号付き面積が正
+            const float area = (v[1].sx - v[0].sx) * (v[2].sy - v[0].sy) - (v[2].sx - v[0].sx) * (v[1].sy - v[0].sy);
+            if (area <= 0.0f) continue;
+            const int x0 = std::max(0, static_cast<int>(std::floor(std::min({v[0].sx, v[1].sx, v[2].sx}))));
+            const int x1 = std::min(W - 1, static_cast<int>(std::ceil(std::max({v[0].sx, v[1].sx, v[2].sx}))));
+            const int y0 = std::max(0, static_cast<int>(std::floor(std::min({v[0].sy, v[1].sy, v[2].sy}))));
+            const int y1 = std::min(H - 1, static_cast<int>(std::ceil(std::max({v[0].sy, v[1].sy, v[2].sy}))));
+            const PbrMaterial& mat = mesh_material(mm, v[0].face);
+            for (int y = y0; y <= y1; ++y) {
+                for (int x = x0; x <= x1; ++x) {
+                    const float px = static_cast<float>(x) + 0.5f, py = static_cast<float>(y) + 0.5f;
+                    float w0 = (v[2].sx - v[1].sx) * (py - v[1].sy) - (v[2].sy - v[1].sy) * (px - v[1].sx);
+                    float w1 = (v[0].sx - v[2].sx) * (py - v[2].sy) - (v[0].sy - v[2].sy) * (px - v[2].sx);
+                    float w2 = (v[1].sx - v[0].sx) * (py - v[0].sy) - (v[1].sy - v[0].sy) * (px - v[0].sx);
+                    if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+                    w0 /= area;
+                    w1 /= area;
+                    w2 /= area;
+                    const float z = w0 * v[0].z + w1 * v[1].z + w2 * v[2].z;
+                    Pixel& p = fb[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)];
+                    if (mode == 2 ? z > p.depth : z >= p.depth) continue;
+                    if (mode == 1) {
+                        p.depth = z;
+                        continue;
+                    }
+                    // 透視補正の補間
+                    const float a = w0 * v[0].inv_w, b = w1 * v[1].inv_w, c = w2 * v[2].inv_w;
+                    const float s = 1.0f / (a + b + c);
+                    const Vec3 wpos = (v[0].wpos * a + v[1].wpos * b + v[2].wpos * c) * s;
+                    const Vec3 n = (v[0].n * a + v[1].n * b + v[2].n * c) * s;
+                    const Vec3 col = shade_surface(mat, n, cam.eye - wpos, env, lp);
+                    if (mode == 0) {
+                        p.depth = z;
+                        p.color = col;
+                        p.alpha = 1.0f;
+                    } else {
+                        p.color = col * opacity + p.color * (1.0f - opacity);
+                        p.alpha = opacity + p.alpha * (1.0f - opacity);
+                    }
+                }
             }
         }
+    };
+    raster(0, std::min(opaque_count, tris.size()), 0, 1.0f);
+    // 半透明の文字: 奥から順に
+    std::vector<std::pair<float, const TranslucentGlyph*>> order;
+    for (const TranslucentGlyph& g : translucent) order.emplace_back(mul(wvp, g.center).w, &g);
+    std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (const auto& [w, g] : order) {
+        (void)w;
+        raster(g->first, g->first + g->count, 1, g->opacity);
+        raster(g->first, g->first + g->count, 2, g->opacity);
     }
     const auto t_raster = std::chrono::steady_clock::now();
 
@@ -439,17 +484,21 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < o.ss; ++i) {
                     const int X = x * o.ss + i, Y = y * o.ss + j;
                     const Pixel& p = fb[static_cast<size_t>(Y) * static_cast<size_t>(W) + static_cast<size_t>(X)];
-                    Vec3 c;
-                    if (p.covered) {
-                        c = tonemap_aces(p.color);
-                        cover += 1.0f;
-                    } else if (o.background == "studio") {
-                        const float t = static_cast<float>(Y) / static_cast<float>(H);
-                        c = Vec3{0.010f, 0.012f, 0.020f} * (1.0f - t) + Vec3{0.050f, 0.040f, 0.060f} * t;
-                    }
-                    // GPU の変換パス (post.hlsl) と同じく pow(1/2.2) でガンマをかける
+                    // GPU の変換パス (post.hlsl) と同じく、αで割り戻してトーンマップ → pow(1/2.2) → αを掛け直す
                     auto g = [](float f) { return std::pow(std::clamp(f, 0.0f, 1.0f), 1.0f / 2.2f); };
-                    sum = sum + Vec3{g(c.x), g(c.y), g(c.z)};
+                    Vec3 fg;
+                    if (p.alpha > 0.0f) {
+                        const Vec3 c = tonemap_aces(p.color * (1.0f / p.alpha));
+                        fg = Vec3{g(c.x), g(c.y), g(c.z)} * p.alpha;
+                        cover += p.alpha;
+                    }
+                    Vec3 bg;
+                    if (o.background == "studio") {
+                        const float t = static_cast<float>(Y) / static_cast<float>(H);
+                        const Vec3 c = Vec3{0.010f, 0.012f, 0.020f} * (1.0f - t) + Vec3{0.050f, 0.040f, 0.060f} * t;
+                        bg = Vec3{g(c.x), g(c.y), g(c.z)};
+                    }
+                    sum = sum + fg + bg * (1.0f - p.alpha);
                 }
             }
             const float inv = 1.0f / static_cast<float>(o.ss * o.ss);

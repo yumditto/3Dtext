@@ -132,4 +132,28 @@ struct TextMesh;
 TriangleList animate_text_mesh(const TextMesh& mesh, std::u32string_view text, const TextAnimParams& params,
                                float progress, std::vector<float>* opacities = nullptr);
 
+// 不透明度がこれ以下の文字は描かない / これ以上 (1 - kOpacityEpsilon) は不透明として描く
+inline constexpr float kOpacityEpsilon = 1.0f / 512.0f;
+
+// 半透明の文字 1 つ分 (AnimatedTextMesh::triangles の中の範囲)
+struct TranslucentGlyph {
+    std::size_t first = 0;  // 先頭の頂点の位置
+    std::size_t count = 0;  // 頂点の数 (3 の倍数)
+    float opacity = 1.0f;
+    Vec3 center;            // 動かした後の文字の中心 (描く側で奥から順に並べるため)
+};
+
+// 描くための並び: 先頭から opaque_count 個の頂点は不透明 (文字と、全文字でつながった縁取り)。
+// その後ろに半透明の文字が 1 文字ずつ続く。不透明度がほぼ 0 の文字は入れない。
+// 半透明の文字は、描く側で奥から順に「深度だけ書く → 同じ深度の所だけ色を重ねる」とすると、
+// 文字の裏側 (自分の奥の面) が透けて見えず、文字全体が 1 枚の板のように薄くなる
+struct AnimatedTextMesh {
+    TriangleList triangles;
+    std::size_t opaque_count = 0;
+    std::vector<TranslucentGlyph> translucent;
+};
+
+AnimatedTextMesh animate_text_mesh_layered(const TextMesh& mesh, std::u32string_view text, const TextAnimParams& params,
+                                           float progress);
+
 }  // namespace text3d

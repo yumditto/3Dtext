@@ -4,9 +4,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <utility>
 
 #include "bspike_shaders.hpp"
 #include "text3d/half.hpp"
@@ -250,6 +252,21 @@ std::vector<GpuVertex> to_gpu_vertices(const TriangleList& tris) {
     return out;
 }
 
+std::vector<GpuVertex> to_gpu_vertices(const AnimatedTextMesh& mesh, std::vector<TranslucentRange>& ranges) {
+    std::vector<GpuVertex> out = to_gpu_vertices(mesh.triangles);
+    ranges.clear();
+    ranges.reserve(mesh.translucent.size());
+    for (const TranslucentGlyph& g : mesh.translucent) {
+        if (g.first + g.count > out.size() || g.count == 0) continue;
+        // 透明度 (0 = 不透明, 255 = 透明)。半透明の範囲に入れた文字は 1 以上にする
+        const float a = std::clamp(g.opacity, 0.0f, 1.0f);
+        const auto t = static_cast<std::uint32_t>(std::clamp(std::lround((1.0f - a) * 255.0f), 1L, 255L));
+        for (std::size_t k = g.first; k < g.first + g.count; ++k) out[k].face = (out[k].face & 0x00ffffffu) | (t << 24);
+        ranges.push_back({static_cast<std::uint32_t>(g.first), static_cast<std::uint32_t>(g.count), g.center});
+    }
+    return out;
+}
+
 std::vector<GpuVertex> quads_to_gpu_vertices(const QuadList& quads) {
     std::vector<GpuVertex> out;
     out.reserve(quads.size() / 4 * 6);
@@ -348,6 +365,30 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
     ds.DepthEnable = FALSE;
     ds.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
     if (SUCCEEDED(hr)) hr = device->CreateDepthStencilState(&ds, &ds_off_);
+    ds.DepthEnable = TRUE;
+    ds.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    ds.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
+    if (SUCCEEDED(hr)) hr = device->CreateDepthStencilState(&ds, &ds_equal_);
+
+    // 半透明の文字: 乗算済みαで重ねる (scene.hlsl は色 × α を出す)
+    D3D11_BLEND_DESC bd{};
+    D3D11_RENDER_TARGET_BLEND_DESC& rt = bd.RenderTarget[0];
+    rt.BlendEnable = TRUE;
+    rt.SrcBlend = D3D11_BLEND_ONE;
+    rt.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    rt.BlendOp = D3D11_BLEND_OP_ADD;
+    rt.SrcBlendAlpha = D3D11_BLEND_ONE;
+    rt.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    if (SUCCEEDED(hr)) hr = device->CreateBlendState(&bd, &blend_premultiplied_);
+    rt.BlendEnable = FALSE;
+    rt.SrcBlend = D3D11_BLEND_ONE;
+    rt.DestBlend = D3D11_BLEND_ZERO;
+    rt.SrcBlendAlpha = D3D11_BLEND_ONE;
+    rt.DestBlendAlpha = D3D11_BLEND_ZERO;
+    rt.RenderTargetWriteMask = 0;
+    if (SUCCEEDED(hr)) hr = device->CreateBlendState(&bd, &blend_no_color_);
 
     D3D11_SAMPLER_DESC sd{};
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -527,6 +568,40 @@ bool Renderer::ensure_environment(const EnvMips& env, RenderReport& report) {
     return true;
 }
 
+std::size_t Renderer::draw_translucent(ID3D11DeviceContext* ctx, const DrawItem& item, UINT vertex_count,
+                                       const FrameParams& params) {
+    // 奥から順に並べる (視点からの距離 = クリップ座標の w)
+    const Mat4 wvp = params.view_proj * item.world;
+    std::vector<std::pair<float, const TranslucentRange*>> order;
+    order.reserve(item.translucent->size());
+    for (const TranslucentRange& r : *item.translucent) {
+        if (r.count == 0 || r.first + r.count > vertex_count) continue;
+        const Vec4 c = wvp * Vec4{r.center.x, r.center.y, r.center.z, 1.0f};
+        order.emplace_back(c.w, &r);
+    }
+    std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+
+    // 文字ごとに: 1) 深度だけ書く 2) 一番手前の面 (深度が同じ所) だけ色を重ねる。
+    // 文字の奥の面や重なったベベルが透けて二重に見えないよう、文字全体を 1 枚の板のように薄くする
+    std::size_t triangles = 0;
+    for (const auto& [depth, r] : order) {
+        (void)depth;
+        ctx->OMSetBlendState(blend_no_color_.Get(), nullptr, 0xffffffff);
+        ctx->OMSetDepthStencilState(ds_test_.Get(), 0);
+        ctx->PSSetShader(nullptr, nullptr, 0);
+        ctx->Draw(r->count, r->first);
+        ctx->OMSetBlendState(blend_premultiplied_.Get(), nullptr, 0xffffffff);
+        ctx->OMSetDepthStencilState(ds_equal_.Get(), 0);
+        ctx->PSSetShader(scene_ps_.Get(), nullptr, 0);
+        ctx->Draw(r->count, r->first);
+        triangles += r->count / 3;
+    }
+    // 次の DrawItem のために不透明の状態へ戻す
+    ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+    ctx->OMSetDepthStencilState(ds_test_.Get(), 0);
+    return triangles;
+}
+
 bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, const std::vector<DrawItem>& items,
                           const FrameParams& params, RenderReport& report) {
     // 書き込み先 (本体の object 画像) の RTV。SDK サンプル case 3 と同じく、画像の Format のまま作る
@@ -607,8 +682,11 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
         const UINT stride = sizeof(GpuVertex), offset = 0;
         ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
         const UINT count = static_cast<UINT>(item.vertices->size());
-        ctx->Draw(count, 0);
-        report.triangles += count / 3;
+        const bool has_translucent = item.translucent && !item.translucent->empty();
+        const UINT opaque = has_translucent ? std::min(count, item.translucent->front().first) : count;
+        if (opaque > 0) ctx->Draw(opaque, 0);
+        report.triangles += opaque / 3;
+        if (has_translucent) report.triangles += draw_translucent(ctx, item, count, params);
     }
 
     // 2. MSAA を解決
