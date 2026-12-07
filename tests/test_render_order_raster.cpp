@@ -3,6 +3,7 @@
 // 「深度バッファあり」(正解) の結果とほぼ一致するか (平行投影)
 #include <doctest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <map>
