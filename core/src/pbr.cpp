@@ -117,4 +117,22 @@ float linear_to_srgb(float c) {
 
 Vec3 srgb_to_linear(Vec3 c) { return {srgb_to_linear(c.x), srgb_to_linear(c.y), srgb_to_linear(c.z)}; }
 
+FaceMaterials uniform_face_materials(const PbrMaterial& m) { return {m, m, m, m}; }
+
+PbrMaterial tinted(const PbrMaterial& m, Vec3 tint) {
+    PbrMaterial out = m;
+    out.base_color = {m.base_color.x * tint.x, m.base_color.y * tint.y, m.base_color.z * tint.z};
+    return out;
+}
+
+const PbrMaterial& mesh_material(const MeshMaterials& m, FaceId face) {
+    if (face.layer == 0) return face_material(m.text, face);
+    const int i = std::min<int>(face.layer, kMaxBorderLayers) - 1;
+    return face_material(m.borders[static_cast<size_t>(i)], face);
+}
+
+int mesh_material_slot(FaceId face) {
+    return std::min<int>(face.layer, kMaxBorderLayers) * 4 + face_material_slot(face.group);
+}
+
 }  // namespace text3d

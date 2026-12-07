@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 
+#include "text3d/border.hpp"
 #include "text3d/extrude.hpp"
 #include "text3d/layout.hpp"
 #include "text3d/outline.hpp"
@@ -30,16 +31,20 @@ public:
 struct TextMeshParams {
     LayoutParams layout;
     ExtrudeParams extrude;
+    BorderParams borders;  // 縁取り。layers が空なら作らない
 };
 
 struct TextMesh {
     std::vector<ExtrudedGlyph> glyphs;  // 形のある文字だけ (空白などは含まない)
+    // 縁取り (内側から順、全文字でつながった 1 つの形)。頂点の face.layer に縁の番号 (1〜) が入る。
+    // painter_order() (カメラなしの A方式) は縁取りを扱わない
+    std::vector<ExtrudedGlyph> borders;
     Bounds bounds;                      // 全頂点の外接直方体。空なら 0
     TextLayout layout;
     std::size_t triangle_count = 0;
     std::size_t failed_glyphs = 0;      // アウトラインはあるのに三角形分割できなかった文字の数
 
-    bool empty() const { return glyphs.empty(); }
+    bool empty() const { return glyphs.empty() && borders.empty(); }
 };
 
 TextMesh build_text_mesh(std::u32string_view text, GlyphSource& source, const TextMeshParams& params);

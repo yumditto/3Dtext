@@ -12,6 +12,7 @@ namespace {
 std::size_t total_vertices(const TextMesh& mesh) {
     std::size_t n = 0;
     for (const auto& g : mesh.glyphs) n += g.walls.size() + g.caps.size();
+    for (const auto& g : mesh.borders) n += g.walls.size() + g.caps.size();
     return n;
 }
 
@@ -24,6 +25,10 @@ TriangleList concat_triangles(const TextMesh& mesh) {
     TriangleList out;
     out.reserve(total_vertices(mesh));
     for (const auto& g : mesh.glyphs) {
+        out.insert(out.end(), g.walls.begin(), g.walls.end());
+        out.insert(out.end(), g.caps.begin(), g.caps.end());
+    }
+    for (const auto& g : mesh.borders) {
         out.insert(out.end(), g.walls.begin(), g.walls.end());
         out.insert(out.end(), g.caps.begin(), g.caps.end());
     }

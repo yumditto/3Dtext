@@ -53,6 +53,23 @@ const PbrMaterial& face_material(const FaceMaterials& m, FaceId face);
 // GPU の定数バッファに並べる順 (0 前面, 1 ベベル, 2 側面, 3 背面)
 int face_material_slot(FaceGroup group);
 
+// 4 面とも同じ材質
+FaceMaterials uniform_face_materials(const PbrMaterial& m);
+
+// 色を掛けた材質 (tint はリニアの色。白なら元のまま)。縁取りの「色」に使う
+PbrMaterial tinted(const PbrMaterial& m, Vec3 tint);
+
+// 文字と縁取り (FaceId::layer) ごとの材質
+struct MeshMaterials {
+    FaceMaterials text;
+    std::array<FaceMaterials, kMaxBorderLayers> borders{};
+};
+// layer が範囲外なら一番外側の縁のものを使う
+const PbrMaterial& mesh_material(const MeshMaterials& m, FaceId face);
+// GPU の定数バッファに並べる順: layer * 4 + face_material_slot(group)
+inline constexpr int kMeshMaterialSlots = (kMaxBorderLayers + 1) * 4;
+int mesh_material_slot(FaceId face);
+
 // ---- 反射の式 ----
 
 // GGX (Trowbridge-Reitz) の法線分布。a = roughness^2

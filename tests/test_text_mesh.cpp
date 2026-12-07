@@ -143,3 +143,24 @@ TEST_CASE("build_text_mesh: ベベル付きでも文字ごとに閉じた立体"
     }
     CHECK(m.bounds.min.z == doctest::Approx(-10.0f));
 }
+
+TEST_CASE("build_text_mesh: 縁取りは全文字でつながった形で、外側へ広がる") {
+    FakeGlyphs src;
+    TextMeshParams p = params();
+    BorderLayerParams lp;
+    lp.width = 6.0f;  // 文字の間 (10px 以上) をつなぐには足りるか: '?' は 5〜15、次の文字は 45〜 → 間 30
+    lp.join = BorderJoin::Miter;
+    p.borders.layers = {lp, lp};
+    const TextMesh plain = build_text_mesh(U"??", src, params());
+    const TextMesh m = build_text_mesh(U"??", src, p);
+    REQUIRE(m.glyphs.size() == 2);
+    REQUIRE(m.borders.size() == 2);
+    CHECK(m.bounds.min.x == doctest::Approx(plain.bounds.min.x - 12.0f));
+    CHECK(m.bounds.max.x == doctest::Approx(plain.bounds.max.x + 12.0f));
+    CHECK(m.bounds.max.z == doctest::Approx(plain.bounds.max.z + 4.0f));  // 奥ずらし 2 x 2
+    for (size_t i = 0; i < m.borders.size(); ++i) {
+        for (const auto& v : m.borders[i].walls) CHECK(v.face.layer == i + 1);
+    }
+    for (const auto& v : m.glyphs[0].caps) CHECK(v.face.layer == 0);
+    CHECK(concat_triangles(m).size() / 3 == m.triangle_count);
+}
