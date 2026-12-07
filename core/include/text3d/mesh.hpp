@@ -1,0 +1,50 @@
+#pragma once
+// 3Dテキスト コア: 描画APIに依存しない頂点・四角形リスト
+#include <vector>
+
+#include "text3d/math.hpp"
+
+namespace text3d {
+
+// 乗算済みαの色 (0.0〜1.0)。SDK の VERTEX_COLOR と同じ意味
+struct ColorRGBA {
+    float r = 1.0f;
+    float g = 1.0f;
+    float b = 1.0f;
+    float a = 1.0f;
+};
+
+struct MeshVertex {
+    Vec3 pos;
+    Vec3 normal;
+    ColorRGBA color;
+};
+
+// 四角形リスト: 4頂点ずつで1枚 (SDK の QUAD_* 頂点リストと同じ並び)
+//
+// 頂点順の規約: SDK サンプル MediaObject.cpp の球体と同じく、
+// 「表面を見たとき画面上で時計回り」(x右/y下 の画面で 右→下 の順) を表とする。
+// x右/y下/z奥 の座標では winding_normal() が外向き法線の「逆向き」になる。
+using QuadList = std::vector<MeshVertex>;
+
+// 四角形 (q[0..3]) の頂点順から決まる向き。対角線の外積なので極などの縮退辺にも強い
+Vec3 winding_normal(const MeshVertex* quad);
+
+void rotate(QuadList& quads, const Mat3& rot);
+void translate(QuadList& quads, Vec3 offset);
+void append(QuadList& dst, const QuadList& src);
+
+struct Bounds {
+    Vec3 min;
+    Vec3 max;
+};
+// 空のリストでは min = max = 0
+Bounds compute_bounds(const QuadList& quads);
+
+// XY 平面上で視点 (-z) を向いた w×h の四角形を orientation で回転し center に置く
+QuadList make_quad(Vec3 center, float w, float h, const Mat3& orientation, ColorRGBA color);
+
+// 原点中心の UV 球。SDK サンプルの球体と同じ頂点順 (segments は 3 以上に丸める)
+QuadList make_uv_sphere(float radius, int segments, ColorRGBA color);
+
+}  // namespace text3d
