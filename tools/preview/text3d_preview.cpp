@@ -1,0 +1,378 @@
+// 3Dテキスト CPU 試し描き (Linux 用の開発ツール)
+//
+// FreeType で字形を読み、core でメッシュを作り、core の shade_surface() (GPU シェーダと同じ式) で
+// 1 画素ずつ明るさを計算して画像にする。本体や GPU なしで質感の見え方を確かめるためのもの。
+// 出力は PPM (P6)。--background none のときは α付きの PAM (P7) を書く。
+//
+// 実機の B方式 (D3D11) との違い: MSAA の代わりに縦横 N 倍で描いて縮小する / 環境マップの読み出しが
+// CPU のバイリニア / 後段のトーンマップ (ACES)・ガンマ (1/2.2) は同じ式。見た目の確認用で、画素単位の一致は保証しない。
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include FT_OUTLINE_H
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "text3d/camera.hpp"
+#include "text3d/environment.hpp"
+#include "text3d/layout.hpp"
+#include "text3d/lighting.hpp"
+#include "text3d/pbr.hpp"
+#include "text3d/render_order.hpp"
+#include "text3d/text_mesh.hpp"
+
+using namespace text3d;
+
+namespace {
+
+// ---- FreeType の字形供給元 ----
+
+class FreeTypeGlyphSource final : public GlyphSource {
+public:
+    FreeTypeGlyphSource(const char* path, float size_px, float embolden_px, float tolerance)
+        : size_(size_px), embolden_(embolden_px), tolerance_(tolerance) {
+        if (FT_Init_FreeType(&lib_) != 0) return;
+        if (FT_New_Face(lib_, path, 0, &face_) != 0) return;
+        FT_Set_Pixel_Sizes(face_, 0, static_cast<FT_UInt>(std::lround(size_px)));
+        ok_ = true;
+    }
+    ~FreeTypeGlyphSource() override {
+        if (face_) FT_Done_Face(face_);
+        if (lib_) FT_Done_FreeType(lib_);
+    }
+    bool ok() const { return ok_; }
+
+    FontMetrics metrics() override {
+        FontMetrics m;
+        const float scale = size_ / static_cast<float>(face_->units_per_EM);
+        m.ascent = static_cast<float>(face_->ascender) * scale;
+        m.descent = static_cast<float>(-face_->descender) * scale;
+        m.line_gap = std::max(0.0f, static_cast<float>(face_->height) * scale - m.ascent - m.descent);
+        return m;
+    }
+
+    const GlyphData& glyph(char32_t cp) override {
+        auto it = cache_.find(cp);
+        if (it != cache_.end()) return it->second;
+        GlyphData g;
+        if (FT_Load_Char(face_, cp, FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING) == 0) {
+            FT_Outline* o = &face_->glyph->outline;
+            if (embolden_ > 0.0f && o->n_points > 0) FT_Outline_Embolden(o, static_cast<FT_Pos>(embolden_ * 64.0f));
+            g.advance = static_cast<float>(face_->glyph->advance.x) / 64.0f + embolden_;
+            OutlineBuilder b(tolerance_);
+            FT_Outline_Funcs f{};
+            f.move_to = [](const FT_Vector* to, void* u) {
+                auto* bb = static_cast<OutlineBuilder*>(u);
+                bb->close();
+                bb->move_to(pt(to));
+                return 0;
+            };
+            f.line_to = [](const FT_Vector* to, void* u) {
+                static_cast<OutlineBuilder*>(u)->line_to(pt(to));
+                return 0;
+            };
+            f.conic_to = [](const FT_Vector* c, const FT_Vector* to, void* u) {
+                static_cast<OutlineBuilder*>(u)->quad_to(pt(c), pt(to));
+                return 0;
+            };
+            f.cubic_to = [](const FT_Vector* c1, const FT_Vector* c2, const FT_Vector* to, void* u) {
+                static_cast<OutlineBuilder*>(u)->cubic_to(pt(c1), pt(c2), pt(to));
+                return 0;
+            };
+            FT_Outline_Decompose(o, &f, &b);
+            b.set_fill_rule(FillRule::NonZero);
+            g.outline = b.finish();
+        }
+        return cache_.emplace(cp, std::move(g)).first->second;
+    }
+
+private:
+    static Vec2 pt(const FT_Vector* v) {  // FreeType は y 上向き → core は y 下向き
+        return {static_cast<float>(v->x) / 64.0f, -static_cast<float>(v->y) / 64.0f};
+    }
+
+    FT_Library lib_ = nullptr;
+    FT_Face face_ = nullptr;
+    float size_;
+    float embolden_;
+    float tolerance_;
+    bool ok_ = false;
+    std::map<char32_t, GlyphData> cache_;
+};
+
+std::u32string utf8_to_utf32(const std::string& s) {
+    std::u32string out;
+    for (size_t i = 0; i < s.size();) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        char32_t cp = 0;
+        int n = 0;
+        if (c < 0x80) { cp = c; n = 1; }
+        else if ((c >> 5) == 6) { cp = c & 0x1f; n = 2; }
+        else if ((c >> 4) == 14) { cp = c & 0x0f; n = 3; }
+        else { cp = c & 0x07; n = 4; }
+        for (int k = 1; k < n && i + static_cast<size_t>(k) < s.size(); ++k)
+            cp = (cp << 6) | (static_cast<unsigned char>(s[i + static_cast<size_t>(k)]) & 0x3f);
+        out.push_back(cp);
+        i += static_cast<size_t>(n);
+    }
+    return out;
+}
+
+// ---- 設定 ----
+
+struct Options {
+    std::string text = "大当り";
+    std::string font = "/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf";
+    float size = 220.0f;
+    float embolden = 0.0f;
+    float depth = 40.0f;
+    float bevel_width = 8.0f;
+    float bevel_depth = 8.0f;
+    int bevel_segments = 4;
+    std::string profile = "round";
+    std::string front = "gold", bevel = "gold", side = "gold";
+    float roughness_scale = 1.0f;
+    float rx = 12.0f, ry = -22.0f, rz = 0.0f;
+    int width = 960, height = 540, ss = 3;
+    float env_rotation = 0.0f, env_intensity = 1.0f, key_light = 1.0f, exposure = 1.0f;
+    std::string background = "studio";  // studio / black / none
+    std::string out = "preview.ppm";
+};
+
+bool preset_by_name(const std::string& name, MaterialPreset& out) {
+    static const std::pair<const char*, MaterialPreset> table[] = {
+        {"gold", MaterialPreset::Gold},           {"silver", MaterialPreset::Silver},
+        {"copper", MaterialPreset::Copper},       {"chrome", MaterialPreset::Chrome},
+        {"red", MaterialPreset::RedMetal},        {"blue", MaterialPreset::BlueMetal},
+        {"green", MaterialPreset::GreenMetal},    {"pinkgold", MaterialPreset::PinkGold},
+        {"white", MaterialPreset::WhitePlastic},  {"black", MaterialPreset::BlackPlastic},
+    };
+    for (const auto& [n, p] : table) {
+        if (name == n) {
+            out = p;
+            return true;
+        }
+    }
+    return false;
+}
+
+PbrMaterial material_arg(const std::string& name, float roughness_scale) {
+    MaterialPreset p = MaterialPreset::Gold;
+    if (!preset_by_name(name, p)) std::fprintf(stderr, "unknown material '%s' (gold を使う)\n", name.c_str());
+    PbrMaterial m = preset_material(p);
+    m.roughness = std::clamp(m.roughness * roughness_scale, 0.0f, 1.0f);
+    return m;
+}
+
+bool parse(int argc, char** argv, Options& o) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string k = argv[i];
+        auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
+        auto f = [&]() { return static_cast<float>(std::atof(next())); };
+        if (k == "--text") o.text = next();
+        else if (k == "--font") o.font = next();
+        else if (k == "--size") o.size = f();
+        else if (k == "--embolden") o.embolden = f();
+        else if (k == "--depth") o.depth = f();
+        else if (k == "--bevel-width") o.bevel_width = f();
+        else if (k == "--bevel-depth") o.bevel_depth = f();
+        else if (k == "--segments") o.bevel_segments = std::atoi(next());
+        else if (k == "--profile") o.profile = next();
+        else if (k == "--front") o.front = next();
+        else if (k == "--bevel") o.bevel = next();
+        else if (k == "--side") o.side = next();
+        else if (k == "--material") o.front = o.bevel = o.side = next();
+        else if (k == "--roughness-scale") o.roughness_scale = f();
+        else if (k == "--rx") o.rx = f();
+        else if (k == "--ry") o.ry = f();
+        else if (k == "--rz") o.rz = f();
+        else if (k == "--width") o.width = std::atoi(next());
+        else if (k == "--height") o.height = std::atoi(next());
+        else if (k == "--ss") o.ss = std::max(1, std::atoi(next()));
+        else if (k == "--env-rotation") o.env_rotation = f();
+        else if (k == "--env-intensity") o.env_intensity = f();
+        else if (k == "--key-light") o.key_light = f();
+        else if (k == "--exposure") o.exposure = f();
+        else if (k == "--background") o.background = next();
+        else if (k == "--out") o.out = next();
+        else {
+            std::fprintf(stderr, "unknown option %s\n", k.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+// ---- ソフトウェアラスタライズ ----
+
+struct Pixel {
+    float depth = 1.0f;
+    Vec3 color;
+    bool covered = false;
+};
+
+Vec4 mul(const Mat4& m, Vec3 p) { return m * Vec4{p.x, p.y, p.z, 1.0f}; }
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Options o;
+    if (!parse(argc, argv, o)) return 2;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    FreeTypeGlyphSource source(o.font.c_str(), o.size, o.embolden, 0.25f);
+    if (!source.ok()) {
+        std::fprintf(stderr, "font load failed: %s\n", o.font.c_str());
+        return 1;
+    }
+    TextMeshParams mp;
+    mp.layout.align = Align::Center;
+    mp.extrude.depth = o.depth;
+    mp.extrude.bevel.sides = BevelSides::Front;
+    mp.extrude.bevel.profile = o.profile == "flat" ? BevelProfile::Flat
+                               : o.profile == "concave" ? BevelProfile::Concave
+                                                        : BevelProfile::Round;
+    mp.extrude.bevel.width = o.bevel_width;
+    mp.extrude.bevel.depth = o.bevel_depth;
+    mp.extrude.bevel.segments = std::clamp(o.bevel_segments, 1, kMaxBevelSegments);
+    if (o.bevel_width <= 0.0f || o.bevel_depth <= 0.0f) mp.extrude.bevel.sides = BevelSides::None;
+    const TextMesh mesh = build_text_mesh(utf8_to_utf32(o.text), source, mp);
+    TriangleList tris = concat_triangles(mesh);
+    const auto t_mesh = std::chrono::steady_clock::now();
+
+    const EnvMips env = prefilter_environment(make_studio_environment(1024), 6, 64);
+    const auto t_env = std::chrono::steady_clock::now();
+
+    FaceMaterials fm;
+    fm.front = material_arg(o.front, o.roughness_scale);
+    fm.bevel = material_arg(o.bevel, o.roughness_scale);
+    fm.side = material_arg(o.side, o.roughness_scale);
+    fm.back = fm.side;
+    LightingParams lp;
+    lp.env_rotation_deg = o.env_rotation;
+    lp.env_intensity = o.env_intensity;
+    lp.key_light = o.key_light;
+    lp.exposure = o.exposure;
+
+    const int W = o.width * o.ss, H = o.height * o.ss;
+    Camera cam;  // 既定: 視点距離 1024、z=0 の面で 1 単位 = 1px
+    cam.focal_px = 1024.0f * static_cast<float>(o.ss);
+    cam.eye = {0, 0, -1024.0f};
+    const Mat3 rot = rotation_xyz(o.rx, o.ry, o.rz);
+    const Mat4 world = make_transform(rot, {0, 0, 0});
+    const Mat4 vp = perspective_px(static_cast<float>(W), static_cast<float>(H), cam.focal_px, cam.near_z, cam.far_z) *
+                    view_matrix(cam);
+    const Mat4 wvp = vp * world;
+
+    std::vector<Pixel> fb(static_cast<size_t>(W) * static_cast<size_t>(H));
+    struct SV {
+        float sx, sy, z, inv_w;
+        Vec3 wpos, n;
+        FaceId face;
+    };
+    for (size_t i = 0; i + 2 < tris.size(); i += 3) {
+        SV v[3];
+        bool clip = false;
+        for (int k = 0; k < 3; ++k) {
+            const MeshVertex& mv = tris[i + static_cast<size_t>(k)];
+            const Vec4 c = mul(wvp, mv.pos);
+            if (c.w <= cam.near_z * 0.5f) clip = true;
+            const float iw = 1.0f / c.w;
+            v[k].sx = (c.x * iw * 0.5f + 0.5f) * static_cast<float>(W);
+            v[k].sy = (0.5f - c.y * iw * 0.5f) * static_cast<float>(H);
+            v[k].z = c.z * iw;
+            v[k].inv_w = iw;
+            v[k].wpos = rot * mv.pos;
+            v[k].n = rot * mv.normal;
+            v[k].face = mv.face;
+        }
+        if (clip) continue;
+        // 裏面カリング: 規約は「表面を見て画面上で時計回り」= y下の画面で符号付き面積が正
+        const float area = (v[1].sx - v[0].sx) * (v[2].sy - v[0].sy) - (v[2].sx - v[0].sx) * (v[1].sy - v[0].sy);
+        if (area <= 0.0f) continue;
+        const int x0 = std::max(0, static_cast<int>(std::floor(std::min({v[0].sx, v[1].sx, v[2].sx}))));
+        const int x1 = std::min(W - 1, static_cast<int>(std::ceil(std::max({v[0].sx, v[1].sx, v[2].sx}))));
+        const int y0 = std::max(0, static_cast<int>(std::floor(std::min({v[0].sy, v[1].sy, v[2].sy}))));
+        const int y1 = std::min(H - 1, static_cast<int>(std::ceil(std::max({v[0].sy, v[1].sy, v[2].sy}))));
+        const PbrMaterial& mat = face_material(fm, v[0].face);
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x <= x1; ++x) {
+                const float px = static_cast<float>(x) + 0.5f, py = static_cast<float>(y) + 0.5f;
+                float w0 = (v[2].sx - v[1].sx) * (py - v[1].sy) - (v[2].sy - v[1].sy) * (px - v[1].sx);
+                float w1 = (v[0].sx - v[2].sx) * (py - v[2].sy) - (v[0].sy - v[2].sy) * (px - v[2].sx);
+                float w2 = (v[1].sx - v[0].sx) * (py - v[0].sy) - (v[1].sy - v[0].sy) * (px - v[0].sx);
+                if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+                w0 /= area;
+                w1 /= area;
+                w2 /= area;
+                const float z = w0 * v[0].z + w1 * v[1].z + w2 * v[2].z;
+                Pixel& p = fb[static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)];
+                if (z >= p.depth) continue;
+                // 透視補正の補間
+                const float a = w0 * v[0].inv_w, b = w1 * v[1].inv_w, c = w2 * v[2].inv_w;
+                const float s = 1.0f / (a + b + c);
+                const Vec3 wpos = (v[0].wpos * a + v[1].wpos * b + v[2].wpos * c) * s;
+                const Vec3 n = (v[0].n * a + v[1].n * b + v[2].n * c) * s;
+                p.depth = z;
+                p.covered = true;
+                p.color = shade_surface(mat, n, cam.eye - wpos, env, lp);
+            }
+        }
+    }
+    const auto t_raster = std::chrono::steady_clock::now();
+
+    // トーンマップ → ガンマ → 縮小 (α = 覆った割合)
+    const bool with_alpha = o.background == "none";
+    std::vector<unsigned char> img(static_cast<size_t>(o.width) * static_cast<size_t>(o.height) * (with_alpha ? 4 : 3));
+    for (int y = 0; y < o.height; ++y) {
+        for (int x = 0; x < o.width; ++x) {
+            Vec3 sum{};
+            float cover = 0.0f;
+            for (int j = 0; j < o.ss; ++j) {
+                for (int i = 0; i < o.ss; ++i) {
+                    const int X = x * o.ss + i, Y = y * o.ss + j;
+                    const Pixel& p = fb[static_cast<size_t>(Y) * static_cast<size_t>(W) + static_cast<size_t>(X)];
+                    Vec3 c;
+                    if (p.covered) {
+                        c = tonemap_aces(p.color);
+                        cover += 1.0f;
+                    } else if (o.background == "studio") {
+                        const float t = static_cast<float>(Y) / static_cast<float>(H);
+                        c = Vec3{0.010f, 0.012f, 0.020f} * (1.0f - t) + Vec3{0.050f, 0.040f, 0.060f} * t;
+                    }
+                    // GPU の変換パス (post.hlsl) と同じく pow(1/2.2) でガンマをかける
+                    auto g = [](float f) { return std::pow(std::clamp(f, 0.0f, 1.0f), 1.0f / 2.2f); };
+                    sum = sum + Vec3{g(c.x), g(c.y), g(c.z)};
+                }
+            }
+            const float inv = 1.0f / static_cast<float>(o.ss * o.ss);
+            const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(o.width) + static_cast<size_t>(x)) *
+                               (with_alpha ? 4 : 3);
+            auto q = [](float f) { return static_cast<unsigned char>(std::lround(std::clamp(f, 0.0f, 1.0f) * 255.0f)); };
+            img[idx] = q(sum.x * inv);
+            img[idx + 1] = q(sum.y * inv);
+            img[idx + 2] = q(sum.z * inv);
+            if (with_alpha) img[idx + 3] = q(cover * inv);
+        }
+    }
+    FILE* fp = std::fopen(o.out.c_str(), "wb");
+    if (!fp) return 1;
+    if (with_alpha)
+        std::fprintf(fp, "P7\nWIDTH %d\nHEIGHT %d\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n", o.width, o.height);
+    else
+        std::fprintf(fp, "P6\n%d %d\n255\n", o.width, o.height);
+    std::fwrite(img.data(), 1, img.size(), fp);
+    std::fclose(fp);
+
+    auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    std::fprintf(stderr, "triangles=%zu mesh=%.1fms env=%.1fms raster=%.1fms -> %s\n", tris.size() / 3,
+                 ms(t0, t_mesh), ms(t_mesh, t_env), ms(t_env, t_raster), o.out.c_str());
+    return 0;
+}

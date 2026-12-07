@@ -9,6 +9,7 @@
 #include <iterator>
 
 #include "bspike_shaders.hpp"
+#include "text3d/half.hpp"
 
 using Microsoft::WRL::ComPtr;
 
@@ -21,21 +22,37 @@ constexpr DXGI_FORMAT kDepthFormat = DXGI_FORMAT_D32_FLOAT;
 constexpr UINT kMaxSize = 16384;  // D3D11 のテクスチャの上限
 
 // HLSL の cbuffer Scene と同じ並び (16 バイト境界)
+struct GpuMaterial {
+    float base[3];
+    float metallic;
+    float roughness;
+    float pad[3];
+};
+static_assert(sizeof(GpuMaterial) == 32);
+
 struct SceneConstants {
     float world_view_proj[16];
     float world[16];
     float eye[3];
     float exposure;
-    float base[3];
-    float metallic;
-    float f0[3];
-    float roughness;
     float env_rotation;
     float env_intensity;
     std::uint32_t view_mode;
     float key_light;
+    float env_max_level;
+    float key_dir[3];
+    GpuMaterial materials[4];  // core の face_material_slot の順
 };
-static_assert(sizeof(SceneConstants) == 192);
+static_assert(sizeof(SceneConstants) == 304);
+
+GpuMaterial to_gpu(const PbrMaterial& m) {
+    return {{m.base_color.x, m.base_color.y, m.base_color.z}, m.metallic, m.roughness, {0.0f, 0.0f, 0.0f}};
+}
+
+// 既定の環境マップの大きさ: 幅 1024 (鏡の映り込み用) から 6 段 (粗さ 0, 0.2, …, 1.0)
+constexpr int kEnvWidth = 1024;
+constexpr int kEnvLevels = 6;
+constexpr int kEnvSamples = 64;
 
 struct PostConstants {
     std::uint32_t tonemap;
@@ -240,6 +257,11 @@ std::vector<GpuVertex> quads_to_gpu_vertices(const QuadList& quads) {
     return out;
 }
 
+const EnvMips& default_environment() {
+    static const EnvMips env = prefilter_environment(make_studio_environment(kEnvWidth), kEnvLevels, kEnvSamples);
+    return env;
+}
+
 void Renderer::reset() { *this = Renderer{}; }
 
 void Renderer::forget(const void* cache_key) {
@@ -324,6 +346,15 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
     ds.DepthEnable = FALSE;
     ds.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
     if (SUCCEEDED(hr)) hr = device->CreateDepthStencilState(&ds, &ds_off_);
+
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;   // 方位は一周つながる
+    sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;  // 真上・真下は端で止める
+    sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    if (SUCCEEDED(hr)) hr = device->CreateSamplerState(&sd, &env_sampler_);
 
     D3D11_QUERY_DESC q{};
     q.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
@@ -440,6 +471,60 @@ ID3D11Buffer* Renderer::vertex_buffer(const DrawItem& item, RenderReport& report
     return it->vb.Get();
 }
 
+bool Renderer::ensure_environment(const EnvMips& env, RenderReport& report) {
+    if (env_source_ == &env && env_srv_) return true;
+    env_tex_.Reset();
+    env_srv_.Reset();
+    env_source_ = nullptr;
+    if (env.empty()) {
+        report.error = L"環境マップが空";
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const EnvImage& base = env.levels.front();
+    // レベルの大きさが D3D のミップマップ (縦横半分ずつ) と合う段までを使う
+    UINT levels = 0;
+    for (const EnvImage& lv : env.levels) {
+        if (lv.width != std::max(1, base.width >> levels) || lv.height != std::max(1, base.height >> levels)) break;
+        ++levels;
+    }
+    std::vector<std::vector<std::uint16_t>> data(levels);
+    std::vector<D3D11_SUBRESOURCE_DATA> init(levels);
+    for (UINT i = 0; i < levels; ++i) {
+        const EnvImage& lv = env.levels[i];
+        data[i].resize(lv.texels.size() * 4);
+        for (size_t k = 0; k < lv.texels.size(); ++k) {
+            data[i][k * 4 + 0] = float_to_half(lv.texels[k].x);
+            data[i][k * 4 + 1] = float_to_half(lv.texels[k].y);
+            data[i][k * 4 + 2] = float_to_half(lv.texels[k].z);
+            data[i][k * 4 + 3] = float_to_half(1.0f);
+        }
+        init[i].pSysMem = data[i].data();
+        init[i].SysMemPitch = static_cast<UINT>(lv.width) * 8u;
+    }
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = static_cast<UINT>(base.width);
+    td.Height = static_cast<UINT>(base.height);
+    td.MipLevels = levels;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    HRESULT hr = device_->CreateTexture2D(&td, init.data(), &env_tex_);
+    if (SUCCEEDED(hr)) hr = device_->CreateShaderResourceView(env_tex_.Get(), nullptr, &env_srv_);
+    if (FAILED(hr)) {
+        report.error = hr_text(L"環境マップのテクスチャを作れません", hr);
+        env_tex_.Reset();
+        env_srv_.Reset();
+        return false;
+    }
+    env_source_ = &env;
+    env_max_level_ = static_cast<float>(levels - 1);
+    report.env_upload_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
 bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, const std::vector<DrawItem>& items,
                           const FrameParams& params, RenderReport& report) {
     // 書き込み先 (本体の object 画像) の RTV。SDK サンプル case 3 と同じく、画像の Format のまま作る
@@ -480,6 +565,10 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
     ID3D11Buffer* cb = scene_cb_.Get();
     ctx->VSSetConstantBuffers(0, 1, &cb);
     ctx->PSSetConstantBuffers(0, 1, &cb);
+    ID3D11ShaderResourceView* env_srv = env_srv_.Get();
+    ctx->PSSetShaderResources(0, 1, &env_srv);
+    ID3D11SamplerState* env_smp = env_sampler_.Get();
+    ctx->PSSetSamplers(0, 1, &env_smp);
 
     for (const DrawItem& item : items) {
         if (!item.vertices) continue;
@@ -494,14 +583,18 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
         c.eye[1] = params.eye.y;
         c.eye[2] = params.eye.z;
         c.exposure = params.exposure;
-        std::copy(std::begin(params.material.base), std::end(params.material.base), c.base);
-        std::copy(std::begin(params.material.f0), std::end(params.material.f0), c.f0);
-        c.metallic = params.material.metallic;
-        c.roughness = params.material.roughness;
         c.env_rotation = degrees_to_radians(params.env_rotation_deg);
         c.env_intensity = params.env_intensity;
         c.view_mode = static_cast<std::uint32_t>(params.view_mode);
         c.key_light = params.key_light;
+        c.env_max_level = env_max_level_;
+        c.key_dir[0] = params.key_dir.x;
+        c.key_dir[1] = params.key_dir.y;
+        c.key_dir[2] = params.key_dir.z;
+        c.materials[0] = to_gpu(params.materials.front);
+        c.materials[1] = to_gpu(params.materials.bevel);
+        c.materials[2] = to_gpu(params.materials.side);
+        c.materials[3] = to_gpu(params.materials.back);
         std::memcpy(mapped.pData, &c, sizeof(c));
         ctx->Unmap(scene_cb_.Get(), 0);
 
@@ -569,6 +662,12 @@ bool Renderer::render(ID3D11Texture2D* target, const std::vector<DrawItem>& item
     target->GetDevice(&device);
     if (!ensure_device(device.Get(), report)) return false;
     if (!ensure_targets(report.target_desc.Width, report.target_desc.Height, params.msaa, report)) return false;
+    {
+        const auto te = std::chrono::steady_clock::now();
+        if (!ensure_environment(params.environment ? *params.environment : default_environment(), report)) return false;
+        if (report.env_upload_ms >= 0.0)
+            report.env_upload_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te).count();
+    }
 
     ComPtr<ID3D11DeviceContext> ctx;
     device->GetImmediateContext(&ctx);

@@ -4,12 +4,16 @@ add_library(text3d_core STATIC
   src/alias.cpp
   src/bevel.cpp
   src/camera.cpp
+  src/environment.cpp
   src/extrude.cpp
+  src/half.cpp
   src/layout.cpp
+  src/lighting.cpp
   src/material.cpp
   src/math.cpp
   src/mesh.cpp
   src/outline.cpp
+  src/pbr.cpp
   src/render_order.cpp
   src/shading.cpp
   src/spike_scene.cpp

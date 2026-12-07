@@ -1,5 +1,5 @@
 #pragma once
-// B方式 (自前 D3D11 描画) の検証用レンダラ
+// B方式 (自前 D3D11 描画) のレンダラ
 //
 // 本体の object 画像 (get_image_texture2d) から ID3D11Device を取り、自前の MSAA + 深度バッファに
 // メッシュを描いてから、object 画像へ書き戻す。手順は SDK サンプル MediaObject.cpp の case 3 を拡張したもの。
@@ -16,7 +16,9 @@
 #include <vector>
 
 #include "text3d/camera.hpp"
+#include "text3d/environment.hpp"
 #include "text3d/mesh.hpp"
+#include "text3d/pbr.hpp"
 
 namespace text3d::win {
 
@@ -33,13 +35,6 @@ std::vector<GpuVertex> quads_to_gpu_vertices(const QuadList& quads);
 
 enum class StateGuard : int { Swap = 0, Manual = 1 };
 
-struct Material {
-    float base[3] = {1.0f, 1.0f, 1.0f};  // 拡散色 (リニア)。金属では使わない
-    float f0[3] = {0.04f, 0.04f, 0.04f};  // 正面の反射率 (リニア)
-    float metallic = 0.0f;
-    float roughness = 0.3f;
-};
-
 struct DrawItem {
     const std::vector<GpuVertex>* vertices = nullptr;  // 内容が変わったら version を変える
     std::uint64_t version = 0;                         // 頂点バッファを作り直すかどうかの判断に使う
@@ -50,11 +45,15 @@ struct DrawItem {
 struct FrameParams {
     Mat4 view_proj;
     Vec3 eye;
-    Material material;
+    FaceMaterials materials;  // 前面・ベベル・側面・背面ごとの質感 (core/include/text3d/pbr.hpp)
+    // 環境マップ。null なら既定のスタジオ環境 (default_environment())。
+    // 中身を変えたら別のオブジェクトを渡すこと (ポインタが変わったときだけ GPU へ送り直す)
+    const EnvMips* environment = nullptr;
     float exposure = 1.0f;
     float env_rotation_deg = 0.0f;
     float env_intensity = 1.0f;
     float key_light = 1.0f;
+    Vec3 key_dir{-0.45f, -0.8f, -0.55f};  // 表面からキーライトへ向かう向き (core の LightingParams と同じ既定)
     int view_mode = 0;  // 0 質感, 1 法線, 2 面の種類
     bool culling = true;
     bool tonemap = true;
@@ -77,7 +76,12 @@ struct RenderReport {
     D3D11_TEXTURE2D_DESC target_desc{};
     bool resources_recreated = false;
     double shader_compile_ms = -1.0;  // 今回コンパイルした場合だけ
+    double env_upload_ms = -1.0;      // 今回環境マップを GPU へ送った場合だけ (既定の環境を作る時間を含む)
 };
+
+// 既定のスタジオ環境 (core の make_studio_environment + prefilter_environment)。
+// 初めて呼んだときに作る (数百 ms)。スレッド安全
+const EnvMips& default_environment();
 
 class Renderer {
 public:
@@ -102,6 +106,7 @@ private:
     bool ensure_device(ID3D11Device* device, RenderReport& report);
     bool ensure_targets(UINT width, UINT height, int msaa, RenderReport& report);
     ID3D11Buffer* vertex_buffer(const DrawItem& item, RenderReport& report);
+    bool ensure_environment(const EnvMips& env, RenderReport& report);
     bool draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, const std::vector<DrawItem>& items,
                     const FrameParams& params, RenderReport& report);
 
@@ -122,6 +127,13 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Query> q_disjoint_;
     Microsoft::WRL::ComPtr<ID3D11Query> q_begin_;
     Microsoft::WRL::ComPtr<ID3D11Query> q_end_;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> env_sampler_;
+
+    // 環境マップ (R16G16B16A16_FLOAT、ミップ = 粗さ)
+    const EnvMips* env_source_ = nullptr;
+    float env_max_level_ = 0.0f;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> env_tex_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> env_srv_;
 
     // サイズ依存
     UINT width_ = 0, height_ = 0;
