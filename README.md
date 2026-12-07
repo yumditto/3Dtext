@@ -3,8 +3,10 @@
 AviUtl ExEdit2 (AviUtl2) 向けの 3D テキスト拡張機能です。
 フォントのアウトラインを押し出し・ベベルした立体文字を、ネイティブ処理で軽く描くことを目指しています。
 
-現在は **フェーズB2b (B方式の本番プラグイン `text3d_b.aux2`)** の段階です。
-メディアオブジェクト「3Dテキスト（質感）」と、マウスで向きを変えられる「3Dテキスト エディタ」ウィンドウが入っています。
+現在は **フェーズB3 (複数の縁取り)** の段階です。
+B方式の本番プラグイン `text3d_b.aux2` に、メディアオブジェクト「3Dテキスト（質感）」と、
+マウスで向きを変えられる「3Dテキスト エディタ」ウィンドウが入っています。
+「3Dテキスト（質感）」には、遊技文字のような縁取りを最大 4 本 (1 本ずつ質感・色・太さ・奥ずらしなど) 付けられます。
 A方式 (本体の `draw_poly` で描く `text3d.auf2`) はフェーズA2 (ベベルと面ごとの色) までで区切り、
 金属の映り込みなどの質感は B方式 (自前 D3D11 描画) で作ります。
 
@@ -84,6 +86,14 @@ cmake --build build
 
 質感の名前: `gold` `silver` `copper` `chrome` `red` `blue` `green` `pinkgold` `white` `black`。
 
+縁取りは `--border 太さ,奥ずらし,質感[,色 RRGGBB[,ベベル[,厚み]]]` を内側から順に並べます (最大 4 本)。
+角の形は `--border-join round|miter|square`。
+
+```sh
+./build/tools/preview/text3d_preview --text 激熱 --embolden 10 --material gold \
+    --border 10,3,black --border 8,3,silver,b040ff,2 --border 7,3,green,,2 --border 6,3,black --out borders.ppm
+```
+
 ### CMake オプション
 
 | オプション | 既定 | 内容 |
@@ -105,6 +115,7 @@ submodule を上げるときは `third_party/aviutl2_sdk_mirror/CHANGELOG.md` �
 文字列 ─ layout (改行・字間・揃え) ─┐
 フォント (plugin: DirectWrite) ─ outline (曲線の平坦化) ─ tessellate (重なり解消・三角形分割)
    ─ bevel (段ごとの輪郭を Clipper2 で作り、帯を三角形分割) ─ extrude (押し出し + ベベル、頂点に面の種類 FaceId)
+   ─ border (全文字の輪郭を合わせて外へ広げ、縁取りごとに押し出す。FaceId::layer = 縁取りの番号)
    └→ render_order (カメラなし用の並べ替え) → material (面ごとの色) → draw_poly   … A方式
    └→ GPU 頂点 (面の種類つき) → 自前 D3D11 (environment の映り込み + pbr の質感 = lighting) … B方式
 ```
@@ -124,6 +135,7 @@ B方式の明るさの式は core の `lighting` (`shade_surface`) が基準で�
 - フェーズB1.5 (3D編集ウィンドウの検証 #14〜#18): [docs/phaseB1_5-editor-window.md](docs/phaseB1_5-editor-window.md)
 - フェーズB2a (金属の質感): [docs/phaseB2a-material.md](docs/phaseB2a-material.md)
 - フェーズB2b (本番プラグイン `text3d_b.aux2`): [docs/phaseB2b-plugin.md](docs/phaseB2b-plugin.md)
+- フェーズB3 (複数の縁取り): [docs/phaseB3-borders.md](docs/phaseB3-borders.md)
 
 ## フェーズ0 の検証
 

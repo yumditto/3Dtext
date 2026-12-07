@@ -11,6 +11,7 @@
 
 #include "d3d_renderer.hpp"
 #include "text3d/bevel.hpp"
+#include "text3d/border.hpp"
 #include "text3d/layout.hpp"
 #include "text3d/mesh.hpp"
 
@@ -29,6 +30,7 @@ struct GpuTextParams {
     float letter_spacing = 0.0f;
     float line_spacing = 0.0f;
     Align align = Align::Center;
+    std::vector<BorderLayerParams> borders;  // 縁取り (内側から順)
 
     // 形が変わったかどうかの比較用
     std::wstring key() const;

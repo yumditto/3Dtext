@@ -1,5 +1,5 @@
 //----------------------------------------------------------------------------------
-//	3Dテキスト B方式 本番プラグイン (text3d_b.aux2) フェーズB2b
+//	3Dテキスト B方式 本番プラグイン (text3d_b.aux2) フェーズB2b / B3 (複数の縁取り)
 //
 //	1 つの汎用プラグイン (.aux2) の中で、次の 2 つを登録する。
 //	  - メディアオブジェクト「3Dテキスト（質感）」(register_filter_plugin)。
@@ -12,7 +12,7 @@
 //	  - .aux2 からメディアオブジェクトとウィンドウを同時に登録できる (#14)
 //	  - ウィンドウは自前のデバイスで描く (本体のデバイスを UI スレッドから同時に使ってよいか不明なため) (#15)
 //	  - set_effect_item_value / set_effect_data_value で書き戻せる。項目名 = 設定名 (#16)
-//	手順は docs/phaseB2b-plugin.md
+//	手順は docs/phaseB2b-plugin.md、縁取りは docs/phaseB3-borders.md
 //----------------------------------------------------------------------------------
 #include "aviutl2_sdk.hpp"
 
@@ -100,7 +100,7 @@ struct RenderedObject {
     std::uint64_t version = 0;  // 全インスタンスで一意 (頂点バッファのキャッシュ判定用)
     float rx = 0.0f, ry = 0.0f, rz = 0.0f;
     ViewData view;
-    FaceMaterials materials;
+    MeshMaterials materials;  // 文字と縁取りごとの質感
     float exposure = 1.0f;
     float env_intensity = 1.0f;
     float env_rotation = 0.0f;
@@ -161,6 +161,51 @@ auto bevel_material_item = FILTER_ITEM_SELECT(L"ベベルの質感", 0, win::kMa
 auto side_material_item = FILTER_ITEM_SELECT(L"側面の質感", 0, win::kMaterialPresetItems);
 auto roughness_item = FILTER_ITEM_TRACK(L"粗さの倍率(%)", 100.0, 0.0, 400.0, 1.0);
 
+// 縁取り: 「縁取りの数」で使う本数を選び、使わない縁取りのグループは隠す (FILTER_ITEM_HIDE_RULE)
+FILTER_ITEM_SELECT::ITEM border_count_list[] = {
+    {L"なし", 0}, {L"1本", 1}, {L"2本", 2}, {L"3本", 3}, {L"4本", 4}, {nullptr, 0},
+};
+FILTER_ITEM_SELECT::ITEM border_join_list[] = {
+    {L"丸い", static_cast<int>(BorderJoin::Round)},
+    {L"とがった", static_cast<int>(BorderJoin::Miter)},
+    {L"平ら", static_cast<int>(BorderJoin::Square)},
+    {nullptr, 0},
+};
+constexpr wchar_t kItemBorderCount[] = L"縁取りの数";
+auto group_border = FILTER_ITEM_GROUP(L"縁取り");
+auto border_count_item = FILTER_ITEM_SELECT(kItemBorderCount, 1, border_count_list);
+auto border_join_item = FILTER_ITEM_SELECT(L"縁取りの角", static_cast<int>(BorderJoin::Round), border_join_list);
+
+// 1 本分の項目。設定名は「縁取りN::太さ」の形 (画面には「太さ」と出る)
+struct BorderItems {
+    FILTER_ITEM_GROUP group;
+    FILTER_ITEM_TRACK width;
+    FILTER_ITEM_TRACK step_back;
+    FILTER_ITEM_TRACK thickness;
+    FILTER_ITEM_TRACK bevel;
+    FILTER_ITEM_SELECT material;
+    FILTER_ITEM_COLOR color;
+    FILTER_ITEM_HIDE_RULE hide;
+};
+#define TEXT3D_BORDER_ITEMS(N, WIDTH, MATERIAL, COLOR)                                                          \
+    BorderItems {                                                                                               \
+        FILTER_ITEM_GROUP(L"縁取り" #N), FILTER_ITEM_TRACK(L"縁取り" #N L"::太さ", WIDTH, 0.0, 200.0, 0.1),    \
+            FILTER_ITEM_TRACK(L"縁取り" #N L"::奥ずらし", 2.0, 0.0, 500.0, 0.1),                                \
+            FILTER_ITEM_TRACK(L"縁取り" #N L"::厚み", 0.0, 0.0, 2000.0, 0.1, L"文字と同じ"),                   \
+            FILTER_ITEM_TRACK(L"縁取り" #N L"::ベベル", 2.0, 0.0, 100.0, 0.1, L"なし"),                          \
+            FILTER_ITEM_SELECT(L"縁取り" #N L"::質感", static_cast<int>(MATERIAL), win::kMaterialPresetItems), \
+            FILTER_ITEM_COLOR(L"縁取り" #N L"::色", COLOR),                                                      \
+            FILTER_ITEM_HIDE_RULE(L"縁取り" #N, kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N)      \
+    }
+// 既定は遊技文字の定番に寄せた 黒 → 紫 → 緑 → 黒
+BorderItems border_items[kMaxBorderLayers] = {
+    TEXT3D_BORDER_ITEMS(1, 8.0, MaterialPreset::BlackPlastic, 0xffffff),
+    TEXT3D_BORDER_ITEMS(2, 6.0, MaterialPreset::Silver, 0xa040ff),
+    TEXT3D_BORDER_ITEMS(3, 6.0, MaterialPreset::GreenMetal, 0xffffff),
+    TEXT3D_BORDER_ITEMS(4, 6.0, MaterialPreset::BlackPlastic, 0xffffff),
+};
+#undef TEXT3D_BORDER_ITEMS
+
 auto group_light = FILTER_ITEM_GROUP(L"ライティング");
 auto exposure_item = FILTER_ITEM_TRACK(L"露出", 1.0, 0.0, 8.0, 0.01);
 auto env_intensity_item = FILTER_ITEM_TRACK(L"環境の明るさ", 1.0, 0.0, 8.0, 0.01);
@@ -187,10 +232,22 @@ void* items[] = {
     &group_shape, &depth_item, &bevel_profile_item, &bevel_sides_item, &bevel_width_item, &bevel_depth_item,
     &bevel_segments_item,
     &group_material, &front_material_item, &bevel_material_item, &side_material_item, &roughness_item,
+    &group_border, &border_count_item, &border_join_item,
+    &border_items[0].group, &border_items[0].width, &border_items[0].step_back, &border_items[0].thickness,
+    &border_items[0].bevel, &border_items[0].material, &border_items[0].color,
+    &border_items[1].group, &border_items[1].width, &border_items[1].step_back, &border_items[1].thickness,
+    &border_items[1].bevel, &border_items[1].material, &border_items[1].color,
+    &border_items[2].group, &border_items[2].width, &border_items[2].step_back, &border_items[2].thickness,
+    &border_items[2].bevel, &border_items[2].material, &border_items[2].color,
+    &border_items[3].group, &border_items[3].width, &border_items[3].step_back, &border_items[3].thickness,
+    &border_items[3].bevel, &border_items[3].material, &border_items[3].color,
     &group_light, &exposure_item, &env_intensity_item, &env_rotation_item, &key_light_item,
     &group_rotation, &rx_item, &ry_item, &rz_item,
     &group_output, &out_width_item, &out_height_item, &msaa_item, &culling_item, &log_item,
-    &group_end, &view_item, nullptr,
+    &group_end, &view_item,
+    // 非表示の条件は最後に置く (SDK の CHANGELOG: 以前は HIDE_RULE より後の項目の値が反映されない不具合があった)
+    &border_items[1].hide, &border_items[2].hide, &border_items[3].hide, &border_items[0].hide,
+    nullptr,
 };
 
 std::mutex g_render_mutex;
@@ -227,13 +284,37 @@ void func_destroy(int64_t, void* userdata) {
     delete inst;
 }
 
-FaceMaterials materials_from_items() {
-    FaceMaterials m;
-    m.front = win::material_from_item(front_material_item.value, roughness_item.value);
-    m.bevel = win::material_from_item(bevel_material_item.value, roughness_item.value);
-    m.side = win::material_from_item(side_material_item.value, roughness_item.value);
-    m.back = m.side;
+int border_count() { return std::clamp(border_count_item.value, 0, kMaxBorderLayers); }
+
+MeshMaterials materials_from_items() {
+    MeshMaterials m;
+    m.text.front = win::material_from_item(front_material_item.value, roughness_item.value);
+    m.text.bevel = win::material_from_item(bevel_material_item.value, roughness_item.value);
+    m.text.side = win::material_from_item(side_material_item.value, roughness_item.value);
+    m.text.back = m.text.side;
+    for (int i = 0; i < kMaxBorderLayers; ++i) {
+        const BorderItems& b = border_items[i];
+        m.borders[static_cast<size_t>(i)] = uniform_face_materials(
+            tinted(win::material_from_item(b.material.value, roughness_item.value), win::color_item_to_linear(b.color)));
+    }
     return m;
+}
+
+std::vector<BorderLayerParams> borders_from_items() {
+    std::vector<BorderLayerParams> out;
+    const auto join = static_cast<BorderJoin>(std::clamp(border_join_item.value, 0, 2));
+    for (int i = 0; i < border_count(); ++i) {
+        const BorderItems& b = border_items[i];
+        BorderLayerParams p;
+        p.width = static_cast<float>(b.width.value);  // 0 の縁は core が飛ばす (番号は詰めない)
+        p.step_back = static_cast<float>(b.step_back.value);
+        p.thickness = static_cast<float>(b.thickness.value);
+        p.join = join;
+        const float bevel = static_cast<float>(b.bevel.value);
+        if (bevel > 0.0f) p.bevel = {BevelSides::Front, BevelProfile::Round, bevel, bevel, 3};
+        out.push_back(p);
+    }
+    return out;
 }
 
 ViewData sanitize(ViewData v) {
@@ -294,6 +375,7 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         tp.bevel_width = static_cast<float>(bevel_width_item.value);
         tp.bevel_depth = static_cast<float>(bevel_depth_item.value);
         tp.bevel_segments = static_cast<int>(std::lround(bevel_segments_item.value));
+        tp.borders = borders_from_items();
         std::wstring key = tp.key();
         if (key != inst->text_key) {
             inst->text_key = std::move(key);
@@ -369,7 +451,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.1.0 (PhaseB2b)",
+    L"text3d_b v0.2.0 (PhaseB3: multiple borders)",
     items,
     func_proc_video,
     nullptr,
@@ -751,7 +833,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.1.0 (PhaseB2b)",
+    L"text3d_b v0.2.0 (PhaseB3: multiple borders)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

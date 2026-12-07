@@ -25,4 +25,10 @@ PbrMaterial material_from_item(int preset, double roughness_percent) {
     return m;
 }
 
+Vec3 color_item_to_linear(const FILTER_ITEM_COLOR& item) {
+    const auto& v = item.value;
+    return srgb_to_linear(Vec3{static_cast<float>(v.r) / 255.0f, static_cast<float>(v.g) / 255.0f,
+                               static_cast<float>(v.b) / 255.0f});
+}
+
 }  // namespace text3d::win
