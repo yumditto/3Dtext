@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "bspike_shaders.hpp"
+#include "text3d/bloom.hpp"
 #include "text3d/half.hpp"
 
 using Microsoft::WRL::ComPtr;
@@ -28,7 +29,7 @@ struct GpuMaterial {
     float base[3];
     float metallic;
     float roughness;
-    float pad[3];
+    float emission[3];
 };
 static_assert(sizeof(GpuMaterial) == 32);
 
@@ -49,7 +50,8 @@ static_assert(kMeshMaterialSlots == 20, "scene.hlsl の materials[] の数と合
 static_assert(sizeof(SceneConstants) == 176 + 32 * kMeshMaterialSlots);
 
 GpuMaterial to_gpu(const PbrMaterial& m) {
-    return {{m.base_color.x, m.base_color.y, m.base_color.z}, m.metallic, m.roughness, {0.0f, 0.0f, 0.0f}};
+    return {{m.base_color.x, m.base_color.y, m.base_color.z}, m.metallic, m.roughness,
+            {m.emission.x, m.emission.y, m.emission.z}};
 }
 
 // 既定の環境マップの大きさ: 幅 1024 (鏡の映り込み用) から 6 段 (粗さ 0, 0.2, …, 1.0)
@@ -60,9 +62,23 @@ constexpr int kEnvSamples = 64;
 struct PostConstants {
     std::uint32_t tonemap;
     float gamma;
-    float pad[2];
+    float bloom_intensity;
+    float pad;
+    float out_size[2];
+    float pad2[2];
 };
-static_assert(sizeof(PostConstants) == 16);
+static_assert(sizeof(PostConstants) == 32);
+
+// bloom.hlsl の cbuffer Bloom と同じ並び
+struct BloomConstants {
+    float src_size[2];
+    float dst_size[2];
+    float threshold;
+    float knee;
+    float scatter;
+    float pad;
+};
+static_assert(sizeof(BloomConstants) == 32);
 
 void copy_matrix(float (&dst)[16], const Mat4& m) {
     for (int i = 0; i < 4; ++i) {
@@ -107,7 +123,7 @@ struct StateSnapshot {
     ComPtr<ID3D11Buffer> vb0;
     UINT vb0_stride = 0, vb0_offset = 0;
     ComPtr<ID3D11Buffer> vs_cb0, ps_cb0;
-    ComPtr<ID3D11ShaderResourceView> ps_srv0;
+    ComPtr<ID3D11ShaderResourceView> ps_srv0, ps_srv1;  // t0 = 環境マップ・HDR、t1 = ブルーム
     ComPtr<ID3D11SamplerState> ps_sampler0;
     ComPtr<ID3D11RasterizerState> rs;
     UINT viewport_count = 0;
@@ -131,6 +147,7 @@ struct StateSnapshot {
         ctx->VSGetConstantBuffers(0, 1, &vs_cb0);
         ctx->PSGetConstantBuffers(0, 1, &ps_cb0);
         ctx->PSGetShaderResources(0, 1, &ps_srv0);
+        ctx->PSGetShaderResources(1, 1, &ps_srv1);
         ctx->PSGetSamplers(0, 1, &ps_sampler0);
         ctx->RSGetState(&rs);
         viewport_count = 1;
@@ -158,6 +175,7 @@ struct StateSnapshot {
         add(vs_cb0 == o.vs_cb0, L"VS_CB0");
         add(ps_cb0 == o.ps_cb0, L"PS_CB0");
         add(ps_srv0 == o.ps_srv0, L"PS_SRV0");
+        add(ps_srv1 == o.ps_srv1, L"PS_SRV1");
         add(ps_sampler0 == o.ps_sampler0, L"PS_Sampler0");
         add(rs == o.rs, L"Rasterizer");
         add(viewport_count == o.viewport_count && viewport0.TopLeftX == o.viewport0.TopLeftX &&
@@ -207,8 +225,8 @@ public:
         ctx_->VSSetConstantBuffers(0, 1, &cb);
         cb = snap_.ps_cb0.Get();
         ctx_->PSSetConstantBuffers(0, 1, &cb);
-        ID3D11ShaderResourceView* srv = snap_.ps_srv0.Get();
-        ctx_->PSSetShaderResources(0, 1, &srv);
+        ID3D11ShaderResourceView* srvs[2] = {snap_.ps_srv0.Get(), snap_.ps_srv1.Get()};
+        ctx_->PSSetShaderResources(0, 2, srvs);
         ID3D11SamplerState* smp = snap_.ps_sampler0.Get();
         ctx_->PSSetSamplers(0, 1, &smp);
         ctx_->RSSetState(snap_.rs.Get());
@@ -301,13 +319,18 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
     }
 
     const auto t0 = std::chrono::steady_clock::now();
-    ComPtr<ID3DBlob> vs, ps, post_vs, post_ps;
+    ComPtr<ID3DBlob> vs, ps, post_vs, post_ps, bloom_vs, bloom_pre, bloom_down, bloom_up;
     const char* scene = shaders::k_scene;
     const char* post = shaders::k_post;
+    const char* bloom = shaders::k_bloom;
     if (!compile(scene, sizeof(shaders::k_scene) - 1, "vsmain", "vs_5_0", vs, report.error) ||
         !compile(scene, sizeof(shaders::k_scene) - 1, "psmain", "ps_5_0", ps, report.error) ||
         !compile(post, sizeof(shaders::k_post) - 1, "vsmain", "vs_5_0", post_vs, report.error) ||
-        !compile(post, sizeof(shaders::k_post) - 1, "psmain", "ps_5_0", post_ps, report.error)) {
+        !compile(post, sizeof(shaders::k_post) - 1, "psmain", "ps_5_0", post_ps, report.error) ||
+        !compile(bloom, sizeof(shaders::k_bloom) - 1, "vsmain", "vs_5_0", bloom_vs, report.error) ||
+        !compile(bloom, sizeof(shaders::k_bloom) - 1, "psprefilter", "ps_5_0", bloom_pre, report.error) ||
+        !compile(bloom, sizeof(shaders::k_bloom) - 1, "psdown", "ps_5_0", bloom_down, report.error) ||
+        !compile(bloom, sizeof(shaders::k_bloom) - 1, "psup", "ps_5_0", bloom_up, report.error)) {
         return false;
     }
     report.shader_compile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -318,6 +341,15 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
         hr = device->CreateVertexShader(post_vs->GetBufferPointer(), post_vs->GetBufferSize(), nullptr, &post_vs_);
     if (SUCCEEDED(hr))
         hr = device->CreatePixelShader(post_ps->GetBufferPointer(), post_ps->GetBufferSize(), nullptr, &post_ps_);
+    if (SUCCEEDED(hr))
+        hr = device->CreateVertexShader(bloom_vs->GetBufferPointer(), bloom_vs->GetBufferSize(), nullptr, &bloom_vs_);
+    if (SUCCEEDED(hr))
+        hr = device->CreatePixelShader(bloom_pre->GetBufferPointer(), bloom_pre->GetBufferSize(), nullptr,
+                                       &bloom_prefilter_ps_);
+    if (SUCCEEDED(hr))
+        hr = device->CreatePixelShader(bloom_down->GetBufferPointer(), bloom_down->GetBufferSize(), nullptr, &bloom_down_ps_);
+    if (SUCCEEDED(hr))
+        hr = device->CreatePixelShader(bloom_up->GetBufferPointer(), bloom_up->GetBufferSize(), nullptr, &bloom_up_ps_);
     if (FAILED(hr)) {
         report.error = hr_text(L"シェーダの作成に失敗", hr);
         return false;
@@ -344,6 +376,8 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
     hr = device->CreateBuffer(&cb, nullptr, &scene_cb_);
     cb.ByteWidth = sizeof(PostConstants);
     if (SUCCEEDED(hr)) hr = device->CreateBuffer(&cb, nullptr, &post_cb_);
+    cb.ByteWidth = sizeof(BloomConstants);
+    if (SUCCEEDED(hr)) hr = device->CreateBuffer(&cb, nullptr, &bloom_cb_);
 
     D3D11_RASTERIZER_DESC rs{};
     rs.FillMode = D3D11_FILL_SOLID;
@@ -398,6 +432,9 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
     sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
     sd.MaxLOD = D3D11_FLOAT32_MAX;
     if (SUCCEEDED(hr)) hr = device->CreateSamplerState(&sd, &env_sampler_);
+    // ブルーム: 線形補間・端で止める (core の sample_bilinear と同じ)
+    sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    if (SUCCEEDED(hr)) hr = device->CreateSamplerState(&sd, &linear_clamp_);
 
     D3D11_QUERY_DESC q{};
     q.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
@@ -568,6 +605,118 @@ bool Renderer::ensure_environment(const EnvMips& env, RenderReport& report) {
     return true;
 }
 
+bool Renderer::ensure_bloom(int levels, RenderReport& report) {
+    const auto matches = [&](const std::vector<BloomLevel>& v, int count) {
+        if (static_cast<int>(v.size()) != count) return false;
+        for (int i = 0; i < count; ++i) {
+            if (v[static_cast<size_t>(i)].width != static_cast<UINT>(bloom_level_size(static_cast<int>(width_), i)) ||
+                v[static_cast<size_t>(i)].height != static_cast<UINT>(bloom_level_size(static_cast<int>(height_), i)))
+                return false;
+        }
+        return true;
+    };
+    if (matches(bloom_down_, levels) && matches(bloom_up_, levels - 1)) return true;
+    bloom_down_.clear();
+    bloom_up_.clear();
+    const auto make = [&](std::vector<BloomLevel>& v, int count) {
+        for (int i = 0; i < count; ++i) {
+            BloomLevel lv;
+            lv.width = static_cast<UINT>(bloom_level_size(static_cast<int>(width_), i));
+            lv.height = static_cast<UINT>(bloom_level_size(static_cast<int>(height_), i));
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = lv.width;
+            td.Height = lv.height;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = kColorFormat;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            HRESULT hr = device_->CreateTexture2D(&td, nullptr, &lv.tex);
+            if (SUCCEEDED(hr)) hr = device_->CreateRenderTargetView(lv.tex.Get(), nullptr, &lv.rtv);
+            if (SUCCEEDED(hr)) hr = device_->CreateShaderResourceView(lv.tex.Get(), nullptr, &lv.srv);
+            if (FAILED(hr)) {
+                report.error = hr_text(L"ブルーム用テクスチャの作成に失敗", hr);
+                return false;
+            }
+            v.push_back(std::move(lv));
+        }
+        return true;
+    };
+    if (!make(bloom_down_, levels) || !make(bloom_up_, levels - 1)) {
+        bloom_down_.clear();
+        bloom_up_.clear();
+        return false;
+    }
+    report.resources_recreated = true;
+    return true;
+}
+
+// ブルーム (core の compute_bloom と同じ手順)。にじみ (1/2 の大きさ) の SRV を返す。失敗・なしなら null
+ID3D11ShaderResourceView* Renderer::run_bloom(ID3D11DeviceContext* ctx, const FrameParams& params, RenderReport& report) {
+    if (!(params.bloom.intensity > 0.0f)) return nullptr;
+    const int levels = bloom_level_count(static_cast<int>(width_), static_cast<int>(height_), params.bloom.max_levels);
+    if (!ensure_bloom(levels, report)) return nullptr;
+
+    ctx->OMSetDepthStencilState(ds_off_.Get(), 0);
+    ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+    ctx->RSSetState(rs_post_.Get());
+    ctx->IASetInputLayout(nullptr);
+    ID3D11Buffer* no_vb = nullptr;
+    const UINT zero = 0;
+    ctx->IASetVertexBuffers(0, 1, &no_vb, &zero, &zero);
+    ctx->VSSetShader(bloom_vs_.Get(), nullptr, 0);
+    ID3D11Buffer* cb = bloom_cb_.Get();
+    ctx->PSSetConstantBuffers(0, 1, &cb);
+    ID3D11SamplerState* smp = linear_clamp_.Get();
+    ctx->PSSetSamplers(0, 1, &smp);
+
+    // 1 パス: src (と base) を読んで dst へ書く
+    const auto pass = [&](ID3D11PixelShader* ps, ID3D11ShaderResourceView* src, UINT sw, UINT sh,
+                          ID3D11ShaderResourceView* base, const BloomLevel& dst) {
+        ID3D11ShaderResourceView* none[2] = {nullptr, nullptr};
+        ctx->PSSetShaderResources(0, 2, none);  // 前のパスの出力を読み取りから外してから書き込み先にする
+        ID3D11RenderTargetView* rtv = dst.rtv.Get();
+        ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(dst.width), static_cast<float>(dst.height), 0.0f, 1.0f};
+        ctx->RSSetViewports(1, &vp);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(ctx->Map(bloom_cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            const BloomConstants bc{{static_cast<float>(sw), static_cast<float>(sh)},
+                                    {static_cast<float>(dst.width), static_cast<float>(dst.height)},
+                                    params.bloom.threshold,
+                                    params.bloom.knee,
+                                    std::clamp(params.bloom.scatter, 0.0f, 1.0f),
+                                    0.0f};
+            std::memcpy(mapped.pData, &bc, sizeof(bc));
+            ctx->Unmap(bloom_cb_.Get(), 0);
+        }
+        ID3D11ShaderResourceView* srvs[2] = {src, base};
+        ctx->PSSetShaderResources(0, 2, srvs);
+        ctx->PSSetShader(ps, nullptr, 0);
+        ctx->Draw(3, 0);
+    };
+
+    pass(bloom_prefilter_ps_.Get(), resolved_srv_.Get(), width_, height_, nullptr, bloom_down_[0]);
+    for (int i = 1; i < levels; ++i) {
+        const BloomLevel& prev = bloom_down_[static_cast<size_t>(i - 1)];
+        pass(bloom_down_ps_.Get(), prev.srv.Get(), prev.width, prev.height, nullptr, bloom_down_[static_cast<size_t>(i)]);
+    }
+    // 拡大: up[i] = lerp(down[i], 拡大 (up[i+1]), scatter)。一番小さい段は down をそのまま使う
+    const BloomLevel* lower = &bloom_down_[static_cast<size_t>(levels - 1)];
+    for (int i = levels - 2; i >= 0; --i) {
+        const BloomLevel& dst = bloom_up_[static_cast<size_t>(i)];
+        pass(bloom_up_ps_.Get(), lower->srv.Get(), lower->width, lower->height, bloom_down_[static_cast<size_t>(i)].srv.Get(),
+             dst);
+        lower = &dst;
+    }
+    ID3D11ShaderResourceView* none[2] = {nullptr, nullptr};
+    ctx->PSSetShaderResources(0, 2, none);
+    ID3D11RenderTargetView* no_rtv = nullptr;
+    ctx->OMSetRenderTargets(1, &no_rtv, nullptr);
+    return lower->srv.Get();
+}
+
 std::size_t Renderer::draw_translucent(ID3D11DeviceContext* ctx, const DrawItem& item, UINT vertex_count,
                                        const FrameParams& params) {
     // 奥から順に並べる (視点からの距離 = クリップ座標の w)
@@ -692,6 +841,11 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
     // 2. MSAA を解決
     if (msaa_ > 1) ctx->ResolveSubresource(resolved_.Get(), 0, color_ms_.Get(), 0, kColorFormat);
 
+    // 2.5 ブルーム (HDR のまま)
+    ID3D11RenderTargetView* no_scene_rtv = nullptr;
+    ctx->OMSetRenderTargets(1, &no_scene_rtv, nullptr);
+    ID3D11ShaderResourceView* bloom_srv = run_bloom(ctx, params, report);
+
     // 3. トーンマップして object 画像へ書き込む (乗算済みα)
     ID3D11RenderTargetView* out_rtv = target_rtv.Get();
     ctx->OMSetRenderTargets(1, &out_rtv, nullptr);
@@ -703,21 +857,30 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
     ctx->IASetVertexBuffers(0, 1, &no_vb, &zero, &zero);
     ctx->VSSetShader(post_vs_.Get(), nullptr, 0);
     ctx->PSSetShader(post_ps_.Get(), nullptr, 0);
+    const D3D11_VIEWPORT post_vp{0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f};
+    ctx->RSSetViewports(1, &post_vp);
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (SUCCEEDED(ctx->Map(post_cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-        const PostConstants pc{params.tonemap ? 1u : 0u, params.output_gamma, {0.0f, 0.0f}};
+        const PostConstants pc{params.tonemap ? 1u : 0u,
+                               params.output_gamma,
+                               bloom_srv ? params.bloom.intensity : 0.0f,
+                               0.0f,
+                               {static_cast<float>(width_), static_cast<float>(height_)},
+                               {0.0f, 0.0f}};
         std::memcpy(mapped.pData, &pc, sizeof(pc));
         ctx->Unmap(post_cb_.Get(), 0);
     }
     cb = post_cb_.Get();
     ctx->PSSetConstantBuffers(0, 1, &cb);
-    ID3D11ShaderResourceView* srv = resolved_srv_.Get();
-    ctx->PSSetShaderResources(0, 1, &srv);
+    ID3D11ShaderResourceView* srvs[2] = {resolved_srv_.Get(), bloom_srv};
+    ctx->PSSetShaderResources(0, 2, srvs);
+    ID3D11SamplerState* post_smp = linear_clamp_.Get();
+    ctx->PSSetSamplers(0, 1, &post_smp);
     ctx->Draw(3, 0);
 
     // 自前のリソースを外しておく (本体の画像を参照し続けないため)
-    ID3D11ShaderResourceView* no_srv = nullptr;
-    ctx->PSSetShaderResources(0, 1, &no_srv);
+    ID3D11ShaderResourceView* no_srv[2] = {nullptr, nullptr};
+    ctx->PSSetShaderResources(0, 2, no_srv);
     ID3D11RenderTargetView* no_rtv = nullptr;
     ctx->OMSetRenderTargets(1, &no_rtv, nullptr);
 

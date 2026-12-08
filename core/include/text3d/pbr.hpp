@@ -17,6 +17,7 @@ struct PbrMaterial {
     Vec3 base_color{1.0f, 1.0f, 1.0f};  // 金属では反射の色、非金属では拡散色 (リニア)
     float metallic = 1.0f;              // 0 = 非金属 (プラスチックなど), 1 = 金属
     float roughness = 0.25f;            // 0 = 鏡, 1 = つや消し
+    Vec3 emission{0.0f, 0.0f, 0.0f};    // 自分で光る明るさ (リニア HDR)。ネオンの縁など。ブルームでにじむ
 };
 
 // 正面から見たときの反射率 F0。非金属は 4%、金属は base_color

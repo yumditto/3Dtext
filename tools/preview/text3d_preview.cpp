@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "text3d/bloom.hpp"
 #include "text3d/camera.hpp"
 #include "text3d/environment.hpp"
 #include "text3d/layout.hpp"
@@ -145,11 +146,12 @@ struct Options {
     int width = 960, height = 540, ss = 3;
     float env_rotation = 0.0f, env_intensity = 1.0f, key_light = 1.0f, exposure = 1.0f;
     std::string background = "studio";  // studio / black / none
-    // 縁取り: --border 太さ,奥ずらし,質感[,色 RRGGBB[,ベベル幅[,厚み]]] を内側から順に (最大4本)
+    // 縁取り: --border 太さ,奥ずらし,質感[,色 RRGGBB[,ベベル幅[,厚み[,発光]]]] を内側から順に (最大4本)
     struct Border {
         BorderLayerParams params;
         std::string material = "black";
         Vec3 tint{1, 1, 1};
+        float emission = 0.0f;  // 発光の強さ (色 × この値が HDR の明るさ)
     };
     std::vector<Border> borders;
     std::string border_join = "round";
@@ -160,6 +162,7 @@ struct Options {
     float anim_from[7] = {0, 0, -300, 0, 90, 0, 0};  // x,y,z,rx,ry,rz,拡大率(0〜)
     float anim_opacity = 1.0f;                       // 動き始めの不透明度 (0〜1)
     float anim_pivot[3] = {0, 0, 0};                 // 回転・拡大の中心のずれ
+    BloomParams bloom;  // --bloom 強さ[,しきい値[,広がり 0〜1]]
     std::string out = "preview.ppm";
 };
 
@@ -213,6 +216,7 @@ Options::Border parse_border(const std::string& arg) {
         if (w > 0.0f) b.params.bevel = {BevelSides::Front, BevelProfile::Round, w, w, 4};
     }
     if (f.size() > 5) b.params.thickness = static_cast<float>(std::atof(f[5].c_str()));
+    if (f.size() > 6) b.emission = static_cast<float>(std::atof(f[6].c_str()));
     return b;
 }
 
@@ -266,6 +270,20 @@ bool parse(int argc, char** argv, Options& o) {
             }
         }
         else if (k == "--anim-opacity") o.anim_opacity = f();
+        else if (k == "--bloom") {
+            std::string v = next();
+            float vals[3] = {o.bloom.intensity, o.bloom.threshold, o.bloom.scatter};
+            size_t start = 0;
+            for (int n = 0; n < 3; ++n) {
+                const size_t comma = v.find(',', start);
+                vals[n] = static_cast<float>(std::atof(v.substr(start, comma - start).c_str()));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+            o.bloom.intensity = vals[0];
+            o.bloom.threshold = vals[1];
+            o.bloom.scatter = vals[2];
+        }
         else if (k == "--anim-pivot") {
             std::string v = next();
             size_t start = 0;
@@ -375,7 +393,9 @@ int main(int argc, char** argv) {
     fm.side = material_arg(o.side, o.roughness_scale);
     fm.back = fm.side;
     for (size_t i = 0; i < o.borders.size() && i < mm.borders.size(); ++i) {
-        mm.borders[i] = uniform_face_materials(tinted(material_arg(o.borders[i].material, o.roughness_scale), o.borders[i].tint));
+        PbrMaterial bm = tinted(material_arg(o.borders[i].material, o.roughness_scale), o.borders[i].tint);
+        bm.emission = o.borders[i].tint * o.borders[i].emission;
+        mm.borders[i] = uniform_face_materials(bm);
     }
     LightingParams lp;
     lp.env_rotation_deg = o.env_rotation;
@@ -470,6 +490,16 @@ int main(int argc, char** argv) {
         (void)w;
         raster(g->first, g->first + g->count, 1, g->opacity);
         raster(g->first, g->first + g->count, 2, g->opacity);
+    }
+    // ブルーム (GPU と同じく、トーンマップの前の HDR・乗算済みαで)
+    if (o.bloom.intensity > 0.0f) {
+        HdrImage hdr(W, H);
+        for (size_t i = 0; i < fb.size(); ++i) hdr.pixels[i] = {fb[i].color.x, fb[i].color.y, fb[i].color.z, fb[i].alpha};
+        apply_bloom(hdr, o.bloom);
+        for (size_t i = 0; i < fb.size(); ++i) {
+            fb[i].color = {hdr.pixels[i].x, hdr.pixels[i].y, hdr.pixels[i].z};
+            fb[i].alpha = hdr.pixels[i].w;
+        }
     }
     const auto t_raster = std::chrono::steady_clock::now();
 

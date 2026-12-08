@@ -4,7 +4,7 @@
 # シェーダ (.hlsl) は実行時に D3DCompile でコンパイルする (検証段階)。
 # ソースを C++ の文字列として埋め込むヘッダを構成時に作る (.hlsl を変えたら再構成される)。
 # 文法は CI の Windows ジョブで fxc にかけて確かめる (.github/workflows/ci.yml)
-set(_shaders scene post)
+set(_shaders scene post bloom)
 set(_shader_header ${CMAKE_CURRENT_BINARY_DIR}/generated/bspike_shaders.hpp)
 set(_content "#pragma once\n// 自動生成 (plugin/bcommon/CMakeLists.txt)。編集しないこと\nnamespace text3d::win::shaders {\n")
 foreach(_name IN LISTS _shaders)
