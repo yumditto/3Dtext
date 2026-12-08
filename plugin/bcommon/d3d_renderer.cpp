@@ -94,11 +94,16 @@ struct SceneConstants {
     float iri_scale;
     std::uint32_t iri_mask;
     float iri_pad[3];
+    float glow_color[3];  // 文字本体の発光 (core/include/text3d/text_glow.hpp)。点滅は掛けてある
+    float glow_strength;
+    std::uint32_t glow_mask;
+    std::uint32_t glow_mode;  // 0 指定の色 / 1 面の色
+    float glow_pad[2];
 };
 static_assert(kMeshMaterialSlots == 20, "scene.hlsl の materials[] の数と合わせる");
 static_assert(kMaxSurfacePatterns == 2, "scene.hlsl の patterns[] の数と合わせる");
 static_assert(kMaxGradientStops == 8, "scene.hlsl の grad_stops[] の数と合わせる");
-static_assert(sizeof(SceneConstants) == 176 + 48 * kMeshMaterialSlots + 48 + 48 + 32 * kMaxSurfacePatterns + 16 * kMaxGradientStops + 48 + 32);
+static_assert(sizeof(SceneConstants) == 176 + 48 * kMeshMaterialSlots + 48 + 48 + 32 * kMaxSurfacePatterns + 16 * kMaxGradientStops + 48 + 32 + 32);
 
 GpuMaterial to_gpu(const PbrMaterial& m) {
     return {{m.base_color.x, m.base_color.y, m.base_color.z}, m.metallic, m.roughness,
@@ -1087,6 +1092,13 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
             c.iri_variation = std::isfinite(ip.variation) ? std::clamp(ip.variation, 0.0f, 1.0f) : 0.0f;
             c.iri_scale = std::isfinite(ip.scale) ? std::max(ip.scale, 1.0f) : 60.0f;
             c.iri_mask = ip.slot_mask;
+            const TextGlowParams& gp = params.text_glow;
+            c.glow_strength = std::isfinite(gp.strength) ? std::clamp(gp.strength, 0.0f, 100.0f) : 0.0f;
+            c.glow_color[0] = gp.color.x;
+            c.glow_color[1] = gp.color.y;
+            c.glow_color[2] = gp.color.z;
+            c.glow_mask = gp.slot_mask;
+            c.glow_mode = gp.mode == TextGlowColor::Surface ? 1u : 0u;
         }
         std::memcpy(mapped.pData, &c, sizeof(c));
         ctx->Unmap(scene_cb_.Get(), 0);

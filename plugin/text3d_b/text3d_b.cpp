@@ -46,6 +46,7 @@
 #include "text3d/iridescence.hpp"
 #include "text3d/surface_pattern.hpp"
 #include "text3d/text_animator.hpp"
+#include "text3d/text_glow.hpp"
 
 namespace {
 
@@ -133,6 +134,7 @@ struct RenderedObject {
     SurfacePatterns patterns{};  // 傷や模様
     ColorGradient gradient;      // 多色グラデーション
     IridescenceParams iridescence;  // 虹色の映り込み
+    TextGlowParams text_glow;       // 文字本体の発光 (点滅を掛けた後の強さ)
     bool culling = true;
     int out_width = 1920, out_height = 1080;
 };
@@ -563,6 +565,22 @@ auto iri_variation_item = FILTER_ITEM_TRACK(L"虹色::厚さのむら(%)", 50.0,
 auto iri_scale_item = FILTER_ITEM_TRACK(L"虹色::むらの大きさ(px)", 60.0, 1.0, 2000.0, 0.1);
 auto iri_target_item = FILTER_ITEM_SELECT(L"虹色::当てる所", 0, iridescence_target_list);
 
+// 文字本体の発光: 面が自分で光る (ネオン管・電飾の文字)。100% を超えるとブルームでにじみ、グリントの星も出る
+FILTER_ITEM_SELECT::ITEM glow_mode_list[] = {
+    {L"指定の色", static_cast<int>(TextGlowColor::Fixed)},
+    {L"面の色 (質感・グラデーション)", static_cast<int>(TextGlowColor::Surface)},
+    {nullptr, 0},
+};
+auto group_text_glow = FILTER_ITEM_GROUP(L"文字の発光", false);
+auto glow_strength_item = FILTER_ITEM_TRACK(L"発光::強さ(%)", 0.0, 0.0, 2000.0, 0.1, L"なし");
+auto glow_mode_item = FILTER_ITEM_SELECT(L"発光::色の取り方", static_cast<int>(TextGlowColor::Fixed), glow_mode_list);
+auto glow_color_item = FILTER_ITEM_COLOR(L"発光::色", 0xffa040);
+auto glow_target_item = FILTER_ITEM_SELECT(L"発光::当てる所", 0, iridescence_target_list);
+auto glow_pulse_speed_item = FILTER_ITEM_TRACK(L"発光::点滅の速さ(回/秒)", 0.0, 0.0, 30.0, 0.01, L"点滅しない");
+auto glow_pulse_depth_item = FILTER_ITEM_TRACK(L"発光::点滅の深さ(%)", 60.0, 0.0, 100.0, 0.1);
+auto glow_color_hide = FILTER_ITEM_HIDE_RULE(L"発光::色", L"発光::色の取り方", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL,
+                                             static_cast<int>(TextGlowColor::Surface));
+
 // 文字アニメ (文字ごとの登場・退場)。OFF のときは中の項目を隠す
 FILTER_ITEM_SELECT::ITEM anim_unit_list[] = {
     {L"文字", static_cast<int>(AnimUnit::Characters)},
@@ -672,6 +690,8 @@ void* items[] = {
     &pattern_items[1].group, &pattern_items[1].type, &pattern_items[1].target, &pattern_items[1].strength,
     &pattern_items[1].scale, &pattern_items[1].angle, &pattern_items[1].color,
     &group_iridescence, &iri_strength_item, &iri_thickness_item, &iri_variation_item, &iri_scale_item, &iri_target_item,
+    &group_text_glow, &glow_strength_item, &glow_mode_item, &glow_color_item, &glow_target_item, &glow_pulse_speed_item,
+    &glow_pulse_depth_item,
     &group_anim, &anim_enable_item, &anim_duration_item, &anim_start_item, &anim_unit_item,
     &anim_order_item, &anim_overlap_item, &anim_easing_item, &anim_curve_item, &anim_seed_item, &anim_x_item, &anim_y_item, &anim_z_item,
     &anim_rx_item, &anim_ry_item, &anim_rz_item, &anim_scale_item, &anim_opacity_item,
@@ -690,7 +710,7 @@ void* items[] = {
     &anim_hide_rules[5], &anim_hide_rules[6], &anim_hide_rules[7], &anim_hide_rules[8], &anim_hide_rules[9],
     &anim_hide_rules[10], &anim_hide_rules[11], &anim_hide_rules[12], &anim_hide_rules[13], &anim_hide_rules[14],
     &anim_hide_rules[15], &anim_hide_rules[16], &anim_hide_rules[17], &anim_hide_rules[18],
-    &scan_count_hide, &env_file_hide,
+    &scan_count_hide, &env_file_hide, &glow_color_hide,
     &gradient_hide_rules[0], &gradient_hide_rules[1], &gradient_hide_rules[2], &gradient_hide_rules[3],
     &pattern_items[0].hide_items[0], &pattern_items[0].hide_items[1], &pattern_items[0].hide_items[2],
     &pattern_items[0].hide_items[3], &pattern_items[0].hide_items[4],
@@ -876,6 +896,7 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
     p.patterns = r.patterns;
     p.gradient = r.gradient;
     p.iridescence = r.iridescence;
+    p.text_glow = r.text_glow;
     if (r.source && r.source->mesh) {
         const Bounds& lb = r.source->mesh->letters_bounds;
         p.gradient_lo = {lb.min.x, lb.min.y};
@@ -1066,6 +1087,17 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
             const int t = std::clamp(iri_target_item.value, 0, static_cast<int>(PatternTarget::Count));
             r.iridescence.slot_mask = t == 0 ? 0x3u : pattern_slot_mask(static_cast<PatternTarget>(t - 1));
         }
+        {
+            TextGlowParams& g = r.text_glow;
+            g.mode = glow_mode_item.value == static_cast<int>(TextGlowColor::Surface) ? TextGlowColor::Surface : TextGlowColor::Fixed;
+            g.color = win::color_item_to_linear(glow_color_item);
+            const int t = std::clamp(glow_target_item.value, 0, static_cast<int>(PatternTarget::Count));
+            g.slot_mask = t == 0 ? 0x3u : pattern_slot_mask(static_cast<PatternTarget>(t - 1));
+            g.pulse_speed = static_cast<float>(glow_pulse_speed_item.value);
+            g.pulse_depth = static_cast<float>(glow_pulse_depth_item.value / 100.0);
+            g.strength = static_cast<float>(std::max(0.0, glow_strength_item.value) / 100.0) *
+                         text_glow_pulse(g, video->object->time);
+        }
         r.culling = culling_item.value;
         const int ow = static_cast<int>(std::lround(out_width_item.value));
         const int oh = static_cast<int>(std::lround(out_height_item.value));
@@ -1116,7 +1148,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.14.0 (environment)",
+    L"text3d_b v0.15.0 (text glow)",
     items,
     func_proc_video,
     nullptr,
@@ -1591,7 +1623,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.14.0 (environment)",
+    L"text3d_b v0.15.0 (text glow)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

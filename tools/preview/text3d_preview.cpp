@@ -35,6 +35,7 @@
 #include "text3d/shine.hpp"
 #include "text3d/surface_pattern.hpp"
 #include "text3d/text_animator.hpp"
+#include "text3d/text_glow.hpp"
 #include "text3d/text_mesh.hpp"
 
 using namespace text3d;
@@ -186,6 +187,8 @@ struct Options {
     ColorGradient gradient;
     // 虹色の映り込み: --iridescence 強さ(0〜1)[,厚さnm[,むら(0〜1)[,むらの大きさpx[,当てる所]]]]
     IridescenceParams iridescence;
+    // 文字本体の発光: --glow 強さ(1 = 100%)[,色 RRGGBB|surface[,当てる所 face|front|bevel|side|text|b1..b4|borders|all]]
+    TextGlowParams glow;
     std::string out = "preview.ppm";
 };
 
@@ -340,6 +343,37 @@ bool parse(int argc, char** argv, Options& o) {
             if (fs.size() > 4 && !fs[4].empty()) o.scan.inward = fs[4] != "out";
             if (fs.size() > 5 && !fs[5].empty()) o.scan.color = hex_to_linear(fs[5]);
             o.scan.slot_mask = bevel_scan_slot_mask(fs.size() > 6 && fs[6] == "1");
+        }
+        else if (k == "--glow") {
+            std::string v = next();
+            std::vector<std::string> fs;
+            size_t start = 0;
+            while (true) {
+                const size_t comma = v.find(',', start);
+                fs.push_back(v.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+            o.glow.strength = static_cast<float>(std::atof(fs[0].c_str()));
+            if (fs.size() > 1 && !fs[1].empty()) {
+                if (fs[1] == "surface") {
+                    o.glow.mode = TextGlowColor::Surface;
+                } else {
+                    o.glow.color = hex_to_linear(fs[1]);
+                }
+            }
+            if (fs.size() > 2) {
+                static const std::pair<const char*, PatternTarget> kTargets[] = {
+                    {"front", PatternTarget::TextFront}, {"bevel", PatternTarget::TextBevel}, {"side", PatternTarget::TextSide},
+                    {"text", PatternTarget::TextAll},    {"b1", PatternTarget::Border1},      {"b2", PatternTarget::Border2},
+                    {"b3", PatternTarget::Border3},      {"b4", PatternTarget::Border4},      {"borders", PatternTarget::BordersAll},
+                    {"all", PatternTarget::Everything},
+                };
+                if (fs[2] == "face") o.glow.slot_mask = 0x3u;
+                for (const auto& [name, target] : kTargets) {
+                    if (fs[2] == name) o.glow.slot_mask = pattern_slot_mask(target);
+                }
+            }
         }
         else if (k == "--iridescence") {
             std::string v = next();
@@ -767,6 +801,7 @@ int main(int argc, char** argv) {
                         apply_surface_patterns(o.patterns, slot, op, on, mat);
                         n = rot * on;
                     }
+                    apply_text_glow(o.glow, slot, mat);  // 文字本体の発光 (グラデーション・模様の後の色)
                     Vec3 col = shade_surface(mat, n, cam.eye - wpos, env, lp);
                     Vec3 nn = normalize(n);
                     const Vec3 vv = normalize(cam.eye - wpos);

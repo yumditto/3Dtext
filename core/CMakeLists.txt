@@ -26,6 +26,7 @@ add_library(text3d_core STATIC
   src/iridescence.cpp
   src/tessellate.cpp
   src/text_animator.cpp
+  src/text_glow.cpp
   src/text_mesh.cpp
 )
 add_library(text3d::core ALIAS text3d_core)

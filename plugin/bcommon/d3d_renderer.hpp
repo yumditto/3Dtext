@@ -25,6 +25,7 @@
 #include "text3d/surface_pattern.hpp"
 #include "text3d/gradient.hpp"
 #include "text3d/iridescence.hpp"
+#include "text3d/text_glow.hpp"
 #include "text3d/text_animator.hpp"
 
 namespace text3d::win {
@@ -93,6 +94,7 @@ struct FrameParams {
     ColorGradient gradient;      // 多色グラデーション (core/include/text3d/gradient.hpp)。enabled false ならなし
     Vec2 gradient_lo, gradient_hi;  // 「文字列全体」の範囲 (TextMesh::letters_bounds の xy)
     IridescenceParams iridescence;  // 虹色の映り込み (core/include/text3d/iridescence.hpp)。strength 0 ならなし
+    TextGlowParams text_glow;       // 文字本体の発光。strength 0 ならなし。点滅 (text_glow_pulse) は掛けてから渡す
     StateGuard guard = StateGuard::Swap;
     bool measure_gpu = false;  // GPU の完了を待って時間を測る (重くなる)
 };
