@@ -394,3 +394,24 @@ TEST_CASE("extrude + ベベル: 凹んだ角・鋭い角・直線上に点が並
     check_solid(extrude(shape_of({star}), bevel_params(10, BevelSides::Front, BevelProfile::Flat, 3, 3, 1)));
     check_solid(extrude(shape_of({star}), bevel_params(10, BevelSides::Both, BevelProfile::Round, 3, 3, 4)));
 }
+
+TEST_CASE("ベベルの精度: 自動の段数と曲線の細かさ") {
+    // 丸み: 標準 4 段、高 10 段、最高 15 段 (十分に太いベベル)
+    CHECK(auto_bevel_segments(BevelProfile::Round, 20, 20, BevelQuality::Standard, 4) == 4);
+    CHECK(auto_bevel_segments(BevelProfile::Round, 20, 20, BevelQuality::High, 4) == 10);
+    CHECK(auto_bevel_segments(BevelProfile::Round, 20, 20, BevelQuality::Highest, 4) == 15);
+    // S字・玉縁は曲がりが 2 回分
+    CHECK(auto_bevel_segments(BevelProfile::Ogee, 20, 20, BevelQuality::High, 4) == 20);
+    // 平らは 1 段、角のある形は指定のまま
+    CHECK(auto_bevel_segments(BevelProfile::Flat, 20, 20, BevelQuality::Highest, 4) == 1);
+    CHECK(auto_bevel_segments(BevelProfile::Step, 20, 20, BevelQuality::Highest, 3) == 3);
+    // 細いベベルは 1 段が kMinAutoSegmentLength より短くならない (ただし丸みは 2 段まで、S字は 4 段までは残す)
+    CHECK(auto_bevel_segments(BevelProfile::Round, 1, 1, BevelQuality::Highest, 4) == 3);
+    CHECK(auto_bevel_segments(BevelProfile::Round, 0.2f, 0.2f, BevelQuality::Highest, 4) == 2);
+    CHECK(auto_bevel_segments(BevelProfile::Bead, 0.2f, 0.2f, BevelQuality::Highest, 4) == 4);
+    CHECK(auto_bevel_segments(BevelProfile::Round, 1e9f, 1e9f, BevelQuality::Highest, 4) <= kMaxBevelSegments);
+    // 曲線の許容誤差は精度が上がるほど小さい
+    CHECK(bevel_quality_curve_tolerance(BevelQuality::Standard) == doctest::Approx(0.25f));
+    CHECK(bevel_quality_curve_tolerance(BevelQuality::High) < bevel_quality_curve_tolerance(BevelQuality::Standard));
+    CHECK(bevel_quality_curve_tolerance(BevelQuality::Highest) < bevel_quality_curve_tolerance(BevelQuality::High));
+}

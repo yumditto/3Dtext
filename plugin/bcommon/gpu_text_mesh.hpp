@@ -34,6 +34,7 @@ struct GpuTextParams {
     Align align = Align::Center;
     std::vector<BorderLayerParams> borders;  // 縁取り (内側から順)
     bool borders_per_glyph = false;          // 縁取りを文字ごとに作る (文字アニメ用)
+    float curve_tolerance = 0.25f;           // 文字の曲線を折れ線にするときの最大のずれ (px)
 
     // 形が変わったかどうかの比較用
     std::wstring key() const;

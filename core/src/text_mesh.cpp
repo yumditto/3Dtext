@@ -1,6 +1,7 @@
 #include "text3d/text_mesh.hpp"
 
 #include <algorithm>
+#include <array>
 #include <unordered_map>
 
 #include "text3d/tessellate.hpp"
@@ -98,7 +99,67 @@ TextMesh build_text_mesh(std::u32string_view text, GlyphSource& source, const Te
             mesh.borders.push_back(std::move(layer.mesh));
         }
     }
+    stamp_rest_positions(mesh);
     return mesh;
+}
+
+void stamp_rest_positions(TextMesh& mesh) {
+    // 文字ごとの外接矩形 (文字そのもの = layer 0 の頂点。文字ごとの縁取りは含めない)
+    bool any = false;
+    Vec3 all_lo{}, all_hi{};
+    std::vector<std::array<float, 4>> boxes(mesh.glyphs.size());
+    for (std::size_t i = 0; i < mesh.glyphs.size(); ++i) {
+        const ExtrudedGlyph& g = mesh.glyphs[i];
+        bool found = false;
+        std::array<float, 4> b{};
+        Vec3 zlo{}, zhi{};
+        for (const TriangleList* list : {&g.caps, &g.walls}) {
+            for (const MeshVertex& v : *list) {
+                if (v.face.layer != 0) continue;
+                if (!found) {
+                    b = {v.pos.x, v.pos.y, v.pos.x, v.pos.y};
+                    zlo = zhi = v.pos;
+                    found = true;
+                }
+                b[0] = std::min(b[0], v.pos.x);
+                b[1] = std::min(b[1], v.pos.y);
+                b[2] = std::max(b[2], v.pos.x);
+                b[3] = std::max(b[3], v.pos.y);
+                zlo.z = std::min(zlo.z, v.pos.z);
+                zhi.z = std::max(zhi.z, v.pos.z);
+            }
+        }
+        boxes[i] = b;
+        if (!found) continue;
+        if (!any) {
+            all_lo = {b[0], b[1], zlo.z};
+            all_hi = {b[2], b[3], zhi.z};
+            any = true;
+        } else {
+            all_lo = {std::min(all_lo.x, b[0]), std::min(all_lo.y, b[1]), std::min(all_lo.z, zlo.z)};
+            all_hi = {std::max(all_hi.x, b[2]), std::max(all_hi.y, b[3]), std::max(all_hi.z, zhi.z)};
+        }
+    }
+    mesh.letters_bounds = any ? Bounds{all_lo, all_hi} : Bounds{};
+    const std::array<float, 4> whole{all_lo.x, all_lo.y, all_hi.x, all_hi.y};
+    const auto stamp = [](TriangleList& list, const std::array<float, 4>& own, const std::array<float, 4>& border_box) {
+        for (MeshVertex& v : list) {
+            v.rest = v.pos;
+            const std::array<float, 4>& b = v.face.layer == 0 ? own : border_box;
+            v.glyph_lo_x = b[0];
+            v.glyph_lo_y = b[1];
+            v.glyph_hi_x = b[2];
+            v.glyph_hi_y = b[3];
+        }
+    };
+    for (std::size_t i = 0; i < mesh.glyphs.size(); ++i) {
+        stamp(mesh.glyphs[i].caps, boxes[i], whole);
+        stamp(mesh.glyphs[i].walls, boxes[i], whole);
+    }
+    for (ExtrudedGlyph& b : mesh.borders) {
+        stamp(b.caps, whole, whole);
+        stamp(b.walls, whole, whole);
+    }
 }
 
 }  // namespace text3d

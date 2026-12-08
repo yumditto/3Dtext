@@ -21,6 +21,8 @@ add_library(text3d_core STATIC
   src/shading.cpp
   src/shine.cpp
   src/spike_scene.cpp
+  src/surface_pattern.cpp
+  src/gradient.cpp
   src/tessellate.cpp
   src/text_animator.cpp
   src/text_mesh.cpp

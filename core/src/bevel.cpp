@@ -379,6 +379,35 @@ void set_arc(std::vector<BevelProfilePoint>& points) {
 
 }  // namespace
 
+float bevel_quality_curve_tolerance(BevelQuality quality) {
+    switch (quality) {
+        case BevelQuality::High:
+            return 0.1f;
+        case BevelQuality::Highest:
+            return 0.04f;
+        case BevelQuality::Standard:
+        case BevelQuality::Count:
+            break;
+    }
+    return 0.25f;
+}
+
+int auto_bevel_segments(BevelProfile profile, float width, float depth, BevelQuality quality, int fallback) {
+    if (profile == BevelProfile::Flat) return 1;
+    if (is_faceted(profile)) return std::clamp(fallback, 1, kMaxBevelSegments);
+    // 断面全体の曲がり (度)。丸み・くぼみは 90 度、S字・玉縁は曲がりが 2 回あるので 180 度として数える
+    const float turn = profile == BevelProfile::Ogee || profile == BevelProfile::Bead ? 180.0f : 90.0f;
+    const float step = quality == BevelQuality::Highest ? 6.0f : quality == BevelQuality::High ? 9.0f : 22.5f;
+    int n = static_cast<int>(std::ceil(turn / step - 1e-3f));
+    // 断面の長さ (1/4 円の弧の長さの近似) を 1 段の最小の長さで割った数まで
+    const float w = std::isfinite(width) ? std::max(width, 0.0f) : 0.0f;
+    const float d = std::isfinite(depth) ? std::max(depth, 0.0f) : 0.0f;
+    const float arc_len = (w + d) * 0.79f * (turn / 90.0f);
+    const int by_length = static_cast<int>(std::floor(arc_len / kMinAutoSegmentLength));
+    n = std::min(n, std::max(by_length, profile == BevelProfile::Ogee || profile == BevelProfile::Bead ? 4 : 2));
+    return std::clamp(n, 1, kMaxBevelSegments);
+}
+
 int bevel_profile_point_count(BevelProfile profile, int segments) {
     if (is_faceted(profile)) return static_cast<int>(faceted_corners(profile, segments).size() - 1) * 2;
     return std::clamp(segments, 1, kMaxBevelSegments) + 1;

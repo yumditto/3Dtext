@@ -41,6 +41,8 @@
 #include "text3d/alias.hpp"
 #include "text3d/bevel.hpp"
 #include "text3d/camera.hpp"
+#include "text3d/gradient.hpp"
+#include "text3d/surface_pattern.hpp"
 #include "text3d/text_animator.hpp"
 
 namespace {
@@ -125,6 +127,8 @@ struct RenderedObject {
     ShineParams shine;
     float shine_center = 0.0f;
     BevelScanParams bevel_scan;
+    SurfacePatterns patterns{};  // 傷や模様
+    ColorGradient gradient;      // 多色グラデーション
     bool culling = true;
     int out_width = 1920, out_height = 1080;
 };
@@ -279,13 +283,55 @@ auto bevel_profile_item = FILTER_ITEM_SELECT(L"ベベルの形", static_cast<int
 auto bevel_sides_item = FILTER_ITEM_SELECT(L"ベベルの向き", static_cast<int>(BevelSides::Front), bevel_sides_list);
 auto bevel_width_item = FILTER_ITEM_TRACK(L"ベベルの幅", 6.0, 0.0, 200.0, 0.1);
 auto bevel_depth_item = FILTER_ITEM_TRACK(L"ベベルの深さ", 6.0, 0.0, 1000.0, 0.1);
-auto bevel_segments_item = FILTER_ITEM_TRACK(L"ベベルの段数", 4.0, 1.0, static_cast<double>(kMaxBevelSegments), 1.0);
+// 段数 0 = 自動 (「ベベルの精度」と形・幅・深さから決める)。1 以上はその段数 (階段は段の数)
+auto bevel_segments_item = FILTER_ITEM_TRACK(L"ベベルの段数", 0.0, 0.0, static_cast<double>(kMaxBevelSegments), 1.0, L"自動");
+// ベベルの精度: 文字と縁取りのすべてのベベルの段数 (自動のとき) と、文字の曲線を折れ線にする細かさ
+FILTER_ITEM_SELECT::ITEM bevel_quality_list[] = {
+    {L"標準", static_cast<int>(BevelQuality::Standard)},
+    {L"高", static_cast<int>(BevelQuality::High)},
+    {L"最高", static_cast<int>(BevelQuality::Highest)},
+    {nullptr, 0},
+};
+auto bevel_quality_item = FILTER_ITEM_SELECT(L"ベベルの精度", static_cast<int>(BevelQuality::High), bevel_quality_list);
 
 auto group_material = FILTER_ITEM_GROUP(L"質感");
-auto front_material_item = FILTER_ITEM_SELECT(L"前面の質感", 0, win::kMaterialPresetItems);
-auto bevel_material_item = FILTER_ITEM_SELECT(L"ベベルの質感", 0, win::kMaterialPresetItems);
+// 前面とベベルは同じ質感 (12/08 ゆむさんの要望で統合)
+auto face_material_item = FILTER_ITEM_SELECT(L"前面・ベベルの質感", 0, win::kMaterialPresetItems);
 auto side_material_item = FILTER_ITEM_SELECT(L"側面の質感", 0, win::kMaterialPresetItems);
 auto roughness_item = FILTER_ITEM_TRACK(L"粗さの倍率(%)", 100.0, 0.0, 400.0, 1.0);
+
+// 多色グラデーション (前面・ベベル)。core/include/text3d/gradient.hpp
+auto gradient_enable_item = FILTER_ITEM_CHECK(L"グラデーション", false);
+// 色の数は 1〜8、位置つき (0〜100%)。既定は 上 白 → 中 黄 → 下 橙 (銀に掛けると金のグラデーション)
+FILTER_ITEM_COLOR_LIST<kMaxGradientStops> gradient_colors_item = [] {
+    FILTER_ITEM_COLOR_LIST<kMaxGradientStops> item(L"グラデーションの色", FILTER_ITEM_COLOR_LIST_FLAG::USE_POSITION,
+                                                   PIXEL_RGBA::FROM_CODE(0xfffff0), PIXEL_RGBA::FROM_CODE(0xffd040),
+                                                   PIXEL_RGBA::FROM_CODE(0xff7020));
+    item.value[0].position = 0;
+    item.value[1].position = 5000;
+    item.value[2].position = 10000;
+    return item;
+}();
+FILTER_ITEM_SELECT::ITEM gradient_blend_list[] = {
+    {L"質感の色に掛ける", static_cast<int>(GradientBlend::Multiply)},
+    {L"質感の色を置き換える", static_cast<int>(GradientBlend::Replace)},
+    {nullptr, 0},
+};
+FILTER_ITEM_SELECT::ITEM gradient_range_list[] = {
+    {L"文字列全体", static_cast<int>(GradientRange::Whole)},
+    {L"文字ごと", static_cast<int>(GradientRange::PerGlyph)},
+    {nullptr, 0},
+};
+auto gradient_blend_item = FILTER_ITEM_SELECT(L"グラデーションの塗り方", 0, gradient_blend_list);
+auto gradient_range_item = FILTER_ITEM_SELECT(L"グラデーションの範囲", 0, gradient_range_list);
+auto gradient_angle_item = FILTER_ITEM_TRACK(L"グラデーションの角度", 0.0, -360.0, 360.0, 0.01);
+// グラデーションを使わないときは設定を隠す
+FILTER_ITEM_HIDE_RULE gradient_hide_rules[] = {
+    FILTER_ITEM_HIDE_RULE(L"グラデーションの色", L"グラデーション", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0),
+    FILTER_ITEM_HIDE_RULE(L"グラデーションの塗り方", L"グラデーション", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0),
+    FILTER_ITEM_HIDE_RULE(L"グラデーションの範囲", L"グラデーション", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0),
+    FILTER_ITEM_HIDE_RULE(L"グラデーションの角度", L"グラデーション", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0),
+};
 
 // 縁取り: 「縁取りの数」で使う本数を選び、使わない縁取りのグループは隠す (FILTER_ITEM_HIDE_RULE)
 FILTER_ITEM_SELECT::ITEM border_count_list[] = {
@@ -421,6 +467,60 @@ auto scan_direction_item = FILTER_ITEM_SELECT(L"光走査::向き", 0, scan_dire
 auto scan_color_item = FILTER_ITEM_COLOR(L"光走査::色", 0xffffff);
 auto scan_target_item = FILTER_ITEM_SELECT(L"光走査::当てる所", 0, scan_target_list);
 
+// 傷や模様 (core/include/text3d/surface_pattern.hpp)。2 つまで重ねられる。
+//   凹凸 (ヘアライン・傷・梨地) は法線を傾けて質感の映り込みを乱す。柄 (縞・市松・水玉・六角) は質感の色を「色」に近づける
+FILTER_ITEM_SELECT::ITEM pattern_type_list[] = {
+    {L"なし", static_cast<int>(PatternType::None)},       {L"ヘアライン", static_cast<int>(PatternType::Hairline)},
+    {L"傷", static_cast<int>(PatternType::Scratch)},      {L"梨地", static_cast<int>(PatternType::Satin)},
+    {L"縞", static_cast<int>(PatternType::Stripe)},       {L"市松", static_cast<int>(PatternType::Checker)},
+    {L"水玉", static_cast<int>(PatternType::Dot)},        {L"六角", static_cast<int>(PatternType::Hex)},
+    {nullptr, 0},
+};
+static_assert(std::size(pattern_type_list) == kPatternTypeCount + 1, "PatternType と合わせる");
+FILTER_ITEM_SELECT::ITEM pattern_target_list[] = {
+    {L"文字の前面", static_cast<int>(PatternTarget::TextFront)},
+    {L"文字のベベル", static_cast<int>(PatternTarget::TextBevel)},
+    {L"文字の側面", static_cast<int>(PatternTarget::TextSide)},
+    {L"文字のすべての面", static_cast<int>(PatternTarget::TextAll)},
+    {L"縁取り1", static_cast<int>(PatternTarget::Border1)},
+    {L"縁取り2", static_cast<int>(PatternTarget::Border2)},
+    {L"縁取り3", static_cast<int>(PatternTarget::Border3)},
+    {L"縁取り4", static_cast<int>(PatternTarget::Border4)},
+    {L"すべての縁取り", static_cast<int>(PatternTarget::BordersAll)},
+    {L"文字と縁取りのすべて", static_cast<int>(PatternTarget::Everything)},
+    {nullptr, 0},
+};
+static_assert(std::size(pattern_target_list) == static_cast<std::size_t>(PatternTarget::Count) + 1, "PatternTarget と合わせる");
+struct PatternItems {
+    FILTER_ITEM_GROUP group;
+    FILTER_ITEM_SELECT type;
+    FILTER_ITEM_SELECT target;
+    FILTER_ITEM_TRACK strength;
+    FILTER_ITEM_TRACK scale;
+    FILTER_ITEM_TRACK angle;
+    FILTER_ITEM_COLOR color;
+    // 種類が「なし」なら残りを隠す。色は柄 (縞〜六角) のときだけ見せる
+    FILTER_ITEM_HIDE_RULE hide_items[5];
+};
+#define TEXT3D_PATTERN_ITEMS(N)                                                                                         \
+    PatternItems {                                                                                                      \
+        FILTER_ITEM_GROUP(L"模様" #N, false), FILTER_ITEM_SELECT(L"模様" #N L"::種類", 0, pattern_type_list),          \
+            FILTER_ITEM_SELECT(L"模様" #N L"::当てる所", 0, pattern_target_list),                                       \
+            FILTER_ITEM_TRACK(L"模様" #N L"::強さ(%)", 50.0, 0.0, 100.0, 0.1),                                          \
+            FILTER_ITEM_TRACK(L"模様" #N L"::大きさ(px)", 8.0, 0.1, 500.0, 0.1),                                        \
+            FILTER_ITEM_TRACK(L"模様" #N L"::角度", 0.0, -360.0, 360.0, 0.01),                                          \
+            FILTER_ITEM_COLOR(L"模様" #N L"::色", 0x202020), {                                                          \
+            FILTER_ITEM_HIDE_RULE(L"模様" #N L"::当てる所", L"模様" #N L"::種類", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0), \
+            FILTER_ITEM_HIDE_RULE(L"模様" #N L"::強さ(%)", L"模様" #N L"::種類", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0),  \
+            FILTER_ITEM_HIDE_RULE(L"模様" #N L"::大きさ(px)", L"模様" #N L"::種類", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0), \
+            FILTER_ITEM_HIDE_RULE(L"模様" #N L"::角度", L"模様" #N L"::種類", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0),    \
+            FILTER_ITEM_HIDE_RULE(L"模様" #N L"::色", L"模様" #N L"::種類", FILTER_ITEM_HIDE_RULE::OPERATOR::LESS,          \
+                                  static_cast<int>(PatternType::Stripe))                                                \
+        }                                                                                                               \
+    }
+PatternItems pattern_items[kMaxSurfacePatterns] = {TEXT3D_PATTERN_ITEMS(1), TEXT3D_PATTERN_ITEMS(2)};
+#undef TEXT3D_PATTERN_ITEMS
+
 // 文字アニメ (文字ごとの登場・退場)。OFF のときは中の項目を隠す
 FILTER_ITEM_SELECT::ITEM anim_unit_list[] = {
     {L"文字", static_cast<int>(AnimUnit::Characters)},
@@ -505,8 +605,9 @@ FILTER_ITEM_DATA<ViewData> view_item = {kItemView};
 void* items[] = {
     &text_item, &font_item, &size_item, &letter_spacing_item, &line_spacing_item, &align_item,
     &group_shape, &depth_item, &bevel_profile_item, &bevel_sides_item, &bevel_width_item, &bevel_depth_item,
-    &bevel_segments_item,
-    &group_material, &front_material_item, &bevel_material_item, &side_material_item, &roughness_item,
+    &bevel_segments_item, &bevel_quality_item,
+    &group_material, &face_material_item, &side_material_item, &roughness_item,
+    &gradient_enable_item, &gradient_colors_item, &gradient_blend_item, &gradient_range_item, &gradient_angle_item,
     &group_border, &border_count_item, &border_join_item,
     &border_items[0].group, &border_items[0].width, &border_items[0].step_back, &border_items[0].thickness,
     &border_items[0].bevel, &border_items[0].bevel_profile, &border_items[0].material, &border_items[0].color, &border_items[0].glow,
@@ -524,6 +625,10 @@ void* items[] = {
     &shine_angle_item, &shine_width_item, &shine_softness_item, &shine_color_item, &shine_target_item,
     &group_scan, &scan_strength_item, &scan_mode_item, &scan_position_item, &scan_duration_item, &scan_delay_item, &scan_interval_item,
     &scan_width_item, &scan_softness_item, &scan_count_item, &scan_direction_item, &scan_color_item, &scan_target_item,
+    &pattern_items[0].group, &pattern_items[0].type, &pattern_items[0].target, &pattern_items[0].strength,
+    &pattern_items[0].scale, &pattern_items[0].angle, &pattern_items[0].color,
+    &pattern_items[1].group, &pattern_items[1].type, &pattern_items[1].target, &pattern_items[1].strength,
+    &pattern_items[1].scale, &pattern_items[1].angle, &pattern_items[1].color,
     &group_anim, &anim_enable_item, &anim_duration_item, &anim_start_item, &anim_unit_item,
     &anim_order_item, &anim_overlap_item, &anim_easing_item, &anim_curve_item, &anim_seed_item, &anim_x_item, &anim_y_item, &anim_z_item,
     &anim_rx_item, &anim_ry_item, &anim_rz_item, &anim_scale_item, &anim_opacity_item,
@@ -543,6 +648,11 @@ void* items[] = {
     &anim_hide_rules[10], &anim_hide_rules[11], &anim_hide_rules[12], &anim_hide_rules[13], &anim_hide_rules[14],
     &anim_hide_rules[15], &anim_hide_rules[16], &anim_hide_rules[17], &anim_hide_rules[18],
     &scan_count_hide,
+    &gradient_hide_rules[0], &gradient_hide_rules[1], &gradient_hide_rules[2], &gradient_hide_rules[3],
+    &pattern_items[0].hide_items[0], &pattern_items[0].hide_items[1], &pattern_items[0].hide_items[2],
+    &pattern_items[0].hide_items[3], &pattern_items[0].hide_items[4],
+    &pattern_items[1].hide_items[0], &pattern_items[1].hide_items[1], &pattern_items[1].hide_items[2],
+    &pattern_items[1].hide_items[3], &pattern_items[1].hide_items[4],
     nullptr,
 };
 
@@ -585,8 +695,8 @@ int border_count() { return std::clamp(border_count_item.value, 0, kMaxBorderLay
 
 MeshMaterials materials_from_items() {
     MeshMaterials m;
-    m.text.front = win::material_from_item(front_material_item.value, roughness_item.value);
-    m.text.bevel = win::material_from_item(bevel_material_item.value, roughness_item.value);
+    m.text.front = win::material_from_item(face_material_item.value, roughness_item.value);
+    m.text.bevel = m.text.front;
     m.text.side = win::material_from_item(side_material_item.value, roughness_item.value);
     m.text.back = m.text.side;
     for (int i = 0; i < kMaxBorderLayers; ++i) {
@@ -604,6 +714,30 @@ BevelProfile bevel_profile_of(int value) {
     return value >= 0 && value < kBevelProfileCount ? static_cast<BevelProfile>(value) : BevelProfile::Round;
 }
 
+ColorGradient gradient_from_items() {
+    ColorGradient g;
+    g.enabled = gradient_enable_item.value;
+    g.count = std::clamp(gradient_colors_item.num, 0, kMaxGradientStops);
+    for (int i = 0; i < g.count; ++i) {
+        const auto& v = gradient_colors_item.value[i];
+        GradientStop& st = g.stops[static_cast<std::size_t>(i)];
+        st.color = srgb_to_linear(Vec3{static_cast<float>(v.color.r) / 255.0f, static_cast<float>(v.color.g) / 255.0f,
+                                       static_cast<float>(v.color.b) / 255.0f});
+        st.position = static_cast<float>(v.position) / 10000.0f;
+    }
+    sort_gradient_stops(g);
+    g.angle_deg = static_cast<float>(gradient_angle_item.value);
+    g.blend = gradient_blend_item.value == static_cast<int>(GradientBlend::Replace) ? GradientBlend::Replace
+                                                                                    : GradientBlend::Multiply;
+    g.range = gradient_range_item.value == static_cast<int>(GradientRange::PerGlyph) ? GradientRange::PerGlyph
+                                                                                      : GradientRange::Whole;
+    return g;
+}
+
+BevelQuality bevel_quality() {
+    return static_cast<BevelQuality>(std::clamp(bevel_quality_item.value, 0, static_cast<int>(BevelQuality::Count) - 1));
+}
+
 std::vector<BorderLayerParams> borders_from_items() {
     std::vector<BorderLayerParams> out;
     const auto join = static_cast<BorderJoin>(std::clamp(border_join_item.value, 0, 2));
@@ -616,11 +750,9 @@ std::vector<BorderLayerParams> borders_from_items() {
         p.join = join;
         const float bevel = static_cast<float>(b.bevel.value);
         if (bevel > 0.0f) {
-            // 縁のベベルは細いので段数は固定 (丸み・平ら・くぼみは従来どおり 3 段、S字・玉縁は 6 段、階段は 2 段)
+            // 縁のベベルの段数は「ベベルの精度」から自動 (階段は 2 段)
             const BevelProfile profile = bevel_profile_of(b.bevel_profile.value);
-            const int segments = profile == BevelProfile::Ogee || profile == BevelProfile::Bead ? 6
-                                 : profile == BevelProfile::Step                                  ? 2
-                                                                                                  : 3;
+            const int segments = auto_bevel_segments(profile, bevel, bevel, bevel_quality(), 2);
             p.bevel = {BevelSides::Front, profile, bevel, bevel, segments};
         }
         out.push_back(p);
@@ -666,6 +798,13 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
     p.shine = r.shine;
     p.shine_center = r.shine_center;
     p.bevel_scan = r.bevel_scan;
+    p.patterns = r.patterns;
+    p.gradient = r.gradient;
+    if (r.source && r.source->mesh) {
+        const Bounds& lb = r.source->mesh->letters_bounds;
+        p.gradient_lo = {lb.min.x, lb.min.y};
+        p.gradient_hi = {lb.max.x, lb.max.y};
+    }
     p.culling = r.culling;
     p.msaa = 4;
     return p;
@@ -734,6 +873,10 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         tp.bevel_width = static_cast<float>(bevel_width_item.value);
         tp.bevel_depth = static_cast<float>(bevel_depth_item.value);
         tp.bevel_segments = static_cast<int>(std::lround(bevel_segments_item.value));
+        if (tp.bevel_segments <= 0) {
+            tp.bevel_segments = auto_bevel_segments(tp.bevel_profile, tp.bevel_width, tp.bevel_depth, bevel_quality(), 4);
+        }
+        tp.curve_tolerance = bevel_quality_curve_tolerance(bevel_quality());
         tp.borders = borders_from_items();
         // 文字アニメで単位が「全体」以外なら、縁取りも文字と一緒に動くよう文字ごとに作る
         const bool animated = anim_enable_item.value;
@@ -784,6 +927,7 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         r.rz = static_cast<float>(rz_item.value);
         r.view = sanitize(view_item.value ? *view_item.value : ViewData{});
         r.materials = materials_from_items();
+        r.gradient = gradient_from_items();
         r.exposure = static_cast<float>(exposure_item.value);
         r.env_intensity = static_cast<float>(env_intensity_item.value);
         r.env_rotation = static_cast<float>(env_rotation_item.value);
@@ -825,6 +969,17 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
             r.bevel_scan.count = static_cast<int>(std::lround(scan_count_item.value));
             const int target = std::clamp(scan_target_item.value, 0, 3);
             r.bevel_scan.slot_mask = bevel_scan_slot_mask((target & 1) != 0, (target & 2) != 0);
+        }
+        for (int k = 0; k < kMaxSurfacePatterns; ++k) {
+            const PatternItems& it = pattern_items[k];
+            SurfacePattern& pat = r.patterns[static_cast<std::size_t>(k)];
+            pat.type = static_cast<PatternType>(std::clamp(it.type.value, 0, kPatternTypeCount - 1));
+            pat.slot_mask = pattern_slot_mask(static_cast<PatternTarget>(
+                std::clamp(it.target.value, 0, static_cast<int>(PatternTarget::Count) - 1)));
+            pat.strength = static_cast<float>(it.strength.value / 100.0);
+            pat.scale = static_cast<float>(it.scale.value);
+            pat.angle_deg = static_cast<float>(it.angle.value);
+            pat.color = win::color_item_to_linear(it.color);
         }
         r.culling = culling_item.value;
         const int ow = static_cast<int>(std::lround(out_width_item.value));
@@ -876,7 +1031,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.10.0 (crystal)",
+    L"text3d_b v0.12.0 (gradient, bevel quality)",
     items,
     func_proc_video,
     nullptr,
@@ -1351,7 +1506,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.10.0 (crystal)",
+    L"text3d_b v0.12.0 (gradient, bevel quality)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

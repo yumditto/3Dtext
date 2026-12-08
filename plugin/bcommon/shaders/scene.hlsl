@@ -13,6 +13,12 @@ struct Material {
     float transmission; float ior;     float dispersion; float see_through;
 };
 
+// 傷や模様 (core の SurfacePattern)。type 0 ならなし。scale は文字の座標の px、angle は度
+struct Pattern {
+    uint type;    uint mask;    float strength; float scale;
+    float3 color; float angle;
+};
+
 cbuffer Scene : register(b0) {
     row_major float4x4 world_view_proj;
     row_major float4x4 world;
@@ -29,6 +35,12 @@ cbuffer Scene : register(b0) {
     float3 scan_color;    float scan_strength;
     float scan_center;    float scan_width;     float scan_softness;  uint scan_mask;
     uint scan_mode;       uint scan_count;      float2 scan_pad;  // 0 断面 / 1 一周、一周の光の数
+    Pattern patterns[2];  // core の kMaxSurfacePatterns
+    // 多色グラデーション (core/include/text3d/gradient.hpp)。grad_count 0 ならなし
+    float4 grad_stops[8];   // rgb = 色 (リニア), a = 位置 (0〜1)。位置の小さい順
+    float2 grad_dir;      uint grad_count;  uint grad_mask;
+    float4 grad_whole;    // 「文字列全体」の範囲 (lo.xy, hi.xy)
+    uint grad_blend;      uint grad_range;  float2 grad_pad;  // 0 掛ける / 1 置き換える、0 全体 / 1 文字ごと
 };
 
 Texture2D<float4> env_map : register(t0);
@@ -40,16 +52,21 @@ struct VSIn {
     uint   face : FACEID;
     float  arc  : BEVELARC;  // ベベルの断面に沿った位置 (外周 0 → 内側 1)。ベベル以外は負
     float  loop : CONTOURLOOP;  // 輪郭に沿った位置 (一周 0 → 1)。側面・ベベル以外は -100
+    float3 rest : RESTPOS;      // 文字アニメで動かす前の位置
+    float4 gbox : GLYPHBOX;     // 文字の外接矩形 (lo.xy, hi.xy)
 };
 
 struct VSOut {
     float4 pos  : SV_Position;
     float3 wpos : WORLDPOS;
-    float3 opos : OBJPOS;  // 文字の座標 (回転前)。シャインの帯を測る
+    float3 opos : OBJPOS;  // 文字の座標 (回転前)。シャインの帯・模様を測る
+    float3 onrm : OBJNORMAL;  // 文字の座標の法線 (回転前)。模様で傾けてから world で回す
     float3 nrm  : NORMAL;
     nointerpolation uint face : FACEID;
     float  arc  : BEVELARC;
     float  loop : CONTOURLOOP;
+    float3 rest : RESTPOS;
+    nointerpolation float4 gbox : GLYPHBOX;
 };
 
 VSOut vsmain(VSIn i) {
@@ -57,10 +74,13 @@ VSOut vsmain(VSIn i) {
     o.pos  = mul(world_view_proj, float4(i.pos, 1.0));
     o.wpos = mul(world, float4(i.pos, 1.0)).xyz;
     o.opos = i.pos;
+    o.onrm = i.nrm;
     o.nrm  = mul((float3x3)world, i.nrm);
     o.face = i.face;
     o.arc  = i.arc;
     o.loop = i.loop;
+    o.rest = i.rest;
+    o.gbox = i.gbox;
     return o;
 }
 
@@ -202,9 +222,175 @@ float3 crystal_through(float3 V, float3 N, float ior, float rough) {
     return sample_env(t, rough);
 }
 
+// ---- 傷や模様 (core/src/surface_pattern.cpp と同じ式。変えるときは両方をそろえる) ----
+static const float RELIEF_BUMP = 0.35;    // core の kReliefBump
+static const float RELIEF_ROUGH = 0.3;    // core の kReliefRough
+static const float GRADIENT_STEP = 0.03;  // core の kGradientStep
+
+float smooth01(float e0, float e1, float x) {
+    float t = saturate((x - e0) / (e1 - e0));
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// core の pattern_hash と同じ整数ハッシュ (0〜1)
+float pattern_hash(int x, int y, uint seed) {
+    uint h = asuint(x) * 1973u + asuint(y) * 9277u + seed * 26699u + 0x68E31DA4u;
+    h = (h ^ (h >> 15)) * 0x2C1B3C6Du;
+    h = (h ^ (h >> 12)) * 0x297A2D39u;
+    h ^= h >> 15;
+    return float(h & 0xffffu) / 65535.0;
+}
+
+float value_noise(float x, float y, uint seed) {
+    float fx = floor(x), fy = floor(y);
+    int ix = int(fx), iy = int(fy);
+    float tx = x - fx, ty = y - fy;
+    tx = tx * tx * (3.0 - 2.0 * tx);
+    ty = ty * ty * (3.0 - 2.0 * ty);
+    float a = pattern_hash(ix, iy, seed), b = pattern_hash(ix + 1, iy, seed);
+    float c = pattern_hash(ix, iy + 1, seed), d = pattern_hash(ix + 1, iy + 1, seed);
+    return (a + (b - a) * tx) + ((c + (d - c) * tx) - (a + (b - a) * tx)) * ty;
+}
+
+float segment_distance(float2 p, float2 a, float2 b) {
+    float2 ab = b - a;
+    float len2 = dot(ab, ab);
+    float t = len2 > 0.0 ? saturate(dot(p - a, ab) / len2) : 0.0;
+    return length(p - (a + ab * t));
+}
+
+// core の pattern_value と同じ (1 ヘアライン 2 傷 3 梨地 4 縞 5 市松 6 水玉 7 六角)
+float pattern_value(uint type, float u, float v) {
+    if (type == 1) {
+        return value_noise(u * 0.02, v, 1u) * 0.5 + value_noise(u * 0.04 + 17.0, v * 3.1, 2u) * 0.3 +
+               value_noise(u * 0.08 + 31.0, v * 7.3, 10u) * 0.2;
+    }
+    if (type == 2) {
+        int cx = int(floor(u)), cy = int(floor(v));
+        float groove = 0.0;
+        [loop] for (int dy = -1; dy <= 1; ++dy) {
+            [loop] for (int dx = -1; dx <= 1; ++dx) {
+                int kx = cx + dx, ky = cy + dy;
+                [unroll] for (uint j = 0; j < 2u; ++j) {
+                    uint sd = j * 16u;
+                    if (pattern_hash(kx, ky, 7u + sd) >= 0.3) {  // 0.3 未満は傷のないマス
+                        float2 mid = float2(float(kx) + pattern_hash(kx, ky, 3u + sd), float(ky) + pattern_hash(kx, ky, 4u + sd));
+                        float ang = pattern_hash(kx, ky, 5u + sd) * PI;
+                        float reach = 0.3 + 0.8 * pattern_hash(kx, ky, 6u + sd);  // half は HLSL の型名
+                        float depth = 0.35 + 0.65 * pattern_hash(kx, ky, 11u + sd);
+                        float wid = 0.025 + 0.025 * pattern_hash(kx, ky, 12u + sd);
+                        float2 e = float2(cos(ang), sin(ang)) * reach;
+                        float d = segment_distance(float2(u, v), mid - e, mid + e);
+                        groove = max(groove, (1.0 - smooth01(0.0, wid, d)) * depth);
+                    }
+                }
+            }
+        }
+        return 1.0 - groove;
+    }
+    if (type == 3) return value_noise(u, v, 8u) * 0.6 + value_noise(u * 2.3 + 5.0, v * 2.3 + 9.0, 9u) * 0.4;
+    if (type == 4) return smooth01(-0.15, 0.15, sin(2.0 * PI * u));
+    if (type == 5) return smooth01(-0.08, 0.08, sin(PI * u) * sin(PI * v));
+    if (type == 6) {
+        float2 q = frac(float2(u, v)) - 0.5;
+        return 1.0 - smooth01(0.26, 0.3, length(q));
+    }
+    if (type == 7) {
+        const float sq3 = 1.7320508;
+        float2 a = float2(frac(u) - 0.5, frac(v / sq3) * sq3 - sq3 * 0.5);
+        float2 b = float2(frac(u + 0.5) - 0.5, frac(v / sq3 + 0.5) * sq3 - sq3 * 0.5);
+        if (dot(a, a) > dot(b, b)) a = b;
+        float2 q = abs(a);
+        float hd = max(q.x, (q.x + sq3 * q.y) * 0.5);
+        return smooth01(0.42, 0.47, hd);
+    }
+    return 0.0;
+}
+
+bool pattern_is_relief(uint type) { return type >= 1 && type <= 3; }
+
+// core の apply_surface_patterns と同じ。N (文字の座標の法線、単位) と材質の色・粗さを書き換える
+void apply_patterns(uint slot, float3 p, inout float3 N, inout Material m) {
+    float3 n0 = N;
+    [unroll] for (uint k = 0; k < 2u; ++k) {
+        Pattern pt = patterns[k];
+        bool hit = pt.type != 0 && pt.type <= 7 && pt.strength > 0.0 && ((pt.mask >> slot) & 1u) != 0u;
+        if (hit) {
+            float strength = saturate(pt.strength);
+            float scale = max(pt.scale, 0.1);
+            float3 ta = float3(1, 0, 0), tb = float3(0, 1, 0);
+            if (slot % 4 == 2) {
+                if (abs(n0.x) > abs(n0.y)) ta = float3(0, 0, 1);
+                else tb = float3(0, 0, 1);
+            }
+            float pa = dot(p, ta), pb = dot(p, tb);
+            float ang = pt.angle * PI / 180.0;
+            float c = cos(ang), s = sin(ang);
+            float u = (pa * c + pb * s) / scale;
+            float v = (-pa * s + pb * c) / scale;
+            float h = pattern_value(pt.type, u, v);
+            if (pattern_is_relief(pt.type)) {
+                float e = GRADIENT_STEP;
+                float gu = (pattern_value(pt.type, u + e, v) - pattern_value(pt.type, u - e, v)) / (2.0 * e);
+                float gv = (pattern_value(pt.type, u, v + e) - pattern_value(pt.type, u, v - e)) / (2.0 * e);
+                float3 du = ta * c + tb * s;
+                float3 dv = ta * -s + tb * c;
+                float3 bent = N - (du * gu + dv * gv) * (RELIEF_BUMP * strength);
+                float len = length(bent);
+                if (len > 1e-6) N = bent / len;
+                m.roughness = saturate(m.roughness + (1.0 - h) * RELIEF_ROUGH * strength);
+            } else {
+                m.base_color = lerp(m.base_color, pt.color, h * strength);
+            }
+        }
+    }
+}
+
+// ---- 多色グラデーション (core/src/gradient.cpp と同じ式) ----
+float3 sample_gradient(float t) {
+    uint n = min(grad_count, 8u);
+    float3 c = grad_stops[0].rgb;
+    if (t > grad_stops[0].a) {
+        [unroll] for (uint k = 1; k < 8u; ++k) {
+            if (k < n) {
+                float4 a = grad_stops[k - 1];
+                float4 b = grad_stops[k];
+                if (t > a.a) {
+                    float span = b.a - a.a;
+                    float f = span > 1e-6 ? saturate((t - a.a) / span) : 1.0;
+                    c = lerp(a.rgb, b.rgb, f);
+                }
+            }
+        }
+    }
+    return c;
+}
+
+void apply_gradient(uint slot, float3 rest, float4 gbox, inout Material m) {
+    if (grad_count == 0 || ((grad_mask >> slot) & 1u) == 0u) return;
+    float4 box = grad_range == 1 ? gbox : grad_whole;
+    float2 xs = float2(box.x, box.z) * grad_dir.x;
+    float2 ys = float2(box.y, box.w) * grad_dir.y;
+    float lo = min(xs.x, xs.y) + min(ys.x, ys.y);
+    float hi = max(xs.x, xs.y) + max(ys.x, ys.y);
+    float span = hi - lo;
+    float t = span > 1e-6 ? saturate((dot(rest.xy, grad_dir) - lo) / span) : 0.5;
+    float3 c = sample_gradient(t);
+    m.base_color = grad_blend == 1 ? c : m.base_color * c;
+}
+
 // 乗算済みαで出す (半透明の文字は ONE, INV_SRC_ALPHA で重ねる。post.hlsl で割り戻す)
 float4 psmain(VSOut i) : SV_Target {
+    uint slot = mesh_material_slot(i.face);
+    Material m = materials[slot];
     float3 N = normalize(i.nrm);
+    apply_gradient(slot, i.rest, i.gbox, m);  // 多色グラデーション (動かす前の位置で決める)
+    if (view_mode == 0 && (patterns[0].type != 0 || patterns[1].type != 0)) {
+        // 傷や模様: 動かす前の位置で法線・色・粗さを変え、法線を world で回す
+        float3 on = normalize(i.onrm);
+        apply_patterns(slot, i.rest, on, m);
+        N = normalize(mul((float3x3)world, on));
+    }
     float3 V = normalize(eye_pos - i.wpos);
     if (dot(N, V) < 0.0) N = -N;  // 裏面カリングを切ったとき用 (両面)
     float alpha = face_alpha(i.face);
@@ -212,8 +398,6 @@ float4 psmain(VSOut i) : SV_Target {
     if (view_mode == 1) return float4(N * 0.5 + 0.5, 1.0) * alpha;          // 法線 (検証用)
     if (view_mode == 2) return float4(face_debug_color(i.face), 1.0) * alpha;  // 面の種類 (検証用)
 
-    uint slot = mesh_material_slot(i.face);
-    Material m = materials[slot];
     float rough = saturate(m.roughness);
     float metal = saturate(m.metallic);
     float n_dot_v = max(dot(N, V), 1e-4);

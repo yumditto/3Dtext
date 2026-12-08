@@ -21,6 +21,8 @@
 #include "text3d/mesh.hpp"
 #include "text3d/pbr.hpp"
 #include "text3d/shine.hpp"
+#include "text3d/surface_pattern.hpp"
+#include "text3d/gradient.hpp"
 #include "text3d/text_animator.hpp"
 
 namespace text3d::win {
@@ -33,6 +35,8 @@ struct GpuVertex {
     std::uint32_t face;
     float bevel_arc;  // ベベルの断面に沿った位置 (0〜1、ベベル以外は負)。光走査に使う
     float contour_loop;  // 輪郭に沿った位置 (一周 0〜1、側面・ベベル以外は MeshVertex::kNoContourLoop)
+    float rx, ry, rz;    // 文字アニメで動かす前の位置 (MeshVertex::rest)。模様・グラデーションに使う
+    float glyph_box[4];  // 文字の外接矩形 (lo.x, lo.y, hi.x, hi.y)。グラデーションの「文字ごと」に使う
 };
 
 std::vector<GpuVertex> to_gpu_vertices(const TriangleList& tris);
@@ -83,6 +87,9 @@ struct FrameParams {
     ShineParams shine;  // シャイン (core/include/text3d/shine.hpp)。strength 0 ならなし
     float shine_center = 0.0f;  // 帯の中心 (shine_center(bounds, shine) で求めた値)
     BevelScanParams bevel_scan;  // 光走査 (core/include/text3d/shine.hpp)。strength 0 ならなし
+    SurfacePatterns patterns{};  // 傷や模様 (core/include/text3d/surface_pattern.hpp)。type None ならなし
+    ColorGradient gradient;      // 多色グラデーション (core/include/text3d/gradient.hpp)。enabled false ならなし
+    Vec2 gradient_lo, gradient_hi;  // 「文字列全体」の範囲 (TextMesh::letters_bounds の xy)
     StateGuard guard = StateGuard::Swap;
     bool measure_gpu = false;  // GPU の完了を待って時間を測る (重くなる)
 };

@@ -1,0 +1,66 @@
+#include "text3d/gradient.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace text3d {
+
+void sort_gradient_stops(ColorGradient& g) {
+    g.count = std::clamp(g.count, 0, kMaxGradientStops);
+    for (int i = 0; i < g.count; ++i) {
+        GradientStop& s = g.stops[static_cast<std::size_t>(i)];
+        s.position = std::isfinite(s.position) ? std::clamp(s.position, 0.0f, 1.0f) : 0.0f;
+    }
+    std::stable_sort(g.stops.begin(), g.stops.begin() + g.count,
+                     [](const GradientStop& a, const GradientStop& b) { return a.position < b.position; });
+}
+
+Vec2 gradient_direction(float angle_deg) {
+    const float a = (std::isfinite(angle_deg) ? angle_deg : 0.0f) * 3.14159265358979f / 180.0f;
+    return {std::sin(a), std::cos(a)};
+}
+
+void gradient_extent(Vec2 lo, Vec2 hi, Vec2 dir, float& min_out, float& max_out) {
+    const float xs[2] = {lo.x * dir.x, hi.x * dir.x};
+    const float ys[2] = {lo.y * dir.y, hi.y * dir.y};
+    min_out = std::min(xs[0], xs[1]) + std::min(ys[0], ys[1]);
+    max_out = std::max(xs[0], xs[1]) + std::max(ys[0], ys[1]);
+}
+
+float gradient_param(Vec2 p, Vec2 dir, float min_proj, float max_proj) {
+    const float span = max_proj - min_proj;
+    if (!(span > 1e-6f)) return 0.5f;
+    return std::clamp((dot(p, dir) - min_proj) / span, 0.0f, 1.0f);
+}
+
+Vec3 sample_gradient(const ColorGradient& g, float t) {
+    const int n = std::clamp(g.count, 0, kMaxGradientStops);
+    if (n == 0) return {1.0f, 1.0f, 1.0f};
+    const auto& s = g.stops;
+    if (t <= s[0].position) return s[0].color;
+    for (int i = 1; i < n; ++i) {
+        const GradientStop& a = s[static_cast<std::size_t>(i - 1)];
+        const GradientStop& b = s[static_cast<std::size_t>(i)];
+        if (t <= b.position) {
+            const float span = b.position - a.position;
+            const float k = span > 1e-6f ? (t - a.position) / span : 1.0f;
+            return a.color + (b.color - a.color) * k;
+        }
+    }
+    return s[static_cast<std::size_t>(n - 1)].color;
+}
+
+void apply_gradient(const ColorGradient& g, int slot, Vec3 rest, Vec2 box_lo, Vec2 box_hi, PbrMaterial& m) {
+    if (!g.enabled || g.count <= 0 || slot < 0 || slot >= 32 || ((g.slot_mask >> slot) & 1u) == 0u) return;
+    const Vec2 dir = gradient_direction(g.angle_deg);
+    float lo = 0.0f, hi = 0.0f;
+    gradient_extent(box_lo, box_hi, dir, lo, hi);
+    const Vec3 c = sample_gradient(g, gradient_param({rest.x, rest.y}, dir, lo, hi));
+    if (g.blend == GradientBlend::Replace) {
+        m.base_color = c;
+    } else {
+        m.base_color = {m.base_color.x * c.x, m.base_color.y * c.y, m.base_color.z * c.z};
+    }
+}
+
+}  // namespace text3d

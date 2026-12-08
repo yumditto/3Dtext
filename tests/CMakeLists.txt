@@ -11,6 +11,7 @@ add_executable(text3d_core_tests
   test_camera.cpp
   test_contour_loop.cpp
   test_extrude.cpp
+  test_gradient.cpp
   test_layout.cpp
   test_math.cpp
   test_mesh.cpp
@@ -18,6 +19,7 @@ add_executable(text3d_core_tests
   test_pbr.cpp
   test_render_order_raster.cpp
   test_shine.cpp
+  test_surface_pattern.cpp
   test_tessellate.cpp
   test_text_animator.cpp
   test_text_mesh.cpp
