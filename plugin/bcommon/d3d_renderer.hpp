@@ -12,6 +12,7 @@
 #include <wrl/client.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -112,9 +113,13 @@ struct RenderReport {
     double env_upload_ms = -1.0;      // 今回環境マップを GPU へ送った場合だけ (既定の環境を作る時間を含む)
 };
 
-// 既定のスタジオ環境 (core の make_studio_environment + prefilter_environment)。
+// 既定のスタジオ環境 (= preset_environment(EnvPreset::Studio))。
 // 初めて呼んだときに作る (数百 ms)。スレッド安全
 const EnvMips& default_environment();
+// 用意してある環境 (core の make_preset_environment + prefilter_environment)。種類ごとに初めて呼んだときに作る。スレッド安全
+const EnvMips& preset_environment(EnvPreset preset);
+// 読み込んだ画像から環境を作る (横 1024 に作り直してプリフィルタ。数百 ms)。空の画像なら null
+std::shared_ptr<const EnvMips> environment_from_image(const EnvImage& image);
 
 class Renderer {
 public:
@@ -214,6 +219,7 @@ private:
 
     // 環境マップ (R16G16B16A16_FLOAT、ミップ = 粗さ)
     const EnvMips* env_source_ = nullptr;
+    std::uint64_t env_id_ = 0;
     float env_max_level_ = 0.0f;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> env_tex_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> env_srv_;

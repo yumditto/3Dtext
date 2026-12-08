@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <memory>
+#include <mutex>
 #include <utility>
 
 #include "bspike_shaders.hpp"
@@ -339,9 +341,25 @@ std::vector<GpuVertex> quads_to_gpu_vertices(const QuadList& quads) {
     return out;
 }
 
-const EnvMips& default_environment() {
-    static const EnvMips env = prefilter_environment(make_studio_environment(kEnvWidth), kEnvLevels, kEnvSamples);
-    return env;
+const EnvMips& default_environment() { return preset_environment(EnvPreset::Studio); }
+
+const EnvMips& preset_environment(EnvPreset preset) {
+    // 種類ごとに初めて使うときに作り、終了まで持つ (1 つ 数百 ms・約 11 MB)
+    static std::mutex mutex;
+    static std::unique_ptr<EnvMips> cache[kEnvPresetCount];
+    int i = static_cast<int>(preset);
+    if (i < 0 || i >= kEnvPresetCount) i = 0;
+    std::lock_guard lock(mutex);
+    if (!cache[i]) {
+        cache[i] = std::make_unique<EnvMips>(
+            prefilter_environment(make_preset_environment(static_cast<EnvPreset>(i), kEnvWidth), kEnvLevels, kEnvSamples));
+    }
+    return *cache[i];
+}
+
+std::shared_ptr<const EnvMips> environment_from_image(const EnvImage& image) {
+    if (image.empty()) return nullptr;
+    return std::make_shared<const EnvMips>(prefilter_environment(resample_equirect(image, kEnvWidth), kEnvLevels, kEnvSamples));
 }
 
 void Renderer::reset() { *this = Renderer{}; }
@@ -629,10 +647,12 @@ ID3D11Buffer* Renderer::vertex_buffer(const DrawItem& item, RenderReport& report
 }
 
 bool Renderer::ensure_environment(const EnvMips& env, RenderReport& report) {
-    if (env_source_ == &env && env_srv_) return true;
+    // 同じ番号なら送り直さない (番号は prefilter_environment が作るたびに変える。0 は番号なし → アドレスで見る)
+    if (env_srv_ && (env.id != 0 ? env_id_ == env.id : env_source_ == &env)) return true;
     env_tex_.Reset();
     env_srv_.Reset();
     env_source_ = nullptr;
+    env_id_ = 0;
     if (env.empty()) {
         report.error = L"環境マップが空";
         return false;
@@ -677,6 +697,7 @@ bool Renderer::ensure_environment(const EnvMips& env, RenderReport& report) {
         return false;
     }
     env_source_ = &env;
+    env_id_ = env.id;
     env_max_level_ = static_cast<float>(levels - 1);
     report.env_upload_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return true;

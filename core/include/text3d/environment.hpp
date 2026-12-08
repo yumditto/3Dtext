@@ -9,6 +9,8 @@
 //
 // プリフィルタは GGX の重点サンプリングで、レベル i が粗さ i / (レベル数 - 1) に対応する。
 // 各レベルの大きさは 1 つ前の半分なので、そのまま GPU テクスチャのミップマップになる。
+#include <cstdint>
+#include <string>
 #include <vector>
 
 #include "text3d/math.hpp"
@@ -42,11 +44,36 @@ Vec3 studio_radiance(Vec3 dir);
 // studio_radiance を width × width/2 の画像に焼く (width は 2 以上の偶数)
 EnvImage make_studio_environment(int width);
 
+// 用意してある環境 (どれも手続き的に作る)
+enum class EnvPreset {
+    Studio = 0,  // 撮影スタジオ (白いソフトボックスとストリップライト)。従来の既定
+    Warm = 1,    // 暖色スタジオ (琥珀色の光。金がより濃く見える)
+    Neon = 2,    // ネオン (暗い部屋に桃・水色・紫のネオン管。遊技機の筐体の映り込み風)
+    Sky = 3,     // 屋外 (青空・太陽・地面)
+    Dark = 4,    // 黒バック (ほぼ黒に鋭い白い線だけ。クロームの明暗がくっきり)
+    Count,
+};
+inline constexpr int kEnvPresetCount = static_cast<int>(EnvPreset::Count);
+Vec3 preset_radiance(EnvPreset preset, Vec3 dir);
+EnvImage make_preset_environment(EnvPreset preset, int width);
+
+// Radiance HDR (.hdr / RGBE。平らな形式と新しい RLE) を読む。向きは -Y +X (上から下、左から右) のみ。
+// 失敗したら false と error (日本語の理由)
+bool parse_radiance_hdr(const std::vector<std::uint8_t>& bytes, EnvImage& out, std::string* error = nullptr);
+// 8 ビットの sRGB 画像 (RGBA、行優先) をリニアの環境にする (PNG・JPEG などを読んだ結果用)
+EnvImage environment_from_srgb8(const std::uint8_t* rgba, int width, int height, int stride_bytes);
+// 8 ビットの画像は白が 1.0 で頭打ちのため、金属に映すと光が弱く平板になる。
+// 白に近い所 (最大の成分が 0.6〜1.0) だけを最大 1 + gain 倍まで持ち上げ、光源らしい強さにする (逆トーンマップの簡易版)
+void expand_ldr_highlights(EnvImage& img, float gain);
+// 正距円筒の画像を width × width/2 に作り直す (バイリニア。縮めるときは先に半分ずつ縮める)
+EnvImage resample_equirect(const EnvImage& src, int width);
+
 // 縦横半分に縮める (2×2 の平均)
 EnvImage downsample(const EnvImage& src);
 
 struct EnvMips {
     std::vector<EnvImage> levels;  // [0] = 鏡 (粗さ 0) … [n-1] = 粗さ 1
+    std::uint64_t id = 0;          // 作るたびに違う番号 (GPU へ送り直すかの判定用。prefilter_environment が付ける)
 
     bool empty() const { return levels.empty(); }
     float level_for_roughness(float roughness) const;
