@@ -465,7 +465,8 @@ uint letter_material_id(uint face, uint letter) {
 float4 psmain(VSOut i) : SV_Target {
     uint slot = mesh_material_slot(i.face);
     uint lid = letter_material_id(i.face, i.letter);
-    Material m = lid != 0u ? letter_mats[(lid - 1u) * 4u + (slot & 3u)] : materials[slot];
+    Material m = materials[slot];  // 構造体は ? : で選べない (fxc X3020)
+    if (lid != 0u) m = letter_mats[(lid - 1u) * 4u + (slot & 3u)];
     float3 N = normalize(i.nrm);
     // 多色グラデーション (動かす前の位置で決める)。文字ごとの質感の文字は「グラデーションも掛ける」ときだけ
     if (lid == 0u || ((letter_flags.x >> (lid - 1u)) & 1u) != 0u) apply_gradient(slot, i.rest, i.gbox, m);
