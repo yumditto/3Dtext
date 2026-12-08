@@ -153,6 +153,10 @@ B方式の明るさの式は core の `lighting` (`shade_surface`) が基準で�
 - フェーズB4i (ベベルの精度・質感の統合・多色グラデーション): [docs/phaseB4i-bevel-quality-gradient.md](docs/phaseB4i-bevel-quality-gradient.md)
 - フェーズB4j (虹色の映り込み): [docs/phaseB4j-iridescence.md](docs/phaseB4j-iridescence.md)
 - フェーズB4k (映り込みの環境の切り替え): [docs/phaseB4k-environment.md](docs/phaseB4k-environment.md)
+- フェーズB4l (文字本体の発光): [docs/phaseB4l-text-glow.md](docs/phaseB4l-text-glow.md)
+- フェーズB4m (質感プリセットの保存・読み込み): [docs/phaseB4m-presets.md](docs/phaseB4m-presets.md)
+- フェーズB5a (文字の影): [docs/phaseB5a-drop-shadow.md](docs/phaseB5a-drop-shadow.md)
+- フェーズB5b (すき間の陰り): [docs/phaseB5b-ambient-occlusion.md](docs/phaseB5b-ambient-occlusion.md)
 
 ## フェーズ0 の検証
 

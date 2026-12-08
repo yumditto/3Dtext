@@ -25,6 +25,9 @@
 #include "text3d/surface_pattern.hpp"
 #include "text3d/gradient.hpp"
 #include "text3d/iridescence.hpp"
+#include "text3d/text_glow.hpp"
+#include "text3d/ambient_occlusion.hpp"
+#include "text3d/drop_shadow.hpp"
 #include "text3d/text_animator.hpp"
 
 namespace text3d::win {
@@ -93,6 +96,13 @@ struct FrameParams {
     ColorGradient gradient;      // 多色グラデーション (core/include/text3d/gradient.hpp)。enabled false ならなし
     Vec2 gradient_lo, gradient_hi;  // 「文字列全体」の範囲 (TextMesh::letters_bounds の xy)
     IridescenceParams iridescence;  // 虹色の映り込み (core/include/text3d/iridescence.hpp)。strength 0 ならなし
+    AoParams ao;                    // すき間の陰り (core/include/text3d/ambient_occlusion.hpp)。strength 0 ならなし
+    // 投影のパラメータ (view_proj を作った perspective_px の値)。AO で深度から位置を戻すのに使う。0 なら AO なし
+    float proj_focal_px = 0.0f;
+    float proj_near = 1.0f;
+    float proj_far = 100000.0f;
+    DropShadowParams shadow;        // 文字の影 (core/include/text3d/drop_shadow.hpp)。opacity 0 ならなし
+    TextGlowParams text_glow;       // 文字本体の発光。strength 0 ならなし。点滅 (text_glow_pulse) は掛けてから渡す
     StateGuard guard = StateGuard::Swap;
     bool measure_gpu = false;  // GPU の完了を待って時間を測る (重くなる)
 };
@@ -168,6 +178,17 @@ public:
         float pad2[2];
     };
 
+    // ao.hlsl の cbuffer Ao と同じ並び (32 バイト)
+    struct AoConstants {
+        float size[2];
+        float focal;
+        float near_z;
+        float far_z;
+        float radius;
+        float bias;
+        float strength;
+    };
+
 private:
     static constexpr std::size_t kGlintTextures = 6;  // 明るい所・横の最大・間引いた光源・作業 2 枚・筋の合計
     bool ensure_bloom(int levels, RenderReport& report);
@@ -178,6 +199,10 @@ private:
     void end_glow_passes(ID3D11DeviceContext* ctx);
     ID3D11ShaderResourceView* run_bloom(ID3D11DeviceContext* ctx, const FrameParams& params, RenderReport& report);
     ID3D11ShaderResourceView* run_glint(ID3D11DeviceContext* ctx, const FrameParams& params, RenderReport& report);
+    bool ensure_shadow(RenderReport& report);
+    bool ensure_ao(RenderReport& report);
+    void run_ao(ID3D11DeviceContext* ctx, const FrameParams& params, RenderReport& report);
+    ID3D11ShaderResourceView* run_shadow(ID3D11DeviceContext* ctx, const FrameParams& params, RenderReport& report);
     std::size_t draw_translucent(ID3D11DeviceContext* ctx, const DrawItem& item, UINT vertex_count,
                                  const FrameParams& params);
     bool draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, const std::vector<DrawItem>& items,
@@ -214,6 +239,13 @@ private:
     Microsoft::WRL::ComPtr<ID3D11PixelShader> glint_rowmax_ps_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> glint_select_ps_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> glint_streak_ps_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> shadow_down_ps_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> shadow_blur_ps_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ao_ps_[2];       // [0] 深度が MSAA でない / [1] MSAA
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ao_blur_ps_[2];
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ao_apply_ps_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> ao_cb_;
+    Microsoft::WRL::ComPtr<ID3D11BlendState> blend_multiply_;  // AO を色に掛ける
     Microsoft::WRL::ComPtr<ID3D11SamplerState> border_zero_;     // グリントの筋 (画像の外は 0)
     Microsoft::WRL::ComPtr<ID3D11BlendState> blend_additive_;    // グリントの筋を足す
 
@@ -231,11 +263,14 @@ private:
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> color_ms_rtv_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> depth_;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilView> dsv_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> depth_srv_;  // AO で深度を読む
     Microsoft::WRL::ComPtr<ID3D11Texture2D> resolved_;  // R16G16B16A16_FLOAT
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> resolved_rtv_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> resolved_srv_;
 
     std::vector<BloomLevel> bloom_down_;  // 縮小 (1/2, 1/4, …)
+    std::vector<BloomLevel> ao_;         // AO: 生と ぼかした後 (元の大きさ、2 枚)
+    std::vector<BloomLevel> shadow_;     // 影: 縮小した α と作業用 (1/2 の大きさ、2 枚)
     std::vector<BloomLevel> bloom_up_;    // 拡大して重ねた結果 (段の数 - 1)
     std::vector<BloomLevel> glint_;       // グリント (1/2 の大きさ、kGlintTextures 枚)
     std::vector<MeshBuffer> meshes_;

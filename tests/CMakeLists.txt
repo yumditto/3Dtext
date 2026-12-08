@@ -5,11 +5,13 @@ target_include_directories(text3d_doctest SYSTEM INTERFACE ${PROJECT_SOURCE_DIR}
 add_executable(text3d_core_tests
   main.cpp
   test_alias.cpp
+  test_ambient_occlusion.cpp
   test_bevel.cpp
   test_bloom.cpp
   test_border.cpp
   test_camera.cpp
   test_contour_loop.cpp
+  test_drop_shadow.cpp
   test_environment.cpp
   test_extrude.cpp
   test_gradient.cpp
@@ -18,12 +20,14 @@ add_executable(text3d_core_tests
   test_math.cpp
   test_mesh.cpp
   test_outline.cpp
+  test_preset_file.cpp
   test_pbr.cpp
   test_render_order_raster.cpp
   test_shine.cpp
   test_surface_pattern.cpp
   test_tessellate.cpp
   test_text_animator.cpp
+  test_text_glow.cpp
   test_text_mesh.cpp
 )
 target_link_libraries(text3d_core_tests PRIVATE text3d::core text3d_doctest)

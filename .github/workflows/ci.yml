@@ -62,13 +62,19 @@ jobs:
           $entries = @{
             "scene" = @(@("vsmain", "vs_5_0"), @("psmain", "ps_5_0"))
             "post"  = @(@("vsmain", "vs_5_0"), @("psmain", "ps_5_0"))
-            "bloom" = @(@("vsmain", "vs_5_0"), @("psprefilter", "ps_5_0"), @("psdown", "ps_5_0"), @("psup", "ps_5_0"), @("psglintbright", "ps_5_0"), @("psglintrowmax", "ps_5_0"), @("psglintselect", "ps_5_0"), @("psglintstreak", "ps_5_0"))
+            "bloom" = @(@("vsmain", "vs_5_0"), @("psprefilter", "ps_5_0"), @("psdown", "ps_5_0"), @("psup", "ps_5_0"), @("psglintbright", "ps_5_0"), @("psglintrowmax", "ps_5_0"), @("psglintselect", "ps_5_0"), @("psglintstreak", "ps_5_0"), @("psshadowdown", "ps_5_0"), @("psshadowblur", "ps_5_0"))
+            "ao"    = @(@("vsmain", "vs_5_0"), @("psao", "ps_5_0"), @("psaoblur", "ps_5_0"), @("psaoapply", "ps_5_0"))
           }
           foreach ($s in $entries.Keys) {
             foreach ($e in $entries[$s]) {
               & $fxc.FullName /nologo /O3 /E $e[0] /T $e[1] /Fo "$env:RUNNER_TEMP\$s.$($e[0]).cso" "plugin/bcommon/shaders/$s.hlsl"
               if ($LASTEXITCODE -ne 0) { exit 1 }
             }
+          }
+          # AO は深度が MSAA のときの版も (AO_MSAA)
+          foreach ($e in @("psao", "psaoblur")) {
+            & $fxc.FullName /nologo /O3 /D AO_MSAA=1 /E $e /T ps_5_0 /Fo "$env:RUNNER_TEMP\ao.$e.msaa.cso" "plugin/bcommon/shaders/ao.hlsl"
+            if ($LASTEXITCODE -ne 0) { exit 1 }
           }
       - name: 3Dテキストプラグインを成果物として保存
         uses: actions/upload-artifact@v4

@@ -44,6 +44,9 @@ cbuffer Scene : register(b0) {
     // 虹色の映り込み (core/include/text3d/iridescence.hpp)。iri_strength 0 ならなし
     float iri_strength;   float iri_thickness; float iri_variation; float iri_scale;
     uint iri_mask;        float3 iri_pad;
+    // 文字本体の発光 (core/include/text3d/text_glow.hpp)。glow_strength 0 ならなし。点滅は CPU で掛けてある
+    float3 glow_color;    float glow_strength;
+    uint glow_mask;       uint glow_mode;      float2 glow_pad;  // 0 指定の色 / 1 面の色
 };
 
 Texture2D<float4> env_map : register(t0);
@@ -422,6 +425,13 @@ float iridescence_noise(float3 rest, float scale) {
     return n * 2.0 - 1.0;
 }
 
+// 文字本体の発光 (core の apply_text_glow と同じ)。グラデーション・模様の後の色で光る
+void apply_text_glow(uint slot, inout Material m) {
+    if (glow_strength > 0.0 && ((glow_mask >> slot) & 1u) != 0u) {
+        m.emission += (glow_mode == 1u ? m.base_color : glow_color) * glow_strength;
+    }
+}
+
 // 乗算済みαで出す (半透明の文字は ONE, INV_SRC_ALPHA で重ねる。post.hlsl で割り戻す)
 float4 psmain(VSOut i) : SV_Target {
     uint slot = mesh_material_slot(i.face);
@@ -434,6 +444,7 @@ float4 psmain(VSOut i) : SV_Target {
         apply_patterns(slot, i.rest, on, m);
         N = normalize(mul((float3x3)world, on));
     }
+    apply_text_glow(slot, m);  // 文字本体の発光
     // 虹色の映り込み: 膜の強さと厚さ (色は下で見る角度から決める)
     float iri = 0.0, film = iri_thickness;
     if (iri_strength > 0.0 && ((iri_mask >> slot) & 1u) != 0u) {
