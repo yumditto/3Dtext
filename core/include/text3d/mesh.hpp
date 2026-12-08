@@ -44,7 +44,11 @@ struct MeshVertex {
     Vec3 rest{};
     // この頂点の文字の外接矩形 (rest の xy。縁取りは文字全体の矩形)。グラデーションの「文字ごと」に使う
     float glyph_lo_x = 0.0f, glyph_lo_y = 0.0f, glyph_hi_x = 0.0f, glyph_hi_y = 0.0f;
+    // この頂点の文字の、入力の文字列での位置 (ExtrudedGlyph::text_index)。全文字でつながった縁取りは kNoLetter。
+    // 文字ごとの質感 (letter_material.hpp) に使う
+    std::uint32_t letter = 0xffffffffu;
 };
+inline constexpr std::uint32_t kNoLetter = 0xffffffffu;
 
 // 四角形リスト: 4頂点ずつで1枚 (SDK の QUAD_* 頂点リストと同じ並び)
 //

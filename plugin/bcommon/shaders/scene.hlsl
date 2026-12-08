@@ -52,6 +52,10 @@ cbuffer Scene : register(b0) {
     float4 bgrad_box[4];     // 範囲 = 縁取りの外接矩形 (lo.xy, hi.xy)
     float4 bgrad_dir[4];     // 向き (xy)
     uint4 bgrad_info[4];     // 色の数 (0 ならなし), 当てる面のビット, 0 掛ける / 1 置き換える, -
+    // 文字ごとの質感 (core/include/text3d/letter_material.hpp)
+    Material letter_mats[12];  // [(番号 - 1) * 4 + 面 (0 前面, 1 ベベル, 2 側面, 3 背面)]
+    uint4 letter_flags;        // x: 文字のグラデーションも掛けるか (ビット 番号 - 1)
+    uint4 letter_ids[32];      // 文字列での位置ごとの番号 (0 = 変えない)。4 ビットずつ、1 つの uint に 8 文字
 };
 
 Texture2D<float4> env_map : register(t0);
@@ -63,6 +67,7 @@ struct VSIn {
     uint   face : FACEID;
     float3 rest : RESTPOS;      // 文字アニメで動かす前の位置
     float4 gbox : GLYPHBOX;     // 文字の外接矩形 (lo.xy, hi.xy)
+    uint letter : LETTER;       // 文字列での位置 (文字ごとの質感)
 };
 
 struct VSOut {
@@ -74,6 +79,7 @@ struct VSOut {
     nointerpolation uint face : FACEID;
     float3 rest : RESTPOS;
     nointerpolation float4 gbox : GLYPHBOX;
+    nointerpolation uint letter : LETTER;
 };
 
 VSOut vsmain(VSIn i) {
@@ -86,6 +92,7 @@ VSOut vsmain(VSIn i) {
     o.face = i.face;
     o.rest = i.rest;
     o.gbox = i.gbox;
+    o.letter = i.letter;
     return o;
 }
 
@@ -445,12 +452,23 @@ float apply_side_groove(uint slot, float z, inout float3 on) {
     return 1.0 - saturate(groove_dark) * h;
 }
 
+// 文字ごとの質感の番号 (core の letter_material_id)。文字そのもの (layer 0) だけ、0 = 変えない
+uint letter_material_id(uint face, uint letter) {
+    if (((face >> 16) & 0xff) != 0u || letter >= 1024u) return 0u;
+    uint4 w4 = letter_ids[letter >> 5];
+    uint c = (letter >> 3) & 3u;
+    uint word = c == 0u ? w4.x : (c == 1u ? w4.y : (c == 2u ? w4.z : w4.w));
+    return min((word >> ((letter & 7u) * 4u)) & 0xfu, 3u);
+}
+
 // 乗算済みαで出す (半透明の文字は ONE, INV_SRC_ALPHA で重ねる。post.hlsl で割り戻す)
 float4 psmain(VSOut i) : SV_Target {
     uint slot = mesh_material_slot(i.face);
-    Material m = materials[slot];
+    uint lid = letter_material_id(i.face, i.letter);
+    Material m = lid != 0u ? letter_mats[(lid - 1u) * 4u + (slot & 3u)] : materials[slot];
     float3 N = normalize(i.nrm);
-    apply_gradient(slot, i.rest, i.gbox, m);  // 多色グラデーション (動かす前の位置で決める)
+    // 多色グラデーション (動かす前の位置で決める)。文字ごとの質感の文字は「グラデーションも掛ける」ときだけ
+    if (lid == 0u || ((letter_flags.x >> (lid - 1u)) & 1u) != 0u) apply_gradient(slot, i.rest, i.gbox, m);
     bool grooved = view_mode == 0 && groove_count != 0u && ((groove_mask >> slot) & 1u) != 0u;
     float groove_occ = 1.0;
     if (view_mode == 0 && (patterns[0].type != 0 || patterns[1].type != 0 || grooved)) {

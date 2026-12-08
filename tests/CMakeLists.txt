@@ -26,6 +26,7 @@ add_executable(text3d_core_tests
   test_supersample.cpp
   test_depth_of_field.cpp
   test_side_groove.cpp
+  test_letter_material.cpp
   test_surface_pattern.cpp
   test_tessellate.cpp
   test_text_animator.cpp

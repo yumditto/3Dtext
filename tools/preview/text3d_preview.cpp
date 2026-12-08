@@ -30,6 +30,7 @@
 #include "text3d/drop_shadow.hpp"
 #include "text3d/environment.hpp"
 #include "text3d/gradient.hpp"
+#include "text3d/letter_material.hpp"
 #include "text3d/iridescence.hpp"
 #include "text3d/layout.hpp"
 #include "text3d/lighting.hpp"
@@ -188,6 +189,15 @@ struct Options {
     ColorGradient gradient;
     // 縁取りごとのグラデーション: --border-gradient 縁取り(1〜4),角度,mul|replace,当てる所(0 前面とベベル/1 +側面/2 側面),RRGGBB@位置,...
     std::array<ColorGradient, kMaxBorderLayers> border_gradients{};
+    // 文字ごとの質感: --letter 番号(1〜3):chars|pos:対象:前面・ベベルの質感[:側面の質感[:色 RRGGBB[:grad]]]
+    //   例 --letter 1:chars:確:red:gold、--letter 2:pos:1,3-4:silver (grad で文字のグラデーションも掛ける)
+    struct Letter {
+        LetterSelect select = LetterSelect::None;
+        std::string spec, face = "red", side;
+        Vec3 tint{1, 1, 1};
+        bool gradient = false;
+    };
+    std::array<Letter, kMaxLetterMaterials> letters{};
     // 虹色の映り込み: --iridescence 強さ(0〜1)[,厚さnm[,むら(0〜1)[,むらの大きさpx[,当てる所]]]]
     IridescenceParams iridescence;
     // 文字本体の発光: --glow 強さ(1 = 100%)[,色 RRGGBB|surface[,当てる所 face|front|bevel|side|text|b1..b4|borders|all]]
@@ -341,6 +351,25 @@ bool parse(int argc, char** argv, Options& o) {
             const size_t comma = v.find(',');
             o.ao.strength = static_cast<float>(std::atof(v.substr(0, comma).c_str()));
             if (comma != std::string::npos) o.ao.radius = static_cast<float>(std::atof(v.substr(comma + 1).c_str()));
+        }
+        else if (k == "--letter") {
+            std::string v = next();
+            std::vector<std::string> fs;
+            size_t start = 0;
+            while (true) {
+                const size_t colon = v.find(':', start);
+                fs.push_back(v.substr(start, colon == std::string::npos ? std::string::npos : colon - start));
+                if (colon == std::string::npos) break;
+                start = colon + 1;
+            }
+            const int n = std::clamp(std::atoi(fs[0].c_str()), 1, kMaxLetterMaterials);
+            Options::Letter& l = o.letters[static_cast<size_t>(n - 1)];
+            l.select = fs.size() > 1 && fs[1] == "pos" ? LetterSelect::Positions : LetterSelect::Characters;
+            if (fs.size() > 2) l.spec = fs[2];
+            if (fs.size() > 3) l.face = fs[3];
+            l.side = fs.size() > 4 && !fs[4].empty() ? fs[4] : l.face;
+            if (fs.size() > 5 && !fs[5].empty()) l.tint = hex_to_linear(fs[5]);
+            l.gradient = fs.size() > 6 && fs[6] == "grad";
         }
         else if (k == "--gradient-target") {
             o.gradient.slot_mask = gradient_slot_mask(static_cast<GradientTarget>(
@@ -773,6 +802,18 @@ int main(int argc, char** argv) {
         bm.emission = o.borders[i].tint * o.borders[i].emission;
         mm.borders[i] = uniform_face_materials(bm);
     }
+    LetterMaterials letters{};
+    for (size_t k = 0; k < letters.size(); ++k) {
+        const Options::Letter& l = o.letters[k];
+        if (l.select == LetterSelect::None) continue;
+        letters[k].select = l.select;
+        letters[k].spec = utf8_to_utf32(l.spec);
+        const PbrMaterial face = tinted(material_arg(l.face, o.roughness_scale), l.tint);
+        const PbrMaterial side = tinted(material_arg(l.side, o.roughness_scale), l.tint);
+        letters[k].materials = {face, face, side, side};
+        letters[k].gradient = l.gradient;
+    }
+    const std::vector<std::uint8_t> letter_ids = letter_material_ids(utf8_to_utf32(o.text), letters);
     LightingParams lp;
     lp.env_rotation_deg = o.env_rotation;
     lp.env_intensity = o.env_intensity;
@@ -828,7 +869,8 @@ int main(int argc, char** argv) {
             const int x1 = std::min(W - 1, static_cast<int>(std::ceil(std::max({v[0].sx, v[1].sx, v[2].sx}))));
             const int y0 = std::max(0, static_cast<int>(std::floor(std::min({v[0].sy, v[1].sy, v[2].sy}))));
             const int y1 = std::min(H - 1, static_cast<int>(std::ceil(std::max({v[0].sy, v[1].sy, v[2].sy}))));
-            const PbrMaterial& face_mat = mesh_material(mm, v[0].face);
+            const PbrMaterial& face_mat = letter_mesh_material(mm, letters, letter_ids, v[0].face, tris[i].letter);
+            const int letter_id = letter_material_id(letter_ids, v[0].face, tris[i].letter);
             const int slot = mesh_material_slot(v[0].face);
             bool patterned = false;
             for (const SurfacePattern& pat : o.patterns) {
@@ -839,8 +881,9 @@ int main(int argc, char** argv) {
             gradients.borders = o.border_gradients;
             const int glayer = std::min(static_cast<int>(v[0].face.layer), kMaxBorderLayers);
             const ColorGradient* own = glayer >= 1 ? &o.border_gradients[static_cast<size_t>(glayer - 1)] : nullptr;
-            const bool graded = (o.gradient.enabled && ((text_gradient_mask(gradients) >> slot) & 1u)) ||
-                                (own && own->enabled && ((own->slot_mask >> slot) & 1u));
+            const bool letter_grad = letter_id == 0 || letters[static_cast<size_t>(letter_id - 1)].gradient;
+            const bool graded = letter_grad && ((o.gradient.enabled && ((text_gradient_mask(gradients) >> slot) & 1u)) ||
+                                                (own && own->enabled && ((own->slot_mask >> slot) & 1u)));
             const Bounds& lbox = mesh.layer_bounds[static_cast<size_t>(glayer)];
             const bool iridescent = o.iridescence.strength > 0.0f && ((o.iridescence.slot_mask >> slot) & 1u);
             const bool grooved = o.groove.count > 0 && ((o.groove.slot_mask >> slot) & 1u);

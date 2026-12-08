@@ -47,6 +47,7 @@
 #include "text3d/depth_of_field.hpp"
 #include "text3d/drop_shadow.hpp"
 #include "text3d/gradient.hpp"
+#include "text3d/letter_material.hpp"
 #include "text3d/preset_file.hpp"
 #include "text3d/iridescence.hpp"
 #include "text3d/side_groove.hpp"
@@ -140,6 +141,8 @@ struct RenderedObject {
     SurfacePatterns patterns{};  // 傷や模様
     ColorGradient gradient;      // 多色グラデーション
     std::array<ColorGradient, kMaxBorderLayers> border_gradients{};  // 縁取りごとのグラデーション
+    LetterMaterials letter_materials{};       // 文字ごとの質感
+    std::vector<std::uint8_t> letter_ids;     // 文字列での位置ごとの番号 (letter_material_ids)
     IridescenceParams iridescence;  // 虹色の映り込み
     TextGlowParams text_glow;       // 文字本体の発光 (点滅を掛けた後の強さ)
     DropShadowParams shadow;        // 文字の影
@@ -364,6 +367,44 @@ FILTER_ITEM_HIDE_RULE gradient_hide_rules[] = {
     FILTER_ITEM_HIDE_RULE(L"グラデーションの角度", L"グラデーション", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0),
     FILTER_ITEM_HIDE_RULE(L"グラデーションの当てる所", L"グラデーション", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0),
 };
+
+// 文字ごとの質感 (「確」だけ赤金など)。core/include/text3d/letter_material.hpp。文字そのものの面だけ変える
+FILTER_ITEM_SELECT::ITEM letter_select_list[] = {
+    {L"使わない", static_cast<int>(LetterSelect::None)},
+    {L"文字で指定", static_cast<int>(LetterSelect::Characters)},
+    {L"何文字目で指定", static_cast<int>(LetterSelect::Positions)},
+    {nullptr, 0},
+};
+struct LetterMaterialItems {
+    FILTER_ITEM_GROUP group;
+    FILTER_ITEM_SELECT select;
+    FILTER_ITEM_TEXT spec;  // 「文字で指定」なら変える文字 (例: 確)、「何文字目で指定」なら 1,3-5
+    FILTER_ITEM_SELECT face;
+    FILTER_ITEM_SELECT side;
+    FILTER_ITEM_COLOR color;
+    FILTER_ITEM_CHECK gradient;  // 文字のグラデーションも掛ける
+    FILTER_ITEM_HIDE_RULE hide_items[5];  // 「使わない」なら残りを隠す
+};
+#define TEXT3D_LETTER_ITEMS(N)                                                                                          \
+    LetterMaterialItems {                                                                                               \
+        FILTER_ITEM_GROUP(L"文字の質感" #N, false), FILTER_ITEM_SELECT(L"文字の質感" #N L"::指定", 0, letter_select_list), \
+            FILTER_ITEM_TEXT(L"文字の質感" #N L"::対象", L""),                                                          \
+            FILTER_ITEM_SELECT(L"文字の質感" #N L"::前面・ベベルの質感", static_cast<int>(MaterialPreset::RedMetal),   \
+                               win::kMaterialPresetItems),                                                              \
+            FILTER_ITEM_SELECT(L"文字の質感" #N L"::側面の質感", static_cast<int>(MaterialPreset::Gold),               \
+                               win::kMaterialPresetItems),                                                              \
+            FILTER_ITEM_COLOR(L"文字の質感" #N L"::色", 0xffffff),                                                       \
+            FILTER_ITEM_CHECK(L"文字の質感" #N L"::グラデーションも掛ける", false), {                                    \
+            FILTER_ITEM_HIDE_RULE(L"文字の質感" #N L"::対象", L"文字の質感" #N L"::指定", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0), \
+            FILTER_ITEM_HIDE_RULE(L"文字の質感" #N L"::前面・ベベルの質感", L"文字の質感" #N L"::指定", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0), \
+            FILTER_ITEM_HIDE_RULE(L"文字の質感" #N L"::側面の質感", L"文字の質感" #N L"::指定", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0), \
+            FILTER_ITEM_HIDE_RULE(L"文字の質感" #N L"::色", L"文字の質感" #N L"::指定", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0), \
+            FILTER_ITEM_HIDE_RULE(L"文字の質感" #N L"::グラデーションも掛ける", L"文字の質感" #N L"::指定", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0) \
+        }                                                                                                               \
+    }
+LetterMaterialItems letter_items[kMaxLetterMaterials] = {TEXT3D_LETTER_ITEMS(1), TEXT3D_LETTER_ITEMS(2),
+                                                         TEXT3D_LETTER_ITEMS(3)};
+#undef TEXT3D_LETTER_ITEMS
 
 // 縁取り: 「縁取りの数」で使う本数を選び、使わない縁取りのグループは隠す (FILTER_ITEM_HIDE_RULE)
 FILTER_ITEM_SELECT::ITEM border_count_list[] = {
@@ -728,6 +769,11 @@ void* items[] = {
     &group_material, &face_material_item, &side_material_item, &roughness_item,
     &gradient_enable_item, &gradient_colors_item, &gradient_blend_item, &gradient_range_item, &gradient_angle_item,
     &gradient_target_item,
+#define TEXT3D_LETTER_LIST(I)                                                                                      \
+    &letter_items[I].group, &letter_items[I].select, &letter_items[I].spec, &letter_items[I].face,               \
+        &letter_items[I].side, &letter_items[I].color, &letter_items[I].gradient
+    TEXT3D_LETTER_LIST(0), TEXT3D_LETTER_LIST(1), TEXT3D_LETTER_LIST(2),
+#undef TEXT3D_LETTER_LIST
     &group_border, &border_count_item, &border_join_item,
     &border_items[0].group, &border_items[0].width, &border_items[0].step_back, &border_items[0].thickness,
     &border_items[0].bevel, &border_items[0].bevel_profile, &border_items[0].material, &border_items[0].color, &border_items[0].glow,
@@ -786,6 +832,11 @@ void* items[] = {
     &anim_hide_rules[15], &anim_hide_rules[16], &anim_hide_rules[17], &anim_hide_rules[18],
     &env_file_hide, &glow_color_hide,
     &gradient_hide_rules[0], &gradient_hide_rules[1], &gradient_hide_rules[2], &gradient_hide_rules[3], &gradient_hide_rules[4],
+#define TEXT3D_LETTER_HIDE(I)                                                                                      \
+    &letter_items[I].hide_items[0], &letter_items[I].hide_items[1], &letter_items[I].hide_items[2],              \
+        &letter_items[I].hide_items[3], &letter_items[I].hide_items[4]
+    TEXT3D_LETTER_HIDE(0), TEXT3D_LETTER_HIDE(1), TEXT3D_LETTER_HIDE(2),
+#undef TEXT3D_LETTER_HIDE
     &pattern_items[0].hide_items[0], &pattern_items[0].hide_items[1], &pattern_items[0].hide_items[2],
     &pattern_items[0].hide_items[3], &pattern_items[0].hide_items[4],
     &pattern_items[1].hide_items[0], &pattern_items[1].hide_items[1], &pattern_items[1].hide_items[2],
@@ -855,6 +906,9 @@ std::vector<LPCWSTR> preset_item_names(bool with_shape) {
                       gradient_colors_item.name, gradient_blend_item.name, gradient_range_item.name, gradient_angle_item.name,
                       gradient_target_item.name}) {
         n.push_back(x);
+    }
+    for (const LetterMaterialItems& l : letter_items) {
+        for (LPCWSTR x : {l.select.name, l.spec.name, l.face.name, l.side.name, l.color.name, l.gradient.name}) n.push_back(x);
     }
     for (const BorderItems& b : border_items) {
         if (with_shape) {
@@ -990,6 +1044,24 @@ MeshMaterials materials_from_items() {
     return m;
 }
 
+// 文字ごとの質感 (どの文字かは描くときに文字列から letter_material_ids で決める)
+LetterMaterials letter_materials_from_items() {
+    LetterMaterials out{};
+    for (int k = 0; k < kMaxLetterMaterials; ++k) {
+        const LetterMaterialItems& l = letter_items[k];
+        LetterMaterial& lm = out[static_cast<std::size_t>(k)];
+        lm.select = static_cast<LetterSelect>(std::clamp(l.select.value, 0, 2));
+        const std::wstring spec = l.spec.value ? l.spec.value : L"";
+        lm.spec = utf16_to_utf32(std::u16string(spec.begin(), spec.end()));
+        const Vec3 color = win::color_item_to_linear(l.color);
+        const PbrMaterial face = tinted(win::material_from_item(l.face.value, roughness_item.value), color);
+        const PbrMaterial side = tinted(win::material_from_item(l.side.value, roughness_item.value), color);
+        lm.materials = {face, face, side, side};
+        lm.gradient = l.gradient.value;
+    }
+    return out;
+}
+
 // 「ベベルの形」の値 → 形 (知らない値は丸み)
 BevelProfile bevel_profile_of(int value) {
     return value >= 0 && value < kBevelProfileCount ? static_cast<BevelProfile>(value) : BevelProfile::Round;
@@ -1110,6 +1182,8 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
     p.side_z = r.side_z;
     p.dof_focus_z = r.view.distance + r.dof.focus_offset;  // 注視点 (文字の中心) までの距離 + ずらし
     p.materials = r.materials;
+    p.letter_materials = r.letter_materials;
+    p.letter_ids = r.letter_ids;
     p.exposure = r.exposure;
     p.environment = r.environment.get();
     p.env_intensity = r.env_intensity;
@@ -1258,6 +1332,8 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         r.rz = static_cast<float>(rz_item.value);
         r.view = sanitize(view_item.value ? *view_item.value : ViewData{});
         r.materials = materials_from_items();
+        r.letter_materials = letter_materials_from_items();
+        if (r.source) r.letter_ids = letter_material_ids(r.source->text, r.letter_materials);
         r.gradient = gradient_from_items();
         r.border_gradients = border_gradients_from_items();
         r.exposure = static_cast<float>(exposure_item.value);
@@ -1393,7 +1469,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.24.0 (border gradients)",
+    L"text3d_b v0.25.0 (per-letter materials)",
     items,
     func_proc_video,
     nullptr,
@@ -1869,7 +1945,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.24.0 (border gradients)",
+    L"text3d_b v0.25.0 (per-letter materials)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

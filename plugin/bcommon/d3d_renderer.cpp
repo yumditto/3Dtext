@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <iterator>
@@ -105,13 +106,21 @@ struct SceneConstants {
     float bgrad_box[kMaxBorderLayers][4];          // 範囲 = 縁取りの外接矩形 (lo.x, lo.y, hi.x, hi.y)
     float bgrad_dir[kMaxBorderLayers][4];          // 向き (x, y, -, -)
     std::uint32_t bgrad_info[kMaxBorderLayers][4];  // 色の数 (0 ならなし), 当てる面のビット, 0 掛ける / 1 置き換える, -
+    // 文字ごとの質感: [(番号 - 1) * 4 + 面] の材質、文字のグラデーションも掛けるか (ビット 番号 - 1)、
+    // 位置ごとの番号 (4 ビットずつ、1 つの uint に 8 文字)
+    GpuMaterial letter_mats[kMaxLetterMaterials * 4];
+    std::uint32_t letter_flags[4];
+    std::uint32_t letter_ids[kMaxLetterMaterialLetters / 8];
 };
 static_assert(kMeshMaterialSlots == 20, "scene.hlsl の materials[] の数と合わせる");
 static_assert(kMaxSurfacePatterns == 2, "scene.hlsl の patterns[] の数と合わせる");
 static_assert(kMaxGradientStops == 8, "scene.hlsl の grad_stops[] の数と合わせる");
 static_assert(sizeof(SceneConstants) == 176 + 48 * kMeshMaterialSlots + 48 + 32 * kMaxSurfacePatterns + 16 * kMaxGradientStops + 48 + 32 + 32 + 32 + 16 * (kMaxBorderLayers + 1) +
-              16 * kMaxGradientStops * kMaxBorderLayers + 48 * kMaxBorderLayers);
+              16 * kMaxGradientStops * kMaxBorderLayers + 48 * kMaxBorderLayers + 48 * 4 * kMaxLetterMaterials + 16 +
+              4 * (kMaxLetterMaterialLetters / 8));
 static_assert(kMaxBorderLayers == 4, "scene.hlsl の bgrad_* の数と合わせる");
+static_assert(kMaxLetterMaterials == 3 && kMaxLetterMaterialLetters == 1024, "scene.hlsl の letter_* の数と合わせる");
+static_assert(offsetof(SceneConstants, letter_ids) % 16 == 0);
 
 GpuMaterial to_gpu(const PbrMaterial& m) {
     return {{m.base_color.x, m.base_color.y, m.base_color.z}, m.metallic, m.roughness,
@@ -326,7 +335,7 @@ std::uint32_t pack_face(FaceId f) {
 GpuVertex to_gpu(const MeshVertex& v) {
     return {v.pos.x,     v.pos.y,     v.pos.z,      v.normal.x,   v.normal.y,   v.normal.z,
             pack_face(v.face), v.rest.x, v.rest.y, v.rest.z,
-            {v.glyph_lo_x, v.glyph_lo_y, v.glyph_hi_x, v.glyph_hi_y}};
+            {v.glyph_lo_x, v.glyph_lo_y, v.glyph_hi_x, v.glyph_hi_y}, v.letter};
 }
 
 }  // namespace
@@ -493,8 +502,9 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
         {"FACEID", 0, DXGI_FORMAT_R32_UINT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"RESTPOS", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"GLYPHBOX", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 40, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"LETTER", 0, DXGI_FORMAT_R32_UINT, 0, 56, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
-    static_assert(sizeof(GpuVertex) == 56);
+    static_assert(sizeof(GpuVertex) == 60);
     hr = device->CreateInputLayout(elements, static_cast<UINT>(std::size(elements)), vs->GetBufferPointer(),
                                    vs->GetBufferSize(), &layout_);
     if (FAILED(hr)) {
@@ -1363,6 +1373,20 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
                 c.bgrad_box[l][1] = params.border_gradient_lo[li].y;
                 c.bgrad_box[l][2] = params.border_gradient_hi[li].x;
                 c.bgrad_box[l][3] = params.border_gradient_hi[li].y;
+            }
+            // 文字ごとの質感
+            for (int k = 0; k < kMaxLetterMaterials; ++k) {
+                const LetterMaterial& lm = params.letter_materials[static_cast<std::size_t>(k)];
+                c.letter_mats[k * 4 + 0] = to_gpu(lm.materials.front);
+                c.letter_mats[k * 4 + 1] = to_gpu(lm.materials.bevel);
+                c.letter_mats[k * 4 + 2] = to_gpu(lm.materials.side);
+                c.letter_mats[k * 4 + 3] = to_gpu(lm.materials.back);
+                if (lm.gradient) c.letter_flags[0] |= 1u << k;
+            }
+            const std::size_t nl = std::min(params.letter_ids.size(), kMaxLetterMaterialLetters);
+            for (std::size_t i = 0; i < nl; ++i) {
+                const std::uint32_t id = std::min<std::uint32_t>(params.letter_ids[i], kMaxLetterMaterials);
+                c.letter_ids[i / 8] |= id << ((i % 8) * 4);
             }
         }
         {

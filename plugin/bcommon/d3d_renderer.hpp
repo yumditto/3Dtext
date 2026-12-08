@@ -25,6 +25,7 @@
 #include "text3d/side_groove.hpp"
 #include "text3d/surface_pattern.hpp"
 #include "text3d/gradient.hpp"
+#include "text3d/letter_material.hpp"
 #include "text3d/iridescence.hpp"
 #include "text3d/text_glow.hpp"
 #include "text3d/ambient_occlusion.hpp"
@@ -44,6 +45,7 @@ struct GpuVertex {
     std::uint32_t face;
     float rx, ry, rz;    // 文字アニメで動かす前の位置 (MeshVertex::rest)。模様・グラデーションに使う
     float glyph_box[4];  // 文字の外接矩形 (lo.x, lo.y, hi.x, hi.y)。グラデーションの「文字ごと」に使う
+    std::uint32_t letter;  // 文字列での位置 (MeshVertex::letter)。文字ごとの質感に使う
 };
 
 std::vector<GpuVertex> to_gpu_vertices(const TriangleList& tris);
@@ -100,6 +102,10 @@ struct FrameParams {
     // 範囲はその縁取りの外接矩形 (TextMesh::layer_bounds[i + 1] の xy)
     std::array<ColorGradient, kMaxBorderLayers> border_gradients{};
     std::array<Vec2, kMaxBorderLayers> border_gradient_lo{}, border_gradient_hi{};
+    // 文字ごとの質感 (core/include/text3d/letter_material.hpp)。letter_ids = letter_material_ids(文字列, letter_materials)。
+    // 空なら変えない
+    LetterMaterials letter_materials{};
+    std::vector<std::uint8_t> letter_ids;
     IridescenceParams iridescence;  // 虹色の映り込み (core/include/text3d/iridescence.hpp)。strength 0 ならなし
     AoParams ao;                    // すき間の陰り (core/include/text3d/ambient_occlusion.hpp)。strength 0 ならなし
     // 投影のパラメータ (view_proj を作った perspective_px の値)。AO で深度から位置を戻すのに使う。0 なら AO なし
