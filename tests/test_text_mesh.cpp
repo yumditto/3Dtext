@@ -167,6 +167,21 @@ TEST_CASE("build_text_mesh: 縁取りは全文字でつながった形で、外�
     }
     for (const auto& v : m.glyphs[0].caps) CHECK(v.face.layer == 0);
     CHECK(concat_triangles(m).size() / 3 == m.triangle_count);
+    // 側面の奥行きの範囲 (縁ごと): 側面の頂点の z の最小・最大
+    for (int layer = 0; layer <= 2; ++layer) {
+        CAPTURE(layer);
+        float lo = 1e30f, hi = -1e30f;
+        for (const MeshVertex& v : concat_triangles(m)) {
+            if (v.face.group != FaceGroup::Side || v.face.layer != layer) continue;
+            lo = std::min(lo, v.pos.z);
+            hi = std::max(hi, v.pos.z);
+        }
+        REQUIRE(hi > lo);
+        CHECK(m.side_z[static_cast<size_t>(layer)].x == lo);
+        CHECK(m.side_z[static_cast<size_t>(layer)].y == hi);
+    }
+    CHECK(m.side_z[3].x == 0.0f);
+    CHECK(m.side_z[3].y == 0.0f);
 }
 
 TEST_CASE("build_text_mesh: 動かす前の位置と文字の外接矩形を頂点に付ける") {

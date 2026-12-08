@@ -49,6 +49,7 @@
 #include "text3d/gradient.hpp"
 #include "text3d/preset_file.hpp"
 #include "text3d/iridescence.hpp"
+#include "text3d/side_groove.hpp"
 #include "text3d/supersample.hpp"
 #include "text3d/surface_pattern.hpp"
 #include "text3d/text_animator.hpp"
@@ -143,6 +144,8 @@ struct RenderedObject {
     DropShadowParams shadow;        // 文字の影
     AoParams ao;                    // すき間の陰り
     DofParams dof;                  // 被写界深度
+    SideGrooveParams side_groove;   // 側面の溝
+    std::array<Vec2, kMaxBorderLayers + 1> side_z{};  // 側面の奥行きの範囲 (TextMesh::side_z)
     bool culling = true;
     int out_width = 1920, out_height = 1080;
 };
@@ -568,6 +571,18 @@ auto group_ao = FILTER_ITEM_GROUP(L"すき間の陰り", false);
 auto ao_strength_item = FILTER_ITEM_TRACK(L"陰り::強さ(%)", 0.0, 0.0, 100.0, 0.1, L"なし");
 auto ao_radius_item = FILTER_ITEM_TRACK(L"陰り::範囲(px)", 24.0, 1.0, 500.0, 0.1);
 
+// 側面の溝: 厚い側面をぐるっと回る細い線 (形は変えず、法線の傾きと暗さで描く)
+FILTER_ITEM_SELECT::ITEM groove_target_list[] = {
+    {L"文字と縁取りの側面", 0}, {L"文字の側面", 1}, {L"縁取りの側面", 2}, {L"縁取り1の側面", 3},
+    {L"縁取り2の側面", 4},     {L"縁取り3の側面", 5}, {L"縁取り4の側面", 6}, {nullptr, 0},
+};
+auto group_groove = FILTER_ITEM_GROUP(L"側面の溝", false);
+auto groove_count_item = FILTER_ITEM_TRACK(L"溝::本数", 0.0, 0.0, static_cast<double>(kMaxSideGrooves), 1.0, L"なし");
+auto groove_width_item = FILTER_ITEM_TRACK(L"溝::幅(px)", 6.0, 0.1, 200.0, 0.1);
+auto groove_depth_item = FILTER_ITEM_TRACK(L"溝::深さ(px)", 2.0, 0.0, 50.0, 0.1);
+auto groove_dark_item = FILTER_ITEM_TRACK(L"溝::暗さ(%)", 60.0, 0.0, 100.0, 0.1);
+auto groove_target_item = FILTER_ITEM_SELECT(L"溝::当てる所", 0, groove_target_list);
+
 // 被写界深度 (DOF): ピントの位置から奥行きが離れた所をぼかす。ピントの位置は文字の中心 (視点の注視点) からのずれ
 auto group_dof = FILTER_ITEM_GROUP(L"被写界深度", false);
 auto dof_blur_item = FILTER_ITEM_TRACK(L"被写界深度::ぼけ(px)", 0.0, 0.0, 200.0, 0.1, L"なし");
@@ -693,6 +708,7 @@ void* items[] = {
     &group_text_glow, &glow_strength_item, &glow_mode_item, &glow_color_item, &glow_target_item, &glow_pulse_speed_item,
     &glow_pulse_depth_item,
     &group_ao, &ao_strength_item, &ao_radius_item,
+    &group_groove, &groove_count_item, &groove_width_item, &groove_depth_item, &groove_dark_item, &groove_target_item,
     &group_dof, &dof_blur_item, &dof_focus_item, &dof_range_item, &dof_falloff_item,
     &group_shadow, &shadow_opacity_item, &shadow_color_item, &shadow_distance_item, &shadow_angle_item, &shadow_blur_item,
     &group_preset, &preset_with_shape_item, &preset_save_item, &preset_load_item,
@@ -802,7 +818,8 @@ std::vector<LPCWSTR> preset_item_names(bool with_shape) {
                       glow_target_item.name, glow_pulse_speed_item.name, glow_pulse_depth_item.name,
                       shadow_opacity_item.name, shadow_color_item.name, shadow_distance_item.name, shadow_angle_item.name,
                       shadow_blur_item.name, ao_strength_item.name, ao_radius_item.name, dof_blur_item.name,
-                      dof_focus_item.name, dof_range_item.name, dof_falloff_item.name}) {
+                      dof_focus_item.name, dof_range_item.name, dof_falloff_item.name, groove_count_item.name,
+                      groove_width_item.name, groove_depth_item.name, groove_dark_item.name, groove_target_item.name}) {
         n.push_back(x);
     }
     for (const PatternItems& p : pattern_items) {
@@ -1005,6 +1022,8 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
     p.proj_far = fc.far_z;
     p.ao = r.ao;
     p.dof = r.dof;
+    p.side_groove = r.side_groove;
+    p.side_z = r.side_z;
     p.dof_focus_z = r.view.distance + r.dof.focus_offset;  // 注視点 (文字の中心) までの距離 + ずらし
     p.materials = r.materials;
     p.exposure = r.exposure;
@@ -1209,6 +1228,12 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         }
         r.ao.strength = static_cast<float>(std::clamp(ao_strength_item.value, 0.0, 100.0) / 100.0);
         r.ao.radius = static_cast<float>(ao_radius_item.value);
+        r.side_groove.count = static_cast<int>(std::lround(std::clamp(groove_count_item.value, 0.0, static_cast<double>(kMaxSideGrooves))));
+        r.side_groove.width = static_cast<float>(groove_width_item.value);
+        r.side_groove.depth = static_cast<float>(groove_depth_item.value);
+        r.side_groove.darkness = static_cast<float>(std::clamp(groove_dark_item.value, 0.0, 100.0) / 100.0);
+        r.side_groove.slot_mask = side_groove_slot_mask(std::clamp(groove_target_item.value, 0, kSideGrooveTargetCount - 1));
+        if (r.source && r.source->mesh) r.side_z = r.source->mesh->side_z;
         r.dof.blur = static_cast<float>(std::clamp(dof_blur_item.value, 0.0, static_cast<double>(kDofMaxBlur)));
         r.dof.focus_offset = static_cast<float>(dof_focus_item.value);
         r.dof.focus_range = static_cast<float>(std::max(0.0, dof_range_item.value));
@@ -1277,7 +1302,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.21.0 (bevel scan removed)",
+    L"text3d_b v0.22.0 (side grooves)",
     items,
     func_proc_video,
     nullptr,
@@ -1753,7 +1778,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.21.0 (bevel scan removed)",
+    L"text3d_b v0.22.0 (side grooves)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

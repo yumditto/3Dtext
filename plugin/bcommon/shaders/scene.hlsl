@@ -43,6 +43,10 @@ cbuffer Scene : register(b0) {
     // 文字本体の発光 (core/include/text3d/text_glow.hpp)。glow_strength 0 ならなし。点滅は CPU で掛けてある
     float3 glow_color;    float glow_strength;
     uint glow_mask;       uint glow_mode;      float2 glow_pad;  // 0 指定の色 / 1 面の色
+    // 側面の溝 (core/include/text3d/side_groove.hpp)。groove_count 0 ならなし
+    uint groove_count;    float groove_width;  float groove_depth;  float groove_dark;
+    uint groove_mask;     float3 groove_pad;
+    float4 groove_range[5];  // 縁ごとの側面の奥行きの範囲 (z0, z1)。core の TextMesh::side_z
 };
 
 Texture2D<float4> env_map : register(t0);
@@ -399,16 +403,38 @@ void apply_text_glow(uint slot, inout Material m) {
     }
 }
 
+// 側面の溝 (core の side_groove_shade / apply_side_groove と同じ)。on (回転前の法線) を傾け、光に掛ける倍率を返す
+float apply_side_groove(uint slot, float z, inout float3 on) {
+    if (groove_count == 0u || ((groove_mask >> slot) & 1u) == 0u) return 1.0;
+    float2 range = groove_range[min(slot / 4u, 4u)].xy;
+    int n = (int)min(groove_count, 8u);
+    if (!(range.y > range.x) || !(groove_width > 0.0)) return 1.0;
+    float spacing = (range.y - range.x) / (float)(n + 1);
+    float k = clamp(round((z - range.x) / spacing), 1.0, (float)n);
+    float zc = range.x + k * spacing;
+    float hw = min(groove_width * 0.5, spacing * 0.5);
+    float u = (z - zc) / hw;
+    if (!(abs(u) < 1.0)) return 1.0;
+    float h = 0.5 + 0.5 * cos(PI * u);
+    float dh_du = -0.5 * PI * sin(PI * u);
+    float tilt = groove_depth * dh_du / hw;
+    if (tilt != 0.0) on = normalize(float3(on.x, on.y, on.z + tilt));
+    return 1.0 - saturate(groove_dark) * h;
+}
+
 // 乗算済みαで出す (半透明の文字は ONE, INV_SRC_ALPHA で重ねる。post.hlsl で割り戻す)
 float4 psmain(VSOut i) : SV_Target {
     uint slot = mesh_material_slot(i.face);
     Material m = materials[slot];
     float3 N = normalize(i.nrm);
     apply_gradient(slot, i.rest, i.gbox, m);  // 多色グラデーション (動かす前の位置で決める)
-    if (view_mode == 0 && (patterns[0].type != 0 || patterns[1].type != 0)) {
-        // 傷や模様: 動かす前の位置で法線・色・粗さを変え、法線を world で回す
+    bool grooved = view_mode == 0 && groove_count != 0u && ((groove_mask >> slot) & 1u) != 0u;
+    float groove_occ = 1.0;
+    if (view_mode == 0 && (patterns[0].type != 0 || patterns[1].type != 0 || grooved)) {
+        // 傷や模様・側面の溝: 動かす前の位置で法線・色・粗さを変え、法線を world で回す
         float3 on = normalize(i.onrm);
         apply_patterns(slot, i.rest, on, m);
+        groove_occ = apply_side_groove(slot, i.rest.z, on);
         N = normalize(mul((float3x3)world, on));
     }
     apply_text_glow(slot, m);  // 文字本体の発光
@@ -463,6 +489,7 @@ float4 psmain(VSOut i) : SV_Target {
                              crystal_through(V, N, ior + disp, rough).b);
         color += seen * m.base_color * tt.x;
     }
+    color *= groove_occ;  // 側面の溝の奥 (光だけ暗くする)
     color += m.emission;  // 発光
     color += shine_light(i.opos, slot);  // シャイン
     // 乗算済み: 透けて見える分は色を足していないので、αだけ下げる

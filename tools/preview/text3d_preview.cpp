@@ -36,6 +36,7 @@
 #include "text3d/pbr.hpp"
 #include "text3d/render_order.hpp"
 #include "text3d/shine.hpp"
+#include "text3d/side_groove.hpp"
 #include "text3d/surface_pattern.hpp"
 #include "text3d/text_animator.hpp"
 #include "text3d/text_glow.hpp"
@@ -195,6 +196,8 @@ struct Options {
     AoParams ao;
     // 被写界深度: --dof ぼけpx[,ピントの位置px[,ピントの範囲px[,ぼけきる奥行きpx]]]
     DofParams dof;
+    // 側面の溝: --groove 本数[,幅px[,深さpx[,暗さ(0〜1)[,当てる所 0〜6]]]]
+    SideGrooveParams groove;
     std::string out = "preview.ppm";
     // 項目を少しずつ動かしたときの形の作り直しの時間を測る (size / depth / bevel-width / bevel-depth / borderN)
     std::string bench;
@@ -336,6 +339,22 @@ bool parse(int argc, char** argv, Options& o) {
             const size_t comma = v.find(',');
             o.ao.strength = static_cast<float>(std::atof(v.substr(0, comma).c_str()));
             if (comma != std::string::npos) o.ao.radius = static_cast<float>(std::atof(v.substr(comma + 1).c_str()));
+        }
+        else if (k == "--groove") {
+            std::string v = next();
+            std::vector<float> fs;
+            size_t start = 0;
+            while (true) {
+                const size_t comma = v.find(',', start);
+                fs.push_back(static_cast<float>(std::atof(v.substr(start, comma == std::string::npos ? std::string::npos : comma - start).c_str())));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+            o.groove.count = static_cast<int>(fs[0]);
+            if (fs.size() > 1) o.groove.width = fs[1];
+            if (fs.size() > 2) o.groove.depth = fs[2];
+            if (fs.size() > 3) o.groove.darkness = fs[3];
+            o.groove.slot_mask = side_groove_slot_mask(fs.size() > 4 ? static_cast<int>(fs[4]) : 0);
         }
         else if (k == "--dof") {
             std::string v = next();
@@ -799,6 +818,8 @@ int main(int argc, char** argv) {
             }
             const bool graded = o.gradient.enabled && ((o.gradient.slot_mask >> slot) & 1u);
             const bool iridescent = o.iridescence.strength > 0.0f && ((o.iridescence.slot_mask >> slot) & 1u);
+            const bool grooved = o.groove.count > 0 && ((o.groove.slot_mask >> slot) & 1u);
+            const Vec2 side_range = mesh.side_z[std::min<std::size_t>(v[0].face.layer, kMaxBorderLayers)];
             const MeshVertex& gv = tris[i];  // 文字の外接矩形は三角形の中で同じ
             const Vec2 gbox_lo = o.gradient.range == GradientRange::PerGlyph ? Vec2{gv.glyph_lo_x, gv.glyph_lo_y}
                                                                              : Vec2{mesh.letters_bounds.min.x, mesh.letters_bounds.min.y};
@@ -833,14 +854,25 @@ int main(int argc, char** argv) {
                         if (graded) apply_gradient(o.gradient, slot, rp, gbox_lo, gbox_hi, mat);
                         if (iridescent) apply_iridescence(o.iridescence, slot, rp, mat);
                     }
-                    if (patterned) {
+                    float groove_occ = 1.0f;
+                    if (patterned || grooved) {
                         const Vec3 op = (v[0].rest * a + v[1].rest * b + v[2].rest * c) * s;
                         Vec3 on = normalize((v[0].onrm * a + v[1].onrm * b + v[2].onrm * c) * s);
-                        apply_surface_patterns(o.patterns, slot, op, on, mat);
+                        if (patterned) apply_surface_patterns(o.patterns, slot, op, on, mat);
+                        // 側面の溝 (GPU の scene.hlsl の apply_side_groove と同じ): 模様の後に傾ける
+                        if (grooved) groove_occ = apply_side_groove(o.groove, slot, op.z, side_range, on);
                         n = rot * on;
                     }
                     apply_text_glow(o.glow, slot, mat);  // 文字本体の発光 (グラデーション・模様の後の色)
-                    Vec3 col = shade_surface(mat, n, cam.eye - wpos, env, lp);
+                    Vec3 col;
+                    if (groove_occ < 1.0f) {
+                        // 溝の奥は光だけ暗くする (発光はそのまま)
+                        PbrMaterial lit = mat;
+                        lit.emission = {};
+                        col = shade_surface(lit, n, cam.eye - wpos, env, lp) * groove_occ + mat.emission * lp.exposure;
+                    } else {
+                        col = shade_surface(mat, n, cam.eye - wpos, env, lp);
+                    }
                     Vec3 nn = normalize(n);
                     const Vec3 vv = normalize(cam.eye - wpos);
                     if (dot(nn, vv) < 0.0f) nn = -nn;

@@ -22,6 +22,7 @@
 #include "text3d/mesh.hpp"
 #include "text3d/pbr.hpp"
 #include "text3d/shine.hpp"
+#include "text3d/side_groove.hpp"
 #include "text3d/surface_pattern.hpp"
 #include "text3d/gradient.hpp"
 #include "text3d/iridescence.hpp"
@@ -109,6 +110,9 @@ struct FrameParams {
     DofParams dof;
     float dof_focus_z = 1024.0f;
     DropShadowParams shadow;        // 文字の影 (core/include/text3d/drop_shadow.hpp)。opacity 0 ならなし
+    // 側面の溝 (core/include/text3d/side_groove.hpp)。count 0 ならなし。side_z は TextMesh::side_z (縁ごとの側面の奥行きの範囲)
+    SideGrooveParams side_groove;
+    std::array<Vec2, kMaxBorderLayers + 1> side_z{};
     TextGlowParams text_glow;       // 文字本体の発光。strength 0 ならなし。点滅 (text_glow_pulse) は掛けてから渡す
     StateGuard guard = StateGuard::Swap;
     bool measure_gpu = false;  // GPU の完了を待って時間を測る (重くなる)

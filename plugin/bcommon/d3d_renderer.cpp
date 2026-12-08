@@ -93,11 +93,18 @@ struct SceneConstants {
     std::uint32_t glow_mask;
     std::uint32_t glow_mode;  // 0 指定の色 / 1 面の色
     float glow_pad[2];
+    std::uint32_t groove_count;  // 側面の溝 (core/include/text3d/side_groove.hpp)。0 ならなし
+    float groove_width;
+    float groove_depth;
+    float groove_dark;
+    std::uint32_t groove_mask;
+    float groove_pad[3];
+    float groove_range[kMaxBorderLayers + 1][4];  // 縁ごとの側面の奥行きの範囲 (z0, z1, -, -)
 };
 static_assert(kMeshMaterialSlots == 20, "scene.hlsl の materials[] の数と合わせる");
 static_assert(kMaxSurfacePatterns == 2, "scene.hlsl の patterns[] の数と合わせる");
 static_assert(kMaxGradientStops == 8, "scene.hlsl の grad_stops[] の数と合わせる");
-static_assert(sizeof(SceneConstants) == 176 + 48 * kMeshMaterialSlots + 48 + 32 * kMaxSurfacePatterns + 16 * kMaxGradientStops + 48 + 32 + 32);
+static_assert(sizeof(SceneConstants) == 176 + 48 * kMeshMaterialSlots + 48 + 32 * kMaxSurfacePatterns + 16 * kMaxGradientStops + 48 + 32 + 32 + 32 + 16 * (kMaxBorderLayers + 1));
 
 GpuMaterial to_gpu(const PbrMaterial& m) {
     return {{m.base_color.x, m.base_color.y, m.base_color.z}, m.metallic, m.roughness,
@@ -1339,6 +1346,16 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
             c.glow_color[2] = gp.color.z;
             c.glow_mask = gp.slot_mask;
             c.glow_mode = gp.mode == TextGlowColor::Surface ? 1u : 0u;
+            const SideGrooveParams& sg = params.side_groove;
+            c.groove_count = static_cast<std::uint32_t>(std::clamp(sg.count, 0, kMaxSideGrooves));
+            c.groove_width = std::isfinite(sg.width) ? std::max(sg.width, 0.0f) : 0.0f;
+            c.groove_depth = std::isfinite(sg.depth) ? std::max(sg.depth, 0.0f) : 0.0f;
+            c.groove_dark = std::isfinite(sg.darkness) ? std::clamp(sg.darkness, 0.0f, 1.0f) : 0.0f;
+            c.groove_mask = sg.slot_mask;
+            for (int l = 0; l <= kMaxBorderLayers; ++l) {
+                c.groove_range[l][0] = params.side_z[static_cast<std::size_t>(l)].x;
+                c.groove_range[l][1] = params.side_z[static_cast<std::size_t>(l)].y;
+            }
         }
         std::memcpy(mapped.pData, &c, sizeof(c));
         ctx->Unmap(scene_cb_.Get(), 0);
