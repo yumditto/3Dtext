@@ -740,7 +740,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.5.0 (glow borders, bloom)",
+    L"text3d_b v0.5.1 (glow borders, bloom)",
     items,
     func_proc_video,
     nullptr,
@@ -782,6 +782,11 @@ struct EditorState {
     bool initialized = false;
     int shown_frame = -1;  // 表示中のフレーム (シーン基準)
     AnimCache anim_cache;  // 文字アニメをかけた頂点
+    // 再生中: 開始時のカーソルの位置。カーソル (get_edit_info().frame) が再生に合わせて動かない場合は
+    // 「フィルタが最後に描いたフレーム」を表示する (12/08 ゆむさん報告: 文字アニメを付けて再生するとエディタが動かない)
+    int play_start_cursor = -1;
+    bool play_cursor_moved = false;
+    bool play_cursor_logged = false;
 };
 EditorState g_ed;
 
@@ -846,8 +851,15 @@ bool current_object(RenderedObject& out) {
         return true;
     }
     if (!g_ed.focus || !g_ed.focus_is_ours) return false;
-    g_ed.shown_frame = cursor_frame();
-    return find_frame(g_ed.focus, g_ed.shown_frame, out);
+    const int cursor = cursor_frame();
+    int frame = cursor;
+    if (g_ed.edit_state == EDIT_HANDLE::EDIT_STATE_PLAY) {
+        if (cursor != g_ed.play_start_cursor) g_ed.play_cursor_moved = true;
+        // カーソルが動かない間は、フィルタが最後に描いたフレーム (先読みの分だけ少し先を見せることがある)
+        if (!g_ed.play_cursor_moved) frame = -1;
+    }
+    g_ed.shown_frame = cursor;
+    return find_frame(g_ed.focus, frame, out);
 }
 
 void refresh_focus();
@@ -983,8 +995,19 @@ void refresh_focus() {
     // 再生中はタイマーで現在のフレームを見て、変わったら描き直す
     if (g_ed.window) {
         if (g_ed.edit_state == EDIT_HANDLE::EDIT_STATE_PLAY) {
+            if (g_ed.play_start_cursor < 0) {
+                g_ed.play_start_cursor = cursor_frame();
+                g_ed.play_cursor_moved = false;
+            }
             SetTimer(g_ed.window, kPlayTimer, kPlayTimerMs, nullptr);
         } else {
+            // 再生が終わった: カーソルが動いていたかを一度だけログに出す (仮定の確認用)
+            if (g_ed.play_start_cursor >= 0 && !g_ed.play_cursor_logged) {
+                g_ed.play_cursor_logged = true;
+                log_info(g_ed.play_cursor_moved ? L"[text3d_b] 再生中: get_edit_info のカーソルは再生に合わせて動く"
+                                                : L"[text3d_b] 再生中: get_edit_info のカーソルは動かない (最後に描いたフレームを表示)");
+            }
+            g_ed.play_start_cursor = -1;
             KillTimer(g_ed.window, kPlayTimer);
         }
     }
@@ -1192,7 +1215,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.5.0 (glow borders, bloom)",
+    L"text3d_b v0.5.1 (glow borders, bloom)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

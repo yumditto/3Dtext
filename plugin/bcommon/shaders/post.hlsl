@@ -19,6 +19,11 @@ float4 vsmain(uint id : SV_VertexID) : SV_Position {
     return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
 }
 
+// 画素ごとの揺らぎ -0.5〜0.5 (interleaved gradient noise, Jimenez 2014)
+float dither(float2 p) {
+    return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))) - 0.5;
+}
+
 float3 aces(float3 x) {
     return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
 }
@@ -36,5 +41,12 @@ float4 psmain(float4 pos : SV_Position) : SV_Target {
     float3 rgb = max(c.rgb / c.a, 0.0);
     rgb = tonemap ? aces(rgb) : saturate(rgb);
     rgb = pow(rgb, gamma);
-    return float4(rgb * c.a, c.a);
+    float4 o = float4(rgb * c.a, c.a);
+    if (bloom_intensity > 0.0) {
+        // にじみの薄い所が 8 ビットで段 (輪) にならないよう、1/255 未満の揺らぎを足す (12/08 実機画像で輪が見えた)
+        float n = dither(pos.xy) / 255.0;
+        o.a = saturate(o.a + n);
+        o.rgb = min(max(o.rgb + n, 0.0), o.a);  // 乗算済みα: 色は不透明度を超えない
+    }
+    return o;
 }
