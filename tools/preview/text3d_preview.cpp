@@ -672,6 +672,10 @@ int main(int argc, char** argv) {
                 const TextMesh m = build_text_mesh(text32, src, p, use_cache ? &cache : nullptr);
                 total += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
                 if (m.empty()) std::fprintf(stderr, "empty mesh\n");
+                if (use_cache && i == kSteps) {
+                    std::fprintf(stderr, "  最後の 1 回で作り直した数: shapes=%d bevels=%d borders2d=%d borders3d=%d\n", cache.rebuilt_shapes,
+                                 cache.rebuilt_bevels, cache.borders.rebuilt_2d, cache.borders.rebuilt_3d);
+                }
             }
             return total / kSteps;
         };

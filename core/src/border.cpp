@@ -10,6 +10,8 @@
 #pragma warning(pop)
 #endif
 
+#include "clipper_transpose.hpp"
+
 #include <algorithm>
 #include <cmath>
 
@@ -24,6 +26,9 @@ namespace {
 constexpr int kClipperPrecision = 3;
 // 丸い角を折れ線にするときの最大のずれ (px)。字形の曲線の許容誤差 (0.25px) より細かくする
 constexpr double kArcTolerance = 0.05;
+// 丸い角の縁を文字の外形から一度に広げるとき、内側の外形と合わせなくてもはみ出さない太さ (px)。
+// 円弧の折れ線は本当の円より最大 kArcTolerance だけ内側にあるので、その 2 倍を取る
+constexpr float kRoundNestGap = static_cast<float>(kArcTolerance) * 2.0f;
 // とがった角を伸ばす上限 (広げる量の何倍まで)。これより鋭い角は平らに切る
 constexpr double kMiterLimit = 3.0;
 
@@ -93,15 +98,14 @@ float rise_at(const std::vector<BevelProfilePoint>& profile, float inset) {
     return profile.back().rise;
 }
 
-// 平面の輪 (face - inner) をキャップとして足す
-void append_ring_cap(TriangleList& out, const std::vector<Contour>& face, const std::vector<Contour>& inner, float z,
-                     bool front) {
+// 平面の輪 (face - inner) の三角形分割 (z によらないので、縁の 2D と一緒に覚えておく)
+FlatShape ring_shape(const std::vector<Contour>& face, const std::vector<Contour>& inner) {
     const std::vector<Contour> ring = subtract_region(face, inner);
-    if (ring.empty()) return;
+    if (ring.empty()) return {};
     Outline o;
     o.contours = ring;
     o.fill_rule = FillRule::NonZero;
-    append_cap(out, tessellate(o), z, front);
+    return tessellate(o);
 }
 
 // 内側の外形に沿って、内側を向いた壁 (溝の壁) を足す
@@ -131,8 +135,11 @@ void finish_glyph(ExtrudedGlyph& g, int layer) {
 }  // namespace
 
 std::vector<Contour> offset_region(const std::vector<Contour>& region, float distance, BorderJoin join) {
-    const Clipper2Lib::PathsD paths = to_paths(region);
+    Clipper2Lib::PathsD paths = to_paths(region);
     if (paths.empty()) return {};
+    // 横長なら x と y を入れ替えて処理する (速い。形は同じ。clipper_transpose.hpp)
+    const bool transposed = detail::clipper_wide(paths);
+    if (transposed) detail::clipper_transpose(paths, false);
     // 重なりを合わせて向きをそろえてから広げる (InflatePaths は向きのそろった入力を前提とする)
     Clipper2Lib::PathsD merged = Clipper2Lib::Union(paths, Clipper2Lib::FillRule::NonZero, kClipperPrecision);
     if (std::isfinite(distance) && distance != 0.0f && !merged.empty()) {
@@ -141,15 +148,24 @@ std::vector<Contour> offset_region(const std::vector<Contour>& region, float dis
         // 結果の向きを規約 (外周が正) にそろえる
         merged = Clipper2Lib::Union(merged, Clipper2Lib::FillRule::NonZero, kClipperPrecision);
     }
+    if (transposed) detail::clipper_transpose(merged, true);
     return to_contours(merged);
 }
 
 std::vector<Contour> subtract_region(const std::vector<Contour>& a, const std::vector<Contour>& b) {
-    const Clipper2Lib::PathsD pa = to_paths(a);
+    Clipper2Lib::PathsD pa = to_paths(a);
     if (pa.empty()) return {};
-    const Clipper2Lib::PathsD pb = to_paths(b);
-    if (pb.empty()) return to_contours(Clipper2Lib::Union(pa, Clipper2Lib::FillRule::NonZero, kClipperPrecision));
-    return to_contours(Clipper2Lib::Difference(pa, pb, Clipper2Lib::FillRule::NonZero, kClipperPrecision));
+    Clipper2Lib::PathsD pb = to_paths(b);
+    const bool transposed = detail::clipper_wide(pa);
+    if (transposed) {
+        detail::clipper_transpose(pa, false);
+        detail::clipper_transpose(pb, false);
+    }
+    Clipper2Lib::PathsD result = pb.empty() ? Clipper2Lib::Union(pa, Clipper2Lib::FillRule::NonZero, kClipperPrecision)
+                                            : Clipper2Lib::Difference(pa, pb, Clipper2Lib::FillRule::NonZero,
+                                                                      kClipperPrecision);
+    if (transposed) detail::clipper_transpose(result, true);
+    return to_contours(result);
 }
 
 bool same_contours(const std::vector<Contour>& a, const std::vector<Contour>& b) {
@@ -202,13 +218,21 @@ ExtrudeZ placed_layer_z(const BorderLayerParams& lp, const ExtrudeParams& ep, co
 
 // 縁の 3D: 押し出して奥ずらしの位置へ置き、内側に隠れる前面・背面を見える輪にする
 BorderLayerMesh build_layer_3d(int layer_number, const BorderLayerParams& lp, const ExtrudeParams& ep,
-                               const std::vector<Contour>& footprint, const FlatShape& shape, const BevelShape& bevel,
-                               const std::vector<Contour>& inner, const ExtrudeZ& inner_z, float smooth_angle_deg) {
+                               BorderBuildCache::Layer& e, const ExtrudeZ& inner_z, float smooth_angle_deg) {
     BorderLayerMesh layer;
     layer.layer = layer_number;
-    layer.footprint = footprint;
-    layer.mesh = extrude(shape, bevel, ep);
-    layer.z = extrude_z_range(ep, bevel_usable(bevel, ep));
+    layer.footprint = e.footprint;
+    layer.mesh = extrude(e.shape, e.bevel, ep);
+    layer.z = extrude_z_range(ep, bevel_usable(e.bevel, ep));
+    // 見える輪 (外形 - 内側の外形) の三角形分割。0 = 外形そのまま、1 = ベベルの内側の面。z によらないので覚えておく
+    const auto ring_of = [&e](bool bevel_face) -> const FlatShape& {
+        const int k = bevel_face ? 1 : 0;
+        if (!e.has_ring[k]) {
+            e.ring[k] = ring_shape(bevel_face ? e.bevel.face.boundaries : e.shape.boundaries, e.inner);
+            e.has_ring[k] = true;
+        }
+        return e.ring[k];
+    };
 
     // 前面を内側の前面から「奥ずらし」だけ奥へ置く
     const float step = std::isfinite(lp.step_back) ? std::max(lp.step_back, 0.0f) : 0.0f;
@@ -236,13 +260,13 @@ BorderLayerMesh build_layer_3d(int layer_number, const BorderLayerParams& lp, co
         const float z_top = z.front_bevel ? z.side_front - rise_at(profile, lp.width) : z.front;
         const float z_bottom = z.back_bevel ? z.side_back + rise_at(profile, lp.width) : z.back;
         if (front_ring) {
-            append_ring_cap(caps, z.front_bevel ? bevel.face.boundaries : shape.boundaries, inner, z.front, true);
+            append_cap(caps, ring_of(z.front_bevel), z.front, true);
             // 内側のベベルで削れたところを、内側を向いた壁でふさぐ
-            append_groove_walls(layer.mesh.walls, inner, smooth_angle_deg, z_top, std::min(inner_z.side_front, z_bottom));
+            append_groove_walls(layer.mesh.walls, e.inner, smooth_angle_deg, z_top, std::min(inner_z.side_front, z_bottom));
         }
         if (back_ring) {
-            append_ring_cap(caps, z.back_bevel ? bevel.face.boundaries : shape.boundaries, inner, z.back, false);
-            append_groove_walls(layer.mesh.walls, inner, smooth_angle_deg, std::max(inner_z.side_back, z_top), z_bottom);
+            append_cap(caps, ring_of(z.back_bevel), z.back, false);
+            append_groove_walls(layer.mesh.walls, e.inner, smooth_angle_deg, std::max(inner_z.side_back, z_top), z_bottom);
         }
         layer.mesh.caps = std::move(caps);
     }
@@ -261,7 +285,8 @@ std::vector<BorderLayerMesh> build_borders(const BorderBase& base, const BorderP
     if (params.layers.empty()) return out;
 
     // 文字の外形を合わせたもの (土台が同じなら前回のもの)
-    if (!c.has_base || !same_contours(c.base_boundaries, base.boundaries)) {
+    const bool base_same = c.has_base && same_contours(c.base_boundaries, base.boundaries);
+    if (!base_same) {
         c.base_boundaries = base.boundaries;
         c.merged = offset_region(base.boundaries, 0.0f, BorderJoin::Round);
         c.has_base = true;
@@ -274,39 +299,122 @@ std::vector<BorderLayerMesh> build_borders(const BorderBase& base, const BorderP
     const int count = std::min<int>(static_cast<int>(params.layers.size()), kMaxBorderLayers);
     if (c.layers.size() < static_cast<size_t>(kMaxBorderLayers)) c.layers.resize(kMaxBorderLayers);
 
-    // 1. 外形は内側から順に決まる (広げるのは軽い)。変わった縁は 2D を作り直す印を付ける
+    // 丸い角の縁が続く間は、文字の外形から太さの合計だけ一度に広げる (round_total = それまでの太さの合計)。
+    // 円で広げるのは足し算できるので形は同じだが、広げ直すと丸い角の点が縁ごとに倍近く増えて、後ろの縁ほど重くなる。
+    // 折れ線にした円弧は本当の円より最大 kArcTolerance だけ内側なので、太さがそれより十分あれば内側の外形は
+    // はみ出さない。細い縁だけ内側の外形と合わせる
+    const auto needs_union = [](const BorderLayerParams& lp) { return !(lp.width >= kRoundNestGap); };
+    // 文字の外形から広げる縁の 2D が前回のまま使えるか。in (内側の外形) が分かっていれば、それも比べる
+    // (1a で先に作るかを決めるときは分からないので比べない。外れても 1b で作り直す)
+    const auto round_hit = [&](const BorderBuildCache::Layer& e, const BorderLayerParams& lp, float offset,
+                               const std::vector<Contour>* in) {
+        return base_same && e.has_2d && same_layer_2d(e.params, lp) && e.smooth_angle_deg == params.smooth_angle_deg &&
+               e.from_base == offset && (!in || same_contours(e.inner, *in));
+    };
+
+    // 1a. 全部の縁が作れたとしたときの「文字の外形から広げる量」を決め、作り直す縁の外形と三角形分割を
+    //     コアに分けて先に作る (丸い角の縁どうしは互いに独立)
+    std::vector<float> planned(static_cast<size_t>(count), -1.0f);
+    {
+        bool all_round = true;
+        double total = 0.0;
+        for (int i = 0; i < count; ++i) {
+            const BorderLayerParams& lp = params.layers[static_cast<size_t>(i)];
+            if (!(lp.width >= kMinBorderWidth)) continue;
+            if (!all_round || lp.join != BorderJoin::Round) {
+                all_round = false;
+                continue;
+            }
+            total += static_cast<double>(lp.width);
+            planned[static_cast<size_t>(i)] = static_cast<float>(total);
+        }
+    }
+    std::vector<int> pre;  // 先に作る縁
+    for (int i = 0; i < count; ++i) {
+        const auto k = static_cast<size_t>(i);
+        if (planned[k] < 0.0f || needs_union(params.layers[k])) continue;
+        if (!round_hit(c.layers[k], params.layers[k], planned[k], nullptr)) pre.push_back(i);
+    }
+    std::vector<std::vector<Contour>> pre_footprint(static_cast<size_t>(count));
+    std::vector<FlatShape> pre_shape(static_cast<size_t>(count));
+    parallel_for(pre.size(), [&](size_t n) {
+        const auto k = static_cast<size_t>(pre[n]);
+        pre_footprint[k] = offset_region(c.merged, planned[k], BorderJoin::Round);
+        if (!pre_footprint[k].empty()) {
+            Outline outline;
+            outline.contours = pre_footprint[k];
+            outline.fill_rule = FillRule::NonZero;
+            pre_shape[k] = tessellate(outline);
+        }
+    });
+
+    // 1b. 外形は内側から順に決める。変わった縁は 2D を作り直す印を付ける
     std::vector<int> active;       // 使う縁 (太さのある縁) の番号 - 1
     std::vector<int> needs_2d;     // 2D (三角形分割・ベベル) を作り直す縁
     std::vector<char> hit(static_cast<size_t>(kMaxBorderLayers), 0);
+    bool all_round = true;
+    double round_total = 0.0;
     for (int i = 0; i < count; ++i) {
-        const BorderLayerParams& lp = params.layers[static_cast<size_t>(i)];
-        BorderBuildCache::Layer& e = c.layers[static_cast<size_t>(i)];
+        const auto k = static_cast<size_t>(i);
+        const BorderLayerParams& lp = params.layers[k];
+        BorderBuildCache::Layer& e = c.layers[k];
         if (!(lp.width >= kMinBorderWidth)) continue;  // NaN もここで飛ばす
+        const bool from_base = all_round && lp.join == BorderJoin::Round;
+        const float base_offset = from_base ? static_cast<float>(round_total + static_cast<double>(lp.width)) : -1.0f;
 
-        // 内側の外形・太さ・角・ベベルの 2D が同じなら前回のもの
-        const bool hit_2d = e.has_2d && same_layer_2d(e.params, lp) && e.smooth_angle_deg == params.smooth_angle_deg &&
-                            same_contours(e.inner, *inner);
-        hit[static_cast<size_t>(i)] = static_cast<char>(hit_2d);
+        // 内側の外形・太さ・角・ベベルの 2D (と、文字の外形から広げる量) が同じなら前回のもの
+        const bool hit_2d = from_base ? round_hit(e, lp, base_offset, inner)
+                                      : e.has_2d && same_layer_2d(e.params, lp) &&
+                                            e.smooth_angle_deg == params.smooth_angle_deg && e.from_base == base_offset &&
+                                            same_contours(e.inner, *inner);
+        hit[k] = static_cast<char>(hit_2d);
         if (!hit_2d) {
             ++c.rebuilt_2d;
             e = {};
             e.has_2d = true;
-            e.inner = *inner;
+            e.from_base = base_offset;
             e.params = lp;
             e.smooth_angle_deg = params.smooth_angle_deg;
-            e.footprint = offset_region(*inner, lp.width, lp.join);
-            if (!e.footprint.empty()) {
+            bool shaped = false;
+            if (from_base) {
+                if (planned[k] == base_offset && !pre_footprint[k].empty()) {
+                    // 1a で作ったもの (内側の縁がすべて作れたとき)
+                    e.footprint = std::move(pre_footprint[k]);
+                    e.shape = std::move(pre_shape[k]);
+                    shaped = true;
+                } else {
+                    e.footprint = offset_region(c.merged, base_offset, BorderJoin::Round);
+                }
+                if (needs_union(lp)) {
+                    // 細い縁: 内側の外形と合わせる (折れ線の誤差で内側がはみ出さないように)
+                    e.footprint.insert(e.footprint.end(), inner->begin(), inner->end());
+                    e.footprint = offset_region(e.footprint, 0.0f, BorderJoin::Round);
+                    shaped = false;
+                }
+            } else {
+                e.footprint = offset_region(*inner, lp.width, lp.join);
+            }
+            if (!shaped && !e.footprint.empty()) {
                 Outline outline;
                 outline.contours = e.footprint;
                 outline.fill_rule = FillRule::NonZero;
                 e.shape = tessellate(outline);
-                if (!e.shape.empty()) needs_2d.push_back(i);
             }
+            if (!e.footprint.empty() && !e.shape.empty()) needs_2d.push_back(i);
+        }
+        if (!same_contours(e.inner, *inner)) {
+            e.inner = *inner;  // 3D (見える輪・溝の壁) で使う
+            e.has_ring[0] = e.has_ring[1] = false;
         }
         // 縁が作れない・三角形分割できない縁は飛ばす (次の縁の土台は内側の外形のまま)
         if (e.footprint.empty() || e.shape.empty()) continue;
         active.push_back(i);
         inner = &e.footprint;
+        if (from_base) {
+            round_total += static_cast<double>(lp.width);
+        } else {
+            all_round = false;
+        }
     }
 
     // 2. 縁ごとのベベルの 2D は互いに独立 (重い)。コアに分けて作る
@@ -340,8 +448,8 @@ std::vector<BorderLayerMesh> build_borders(const BorderBase& base, const BorderP
         const int i = needs_3d[k];
         const BorderLayerParams& lp = params.layers[static_cast<size_t>(i)];
         BorderBuildCache::Layer& e = c.layers[static_cast<size_t>(i)];
-        e.result = build_layer_3d(i + 1, lp, layer_extrude_params(lp, base_depth, params.smooth_angle_deg), e.footprint,
-                                  e.shape, e.bevel, e.inner, e.inner_z, params.smooth_angle_deg);
+        e.result = build_layer_3d(i + 1, lp, layer_extrude_params(lp, base_depth, params.smooth_angle_deg), e, e.inner_z,
+                                  params.smooth_angle_deg);
         e.has_3d = true;
     });
     out.reserve(active.size());

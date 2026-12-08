@@ -9,7 +9,8 @@
 
 namespace text3d {
 
-// fn(0) 〜 fn(count - 1) を行う。スレッドは最大でコア数まで (count が 1 以下なら呼び出し元のスレッドだけ)。
+// fn(0) 〜 fn(count - 1) を行う。スレッドは入れ子の呼び出しも合わせて最大でコア数まで
+// (空きがなければ呼び出し元のスレッドだけで順に行う)。
 // 仕事の中で例外が出たら、全部終わったあとで最初の 1 つを投げ直す
 void parallel_for(std::size_t count, const std::function<void(std::size_t)>& fn);
 
