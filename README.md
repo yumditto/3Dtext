@@ -90,6 +90,7 @@ cmake --build build
 縁取りは `--border 太さ,奥ずらし,質感[,色 RRGGBB[,ベベル[,厚み[,発光]]]]` を内側から順に並べます (最大 4 本)。
 角の形は `--border-join round|miter|square`。
 ブルームは `--bloom 強さ,しきい値,広がり(0〜1)`。
+シャインは `--shine 強さ,位置(0〜1)[,角度[,幅[,ぼかし[,色]]]]` と `--shine-target text|all|every`。
 文字アニメは `--progress 0〜1` で有効になり、`--anim-from x,y,z,rx,ry,rz,拡大率` `--anim-opacity 0〜1` `--anim-pivot x,y,z` `--anim-unit` `--anim-order` `--anim-easing` `--anim-overlap` で指定します。
 
 ```sh
@@ -142,6 +143,7 @@ B方式の明るさの式は core の `lighting` (`shade_surface`) が基準で�
 - フェーズB3 (複数の縁取り): [docs/phaseB3-borders.md](docs/phaseB3-borders.md)
 - 文字アニメ (内蔵): [docs/text-animation.md](docs/text-animation.md)
 - フェーズB4a (発光する縁取り・ブルーム): [docs/phaseB4a-glow-bloom.md](docs/phaseB4a-glow-bloom.md)
+- フェーズB4b (シャイン): [docs/phaseB4b-shine.md](docs/phaseB4b-shine.md)
 
 ## フェーズ0 の検証
 

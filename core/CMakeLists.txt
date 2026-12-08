@@ -18,6 +18,7 @@ add_library(text3d_core STATIC
   src/pbr.cpp
   src/render_order.cpp
   src/shading.cpp
+  src/shine.cpp
   src/spike_scene.cpp
   src/tessellate.cpp
   src/text_animator.cpp

@@ -20,6 +20,7 @@
 #include "text3d/environment.hpp"
 #include "text3d/mesh.hpp"
 #include "text3d/pbr.hpp"
+#include "text3d/shine.hpp"
 #include "text3d/text_animator.hpp"
 
 namespace text3d::win {
@@ -76,6 +77,8 @@ struct FrameParams {
     float output_gamma = 1.0f / 2.2f;
     int msaa = 4;  // 1/2/4/8。使えない値は下げる
     BloomParams bloom;  // ブルーム (core/include/text3d/bloom.hpp)。intensity 0 ならなし
+    ShineParams shine;  // シャイン (core/include/text3d/shine.hpp)。strength 0 ならなし
+    float shine_center = 0.0f;  // 帯の中心 (shine_center(bounds, shine) で求めた値)
     StateGuard guard = StateGuard::Swap;
     bool measure_gpu = false;  // GPU の完了を待って時間を測る (重くなる)
 };

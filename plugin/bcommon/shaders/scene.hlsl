@@ -19,6 +19,10 @@ cbuffer Scene : register(b0) {
     float env_max_level; float3 key_dir;
     // 縁の番号 (0 = 文字, 1〜4 = 縁取り) * 4 + 面 (0 前面, 1 ベベル, 2 側面, 3 背面)。core の mesh_material_slot
     Material materials[20];
+    // シャイン (core/include/text3d/shine.hpp)。shine_strength 0 ならなし
+    float2 shine_dir;     float shine_center;   float shine_width;
+    float3 shine_color;   float shine_softness;
+    float shine_strength; uint shine_mask;      float2 shine_pad;
 };
 
 Texture2D<float4> env_map : register(t0);
@@ -33,6 +37,7 @@ struct VSIn {
 struct VSOut {
     float4 pos  : SV_Position;
     float3 wpos : WORLDPOS;
+    float3 opos : OBJPOS;  // 文字の座標 (回転前)。シャインの帯を測る
     float3 nrm  : NORMAL;
     nointerpolation uint face : FACEID;
 };
@@ -41,6 +46,7 @@ VSOut vsmain(VSIn i) {
     VSOut o;
     o.pos  = mul(world_view_proj, float4(i.pos, 1.0));
     o.wpos = mul(world, float4(i.pos, 1.0)).xyz;
+    o.opos = i.pos;
     o.nrm  = mul((float3x3)world, i.nrm);
     o.face = i.face;
     return o;
@@ -111,6 +117,17 @@ float face_alpha(uint face) {
     return 1.0 - float((face >> 24) & 0xff) / 255.0;
 }
 
+// シャインの帯の明るさ (core の shine_profile と同じ)
+float3 shine_light(float3 p, uint slot) {
+    if (shine_strength <= 0.0 || ((shine_mask >> slot) & 1u) == 0u) return float3(0, 0, 0);
+    float half_w = max(shine_width, 0.0) * 0.5;
+    if (half_w <= 0.0) return float3(0, 0, 0);
+    float d = abs(dot(p.xy, shine_dir) - shine_center);
+    float inner = half_w * (1.0 - saturate(shine_softness));
+    float t = saturate((d - inner) / max(half_w - inner, 1e-3));
+    return shine_color * (shine_strength * (1.0 - t * t * (3.0 - 2.0 * t)));
+}
+
 // 乗算済みαで出す (半透明の文字は ONE, INV_SRC_ALPHA で重ねる。post.hlsl で割り戻す)
 float4 psmain(VSOut i) : SV_Target {
     float3 N = normalize(i.nrm);
@@ -121,7 +138,8 @@ float4 psmain(VSOut i) : SV_Target {
     if (view_mode == 1) return float4(N * 0.5 + 0.5, 1.0) * alpha;          // 法線 (検証用)
     if (view_mode == 2) return float4(face_debug_color(i.face), 1.0) * alpha;  // 面の種類 (検証用)
 
-    Material m = materials[mesh_material_slot(i.face)];
+    uint slot = mesh_material_slot(i.face);
+    Material m = materials[slot];
     float rough = saturate(m.roughness);
     float metal = saturate(m.metallic);
     float n_dot_v = max(dot(N, V), 1e-4);
@@ -150,5 +168,6 @@ float4 psmain(VSOut i) : SV_Target {
     float3 diff = m.base_color * (1.0 - metal);
     color += diff * (sample_env(N, 1.0) + n_dot_l * key_light);
     color += m.emission;  // 発光
+    color += shine_light(i.opos, slot);  // シャイン
     return float4(color * exposure, 1.0) * alpha;
 }
