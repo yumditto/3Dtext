@@ -13,7 +13,9 @@
 #include <utility>
 
 #include "bspike_shaders.hpp"
+#include "text3d/ambient_occlusion.hpp"
 #include "text3d/bloom.hpp"
+#include "text3d/drop_shadow.hpp"
 #include "text3d/half.hpp"
 
 using Microsoft::WRL::ComPtr;
@@ -94,11 +96,16 @@ struct SceneConstants {
     float iri_scale;
     std::uint32_t iri_mask;
     float iri_pad[3];
+    float glow_color[3];  // 文字本体の発光 (core/include/text3d/text_glow.hpp)。点滅は掛けてある
+    float glow_strength;
+    std::uint32_t glow_mask;
+    std::uint32_t glow_mode;  // 0 指定の色 / 1 面の色
+    float glow_pad[2];
 };
 static_assert(kMeshMaterialSlots == 20, "scene.hlsl の materials[] の数と合わせる");
 static_assert(kMaxSurfacePatterns == 2, "scene.hlsl の patterns[] の数と合わせる");
 static_assert(kMaxGradientStops == 8, "scene.hlsl の grad_stops[] の数と合わせる");
-static_assert(sizeof(SceneConstants) == 176 + 48 * kMeshMaterialSlots + 48 + 48 + 32 * kMaxSurfacePatterns + 16 * kMaxGradientStops + 48 + 32);
+static_assert(sizeof(SceneConstants) == 176 + 48 * kMeshMaterialSlots + 48 + 48 + 32 * kMaxSurfacePatterns + 16 * kMaxGradientStops + 48 + 32 + 32);
 
 GpuMaterial to_gpu(const PbrMaterial& m) {
     return {{m.base_color.x, m.base_color.y, m.base_color.z}, m.metallic, m.roughness,
@@ -117,8 +124,13 @@ struct PostConstants {
     float glint_intensity;
     float out_size[2];
     float pad2[2];
+    float shadow_color[3];  // 影 (core/include/text3d/drop_shadow.hpp)。表示の色
+    float shadow_opacity;   // 0 なら影なし
+    float shadow_offset[2];  // ずらす量 (px、y 下)
+    std::uint32_t shadow_sharp;  // 1 なら t0 の α をそのまま読む (ぼかしなし)
+    float shadow_pad;
 };
-static_assert(sizeof(PostConstants) == 32);
+static_assert(sizeof(PostConstants) == 64);
 
 
 void copy_matrix(float (&dst)[16], const Mat4& m) {
@@ -140,9 +152,9 @@ std::wstring to_wide(const char* s, size_t n) {
 }
 
 bool compile(const char* src, size_t len, const char* entry, const char* target, ComPtr<ID3DBlob>& out,
-             std::wstring& error) {
+             std::wstring& error, const D3D_SHADER_MACRO* defines = nullptr) {
     ComPtr<ID3DBlob> err;
-    const HRESULT hr = D3DCompile(src, len, "text3d_bspike", nullptr, nullptr, entry, target,
+    const HRESULT hr = D3DCompile(src, len, "text3d_bspike", defines, nullptr, entry, target,
                                   D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &out, &err);
     if (FAILED(hr)) {
         error = hr_text(L"シェーダのコンパイルに失敗", hr);
@@ -164,7 +176,7 @@ struct StateSnapshot {
     ComPtr<ID3D11Buffer> vb0;
     UINT vb0_stride = 0, vb0_offset = 0;
     ComPtr<ID3D11Buffer> vs_cb0, ps_cb0;
-    ComPtr<ID3D11ShaderResourceView> ps_srv0, ps_srv1, ps_srv2;  // t0 = 環境マップ・HDR、t1 = ブルーム、t2 = グリント
+    ComPtr<ID3D11ShaderResourceView> ps_srv0, ps_srv1, ps_srv2, ps_srv3;  // t0 = 環境マップ・HDR、t1 = ブルーム、t2 = グリント、t3 = 影
     ComPtr<ID3D11SamplerState> ps_sampler0, ps_sampler1;
     ComPtr<ID3D11RasterizerState> rs;
     UINT viewport_count = 0;
@@ -190,6 +202,7 @@ struct StateSnapshot {
         ctx->PSGetShaderResources(0, 1, &ps_srv0);
         ctx->PSGetShaderResources(1, 1, &ps_srv1);
         ctx->PSGetShaderResources(2, 1, &ps_srv2);
+        ctx->PSGetShaderResources(3, 1, &ps_srv3);
         ctx->PSGetSamplers(0, 1, &ps_sampler0);
         ctx->PSGetSamplers(1, 1, &ps_sampler1);
         ctx->RSGetState(&rs);
@@ -220,6 +233,7 @@ struct StateSnapshot {
         add(ps_srv0 == o.ps_srv0, L"PS_SRV0");
         add(ps_srv1 == o.ps_srv1, L"PS_SRV1");
         add(ps_srv2 == o.ps_srv2, L"PS_SRV2");
+        add(ps_srv3 == o.ps_srv3, L"PS_SRV3");
         add(ps_sampler0 == o.ps_sampler0, L"PS_Sampler0");
         add(ps_sampler1 == o.ps_sampler1, L"PS_Sampler1");
         add(rs == o.rs, L"Rasterizer");
@@ -270,8 +284,8 @@ public:
         ctx_->VSSetConstantBuffers(0, 1, &cb);
         cb = snap_.ps_cb0.Get();
         ctx_->PSSetConstantBuffers(0, 1, &cb);
-        ID3D11ShaderResourceView* srvs[3] = {snap_.ps_srv0.Get(), snap_.ps_srv1.Get(), snap_.ps_srv2.Get()};
-        ctx_->PSSetShaderResources(0, 3, srvs);
+        ID3D11ShaderResourceView* srvs[4] = {snap_.ps_srv0.Get(), snap_.ps_srv1.Get(), snap_.ps_srv2.Get(), snap_.ps_srv3.Get()};
+        ctx_->PSSetShaderResources(0, 4, srvs);
         ID3D11SamplerState* smp[2] = {snap_.ps_sampler0.Get(), snap_.ps_sampler1.Get()};
         ctx_->PSSetSamplers(0, 2, smp);
         ctx_->RSSetState(snap_.rs.Get());
@@ -383,8 +397,10 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
 
     const auto t0 = std::chrono::steady_clock::now();
     ComPtr<ID3DBlob> vs, ps, post_vs, post_ps, bloom_vs, bloom_pre, bloom_down, bloom_up, glint_bright, glint_rowmax,
-        glint_select, glint_streak;
+        glint_select, glint_streak, shadow_down, shadow_blur, ao_ps[2], ao_blur[2], ao_apply;
     const char* scene = shaders::k_scene;
+    const char* ao = shaders::k_ao;
+    const D3D_SHADER_MACRO ao_msaa[] = {{"AO_MSAA", "1"}, {nullptr, nullptr}};
     const char* post = shaders::k_post;
     const char* bloom = shaders::k_bloom;
     if (!compile(scene, sizeof(shaders::k_scene) - 1, "vsmain", "vs_5_0", vs, report.error) ||
@@ -398,7 +414,14 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
         !compile(bloom, sizeof(shaders::k_bloom) - 1, "psglintbright", "ps_5_0", glint_bright, report.error) ||
         !compile(bloom, sizeof(shaders::k_bloom) - 1, "psglintrowmax", "ps_5_0", glint_rowmax, report.error) ||
         !compile(bloom, sizeof(shaders::k_bloom) - 1, "psglintselect", "ps_5_0", glint_select, report.error) ||
-        !compile(bloom, sizeof(shaders::k_bloom) - 1, "psglintstreak", "ps_5_0", glint_streak, report.error)) {
+        !compile(bloom, sizeof(shaders::k_bloom) - 1, "psglintstreak", "ps_5_0", glint_streak, report.error) ||
+        !compile(bloom, sizeof(shaders::k_bloom) - 1, "psshadowdown", "ps_5_0", shadow_down, report.error) ||
+        !compile(bloom, sizeof(shaders::k_bloom) - 1, "psshadowblur", "ps_5_0", shadow_blur, report.error) ||
+        !compile(ao, sizeof(shaders::k_ao) - 1, "psao", "ps_5_0", ao_ps[0], report.error) ||
+        !compile(ao, sizeof(shaders::k_ao) - 1, "psao", "ps_5_0", ao_ps[1], report.error, ao_msaa) ||
+        !compile(ao, sizeof(shaders::k_ao) - 1, "psaoblur", "ps_5_0", ao_blur[0], report.error) ||
+        !compile(ao, sizeof(shaders::k_ao) - 1, "psaoblur", "ps_5_0", ao_blur[1], report.error, ao_msaa) ||
+        !compile(ao, sizeof(shaders::k_ao) - 1, "psaoapply", "ps_5_0", ao_apply, report.error)) {
         return false;
     }
     report.shader_compile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -425,6 +448,13 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
     make_ps(glint_rowmax.Get(), glint_rowmax_ps_);
     make_ps(glint_select.Get(), glint_select_ps_);
     make_ps(glint_streak.Get(), glint_streak_ps_);
+    make_ps(shadow_down.Get(), shadow_down_ps_);
+    make_ps(shadow_blur.Get(), shadow_blur_ps_);
+    for (int i = 0; i < 2; ++i) {
+        make_ps(ao_ps[i].Get(), ao_ps_[i]);
+        make_ps(ao_blur[i].Get(), ao_blur_ps_[i]);
+    }
+    make_ps(ao_apply.Get(), ao_apply_ps_);
     if (FAILED(hr)) {
         report.error = hr_text(L"シェーダの作成に失敗", hr);
         return false;
@@ -457,6 +487,8 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
     if (SUCCEEDED(hr)) hr = device->CreateBuffer(&cb, nullptr, &post_cb_);
     cb.ByteWidth = sizeof(GlowConstants);
     if (SUCCEEDED(hr)) hr = device->CreateBuffer(&cb, nullptr, &bloom_cb_);
+    cb.ByteWidth = sizeof(AoConstants);
+    if (SUCCEEDED(hr)) hr = device->CreateBuffer(&cb, nullptr, &ao_cb_);
 
     D3D11_RASTERIZER_DESC rs{};
     rs.FillMode = D3D11_FILL_SOLID;
@@ -512,6 +544,12 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
     rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
     rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     if (SUCCEEDED(hr)) hr = device->CreateBlendState(&bd, &blend_additive_);
+    // すき間の陰り: 色 = 色 × 出力、α はそのまま
+    rt.SrcBlend = D3D11_BLEND_ZERO;
+    rt.DestBlend = D3D11_BLEND_SRC_COLOR;
+    rt.SrcBlendAlpha = D3D11_BLEND_ZERO;
+    rt.DestBlendAlpha = D3D11_BLEND_ONE;
+    if (SUCCEEDED(hr)) hr = device->CreateBlendState(&bd, &blend_multiply_);
 
     D3D11_SAMPLER_DESC sd{};
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -577,6 +615,7 @@ bool Renderer::ensure_targets(UINT width, UINT height, int msaa, RenderReport& r
     color_ms_rtv_.Reset();
     depth_.Reset();
     dsv_.Reset();
+    depth_srv_.Reset();
     resolved_.Reset();
     resolved_rtv_.Reset();
     resolved_srv_.Reset();
@@ -602,11 +641,24 @@ bool Renderer::ensure_targets(UINT width, UINT height, int msaa, RenderReport& r
         hr = device_->CreateTexture2D(&td, nullptr, &color_ms_);
         if (SUCCEEDED(hr)) hr = device_->CreateRenderTargetView(color_ms_.Get(), nullptr, &color_ms_rtv_);
     }
-    td.Format = kDepthFormat;
+    // 深度は すき間の陰り (AO) で読むので、型なしで作り DSV (D32_FLOAT) と SRV (R32_FLOAT) を付ける
+    td.Format = DXGI_FORMAT_R32_TYPELESS;
     td.SampleDesc.Count = static_cast<UINT>(samples);
-    td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
     if (SUCCEEDED(hr)) hr = device_->CreateTexture2D(&td, nullptr, &depth_);
-    if (SUCCEEDED(hr)) hr = device_->CreateDepthStencilView(depth_.Get(), nullptr, &dsv_);
+    if (SUCCEEDED(hr)) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC dd{};
+        dd.Format = kDepthFormat;
+        dd.ViewDimension = samples > 1 ? D3D11_DSV_DIMENSION_TEXTURE2DMS : D3D11_DSV_DIMENSION_TEXTURE2D;
+        hr = device_->CreateDepthStencilView(depth_.Get(), &dd, &dsv_);
+    }
+    if (SUCCEEDED(hr)) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+        sv.Format = DXGI_FORMAT_R32_FLOAT;
+        sv.ViewDimension = samples > 1 ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D;
+        if (samples <= 1) sv.Texture2D.MipLevels = 1;
+        hr = device_->CreateShaderResourceView(depth_.Get(), &sv, &depth_srv_);
+    }
     if (FAILED(hr)) {
         report.error = hr_text(L"描画用テクスチャの作成に失敗", hr);
         resolved_.Reset();
@@ -828,6 +880,130 @@ ID3D11ShaderResourceView* Renderer::run_bloom(ID3D11DeviceContext* ctx, const Fr
     }
     end_glow_passes(ctx);
     return lower->srv.Get();
+}
+
+static_assert(sizeof(Renderer::AoConstants) == 32, "ao.hlsl の cbuffer Ao と合わせる");
+
+bool Renderer::ensure_ao(RenderReport& report) {
+    if (ao_.size() == 2 && ao_[0].width == width_ && ao_[0].height == height_) return true;
+    ao_.clear();
+    for (int i = 0; i < 2; ++i) {
+        BloomLevel lv;
+        lv.width = width_;
+        lv.height = height_;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = width_;
+        td.Height = height_;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = kColorFormat;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        HRESULT hr = device_->CreateTexture2D(&td, nullptr, &lv.tex);
+        if (SUCCEEDED(hr)) hr = device_->CreateRenderTargetView(lv.tex.Get(), nullptr, &lv.rtv);
+        if (SUCCEEDED(hr)) hr = device_->CreateShaderResourceView(lv.tex.Get(), nullptr, &lv.srv);
+        if (FAILED(hr)) {
+            report.error = hr_text(L"AO 用テクスチャの作成に失敗", hr);
+            ao_.clear();
+            return false;
+        }
+        ao_.push_back(std::move(lv));
+    }
+    report.resources_recreated = true;
+    return true;
+}
+
+// すき間の陰り (core の compute_ao_raw → blur_ao → ao_factor と同じ)。resolved_ の色に掛ける
+void Renderer::run_ao(ID3D11DeviceContext* ctx, const FrameParams& params, RenderReport& report) {
+    const AoParams& ap = params.ao;
+    if (!(ap.strength > 0.0f) || !(ap.radius > 0.0f) || !(params.proj_focal_px > 0.0f) || !depth_srv_) return;
+    if (!ensure_ao(report)) return;
+    const int ms = msaa_ > 1 ? 1 : 0;
+    AoConstants c{};
+    c.size[0] = static_cast<float>(width_);
+    c.size[1] = static_cast<float>(height_);
+    c.focal = params.proj_focal_px;
+    c.near_z = params.proj_near;
+    c.far_z = params.proj_far;
+    c.radius = ap.radius;
+    c.bias = ao_bias(ap);
+    c.strength = std::clamp(ap.strength, 0.0f, 1.0f);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(ctx->Map(ao_cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+    std::memcpy(mapped.pData, &c, sizeof(c));
+    ctx->Unmap(ao_cb_.Get(), 0);
+
+    begin_glow_passes(ctx);  // 全画面三角形の状態 (頂点シェーダは同じ全画面三角形)
+    ID3D11Buffer* cb = ao_cb_.Get();
+    ctx->PSSetConstantBuffers(0, 1, &cb);
+    const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f};
+    ctx->RSSetViewports(1, &vp);
+    auto pass = [&](ID3D11PixelShader* ps, ID3D11ShaderResourceView* t1, ID3D11RenderTargetView* rtv, ID3D11BlendState* blend) {
+        ID3D11ShaderResourceView* none[2] = {nullptr, nullptr};
+        ctx->PSSetShaderResources(0, 2, none);
+        ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        ctx->OMSetBlendState(blend, nullptr, 0xffffffff);
+        ID3D11ShaderResourceView* srvs[2] = {depth_srv_.Get(), t1};
+        ctx->PSSetShaderResources(0, 2, srvs);
+        ctx->PSSetShader(ps, nullptr, 0);
+        ctx->Draw(3, 0);
+    };
+    pass(ao_ps_[ms].Get(), nullptr, ao_[0].rtv.Get(), nullptr);
+    pass(ao_blur_ps_[ms].Get(), ao_[0].srv.Get(), ao_[1].rtv.Get(), nullptr);
+    pass(ao_apply_ps_.Get(), ao_[1].srv.Get(), resolved_rtv_.Get(), blend_multiply_.Get());
+    end_glow_passes(ctx);
+}
+
+bool Renderer::ensure_shadow(RenderReport& report) {
+    const UINT w = static_cast<UINT>(bloom_level_size(static_cast<int>(width_), 0));
+    const UINT h = static_cast<UINT>(bloom_level_size(static_cast<int>(height_), 0));
+    if (shadow_.size() == 2 && shadow_[0].width == w && shadow_[0].height == h) return true;
+    shadow_.clear();
+    for (int i = 0; i < 2; ++i) {
+        BloomLevel lv;
+        lv.width = w;
+        lv.height = h;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = kColorFormat;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        HRESULT hr = device_->CreateTexture2D(&td, nullptr, &lv.tex);
+        if (SUCCEEDED(hr)) hr = device_->CreateRenderTargetView(lv.tex.Get(), nullptr, &lv.rtv);
+        if (SUCCEEDED(hr)) hr = device_->CreateShaderResourceView(lv.tex.Get(), nullptr, &lv.srv);
+        if (FAILED(hr)) {
+            report.error = hr_text(L"影用テクスチャの作成に失敗", hr);
+            shadow_.clear();
+            return false;
+        }
+        shadow_.push_back(std::move(lv));
+    }
+    report.resources_recreated = true;
+    return true;
+}
+
+// 影 (core の compute_drop_shadow_mask と同じ手順)。ぼかした α (1/2 の大きさ、r) の SRV を返す。なし・くっきりなら null
+ID3D11ShaderResourceView* Renderer::run_shadow(ID3D11DeviceContext* ctx, const FrameParams& params, RenderReport& report) {
+    const float sigma = drop_shadow_sigma(params.shadow);
+    if (!(params.shadow.opacity > 0.0f) || sigma <= 0.0f) return nullptr;
+    if (!ensure_shadow(report)) return nullptr;
+    begin_glow_passes(ctx);
+    GlowConstants c{};
+    c.streak_step = sigma;
+    glow_pass(ctx, shadow_down_ps_.Get(), resolved_srv_.Get(), nullptr, width_, height_, shadow_[0], c, nullptr);
+    c.streak_dir[0] = 1.0f;
+    c.streak_dir[1] = 0.0f;
+    glow_pass(ctx, shadow_blur_ps_.Get(), shadow_[0].srv.Get(), nullptr, shadow_[0].width, shadow_[0].height, shadow_[1], c, nullptr);
+    c.streak_dir[0] = 0.0f;
+    c.streak_dir[1] = 1.0f;
+    glow_pass(ctx, shadow_blur_ps_.Get(), shadow_[1].srv.Get(), nullptr, shadow_[1].width, shadow_[1].height, shadow_[0], c, nullptr);
+    end_glow_passes(ctx);
+    return shadow_[0].srv.Get();
 }
 
 bool Renderer::ensure_glint(RenderReport& report) {
@@ -1087,6 +1263,13 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
             c.iri_variation = std::isfinite(ip.variation) ? std::clamp(ip.variation, 0.0f, 1.0f) : 0.0f;
             c.iri_scale = std::isfinite(ip.scale) ? std::max(ip.scale, 1.0f) : 60.0f;
             c.iri_mask = ip.slot_mask;
+            const TextGlowParams& gp = params.text_glow;
+            c.glow_strength = std::isfinite(gp.strength) ? std::clamp(gp.strength, 0.0f, 100.0f) : 0.0f;
+            c.glow_color[0] = gp.color.x;
+            c.glow_color[1] = gp.color.y;
+            c.glow_color[2] = gp.color.z;
+            c.glow_mask = gp.slot_mask;
+            c.glow_mode = gp.mode == TextGlowColor::Surface ? 1u : 0u;
         }
         std::memcpy(mapped.pData, &c, sizeof(c));
         ctx->Unmap(scene_cb_.Get(), 0);
@@ -1107,8 +1290,12 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
     // 2.5 ブルーム (HDR のまま)
     ID3D11RenderTargetView* no_scene_rtv = nullptr;
     ctx->OMSetRenderTargets(1, &no_scene_rtv, nullptr);
+    run_ao(ctx, params, report);  // すき間の陰り (色を暗くする。ブルームより前)
     ID3D11ShaderResourceView* bloom_srv = run_bloom(ctx, params, report);
     ID3D11ShaderResourceView* glint_srv = run_glint(ctx, params, report);
+    ID3D11ShaderResourceView* shadow_srv = run_shadow(ctx, params, report);
+    const bool shadow_on = params.shadow.opacity > 0.0f && (shadow_srv || drop_shadow_sigma(params.shadow) <= 0.0f);
+    const Vec2f shadow_off = drop_shadow_offset(params.shadow);
 
     // 3. トーンマップして object 画像へ書き込む (乗算済みα)
     ID3D11RenderTargetView* out_rtv = target_rtv.Get();
@@ -1130,21 +1317,26 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
                                bloom_srv ? params.bloom.intensity : 0.0f,
                                glint_srv ? params.glint.intensity : 0.0f,
                                {static_cast<float>(width_), static_cast<float>(height_)},
-                               {0.0f, 0.0f}};
+                               {0.0f, 0.0f},
+                               {params.shadow.color.x, params.shadow.color.y, params.shadow.color.z},
+                               shadow_on ? std::min(params.shadow.opacity, 1.0f) : 0.0f,
+                               {shadow_off.x, shadow_off.y},
+                               shadow_srv ? 0u : 1u,
+                               0.0f};
         std::memcpy(mapped.pData, &pc, sizeof(pc));
         ctx->Unmap(post_cb_.Get(), 0);
     }
     cb = post_cb_.Get();
     ctx->PSSetConstantBuffers(0, 1, &cb);
-    ID3D11ShaderResourceView* srvs[3] = {resolved_srv_.Get(), bloom_srv, glint_srv};
-    ctx->PSSetShaderResources(0, 3, srvs);
-    ID3D11SamplerState* post_smp = linear_clamp_.Get();
-    ctx->PSSetSamplers(0, 1, &post_smp);
+    ID3D11ShaderResourceView* srvs[4] = {resolved_srv_.Get(), bloom_srv, glint_srv, shadow_srv};
+    ctx->PSSetShaderResources(0, 4, srvs);
+    ID3D11SamplerState* post_smp[2] = {linear_clamp_.Get(), border_zero_.Get()};
+    ctx->PSSetSamplers(0, 2, post_smp);
     ctx->Draw(3, 0);
 
     // 自前のリソースを外しておく (本体の画像を参照し続けないため)
-    ID3D11ShaderResourceView* no_srv[3] = {nullptr, nullptr, nullptr};
-    ctx->PSSetShaderResources(0, 3, no_srv);
+    ID3D11ShaderResourceView* no_srv[4] = {nullptr, nullptr, nullptr, nullptr};
+    ctx->PSSetShaderResources(0, 4, no_srv);
     ID3D11RenderTargetView* no_rtv = nullptr;
     ctx->OMSetRenderTargets(1, &no_rtv, nullptr);
 

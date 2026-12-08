@@ -2,11 +2,13 @@
 # ルール: このディレクトリでは <windows.h> や SDK ヘッダを include しない (CIで検査)
 add_library(text3d_core STATIC
   src/alias.cpp
+  src/ambient_occlusion.cpp
   src/bevel.cpp
   src/bloom.cpp
   src/border.cpp
   src/camera.cpp
   src/contour_loop.cpp
+  src/drop_shadow.cpp
   src/environment.cpp
   src/extrude.cpp
   src/half.cpp
@@ -17,6 +19,7 @@ add_library(text3d_core STATIC
   src/mesh.cpp
   src/outline.cpp
   src/pbr.cpp
+  src/preset_file.cpp
   src/render_order.cpp
   src/shading.cpp
   src/shine.cpp
@@ -26,6 +29,7 @@ add_library(text3d_core STATIC
   src/iridescence.cpp
   src/tessellate.cpp
   src/text_animator.cpp
+  src/text_glow.cpp
   src/text_mesh.cpp
 )
 add_library(text3d::core ALIAS text3d_core)
