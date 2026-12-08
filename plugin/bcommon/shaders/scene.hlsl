@@ -192,8 +192,8 @@ float2 transmission_terms(Material m, float3 N, float3 V) {
     float bend = length(refract_into(V, N, 1.0 / ior) + V);
     float b = saturate((bend - CRYSTAL_BEND_START) / (CRYSTAL_BEND_FULL - CRYSTAL_BEND_START));
     float see = saturate(m.see_through) * (1.0 - b * b * (3.0 - 2.0 * b));
-    float pass = trans * (1.0 - fresnel);
-    return float2(pass * (1.0 - see), 1.0 - pass * see);
+    float passed = trans * (1.0 - fresnel);  // pass は HLSL の予約語
+    return float2(passed * (1.0 - see), 1.0 - passed * see);
 }
 
 float3 crystal_through(float3 V, float3 N, float ior, float rough) {
