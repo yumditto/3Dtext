@@ -31,10 +31,6 @@ cbuffer Scene : register(b0) {
     float2 shine_dir;     float shine_center;   float shine_width;
     float3 shine_color;   float shine_softness;
     float shine_strength; uint shine_mask;      float2 shine_pad;
-    // 光走査 (core の bevel_scan_profile)。scan_strength 0 ならなし。scan_center は向きを反映済み
-    float3 scan_color;    float scan_strength;
-    float scan_center;    float scan_width;     float scan_softness;  uint scan_mask;
-    uint scan_mode;       uint scan_count;      float2 scan_pad;  // 0 断面 / 1 一周、一周の光の数
     Pattern patterns[2];  // core の kMaxSurfacePatterns
     // 多色グラデーション (core/include/text3d/gradient.hpp)。grad_count 0 ならなし
     float4 grad_stops[8];   // rgb = 色 (リニア), a = 位置 (0〜1)。位置の小さい順
@@ -56,8 +52,6 @@ struct VSIn {
     float3 pos  : POSITION;
     float3 nrm  : NORMAL;
     uint   face : FACEID;
-    float  arc  : BEVELARC;  // ベベルの断面に沿った位置 (外周 0 → 内側 1)。ベベル以外は負
-    float  loop : CONTOURLOOP;  // 輪郭に沿った位置 (一周 0 → 1)。側面・ベベル以外は -100
     float3 rest : RESTPOS;      // 文字アニメで動かす前の位置
     float4 gbox : GLYPHBOX;     // 文字の外接矩形 (lo.xy, hi.xy)
 };
@@ -69,8 +63,6 @@ struct VSOut {
     float3 onrm : OBJNORMAL;  // 文字の座標の法線 (回転前)。模様で傾けてから world で回す
     float3 nrm  : NORMAL;
     nointerpolation uint face : FACEID;
-    float  arc  : BEVELARC;
-    float  loop : CONTOURLOOP;
     float3 rest : RESTPOS;
     nointerpolation float4 gbox : GLYPHBOX;
 };
@@ -83,8 +75,6 @@ VSOut vsmain(VSIn i) {
     o.onrm = i.nrm;
     o.nrm  = mul((float3x3)world, i.nrm);
     o.face = i.face;
-    o.arc  = i.arc;
-    o.loop = i.loop;
     o.rest = i.rest;
     o.gbox = i.gbox;
     return o;
@@ -164,29 +154,6 @@ float3 shine_light(float3 p, uint slot) {
     float inner = half_w * (1.0 - saturate(shine_softness));
     float t = saturate((d - inner) / max(half_w - inner, 1e-3));
     return shine_color * (shine_strength * (1.0 - t * t * (3.0 - 2.0 * t)));
-}
-
-// 光走査の線の明るさ (core の bevel_scan_profile / bevel_scan_loop_profile と同じ)
-float3 bevel_scan_light(float arc, float loop, uint slot) {
-    if (scan_strength <= 0.0 || ((scan_mask >> slot) & 1u) == 0u) return float3(0, 0, 0);
-    float d, half_w;
-    if (scan_mode == 1) {
-        if (loop < -50.0) return float3(0, 0, 0);
-        float n = (float)clamp(scan_count, 1u, 16u);
-        float spacing = 1.0 / n;
-        half_w = clamp(scan_width, 0.0, spacing) * 0.5;
-        float s = (loop - scan_center) * n + 0.5;
-        s = s - floor(s) - 0.5;
-        d = abs(s) * spacing;
-    } else {
-        if (arc < 0.0) return float3(0, 0, 0);
-        half_w = saturate(scan_width) * 0.5;
-        d = abs(arc - scan_center);
-    }
-    if (half_w <= 0.0) return float3(0, 0, 0);
-    float inner = half_w * (1.0 - saturate(scan_softness));
-    float t = saturate((d - inner) / max(half_w - inner, 1e-5));
-    return scan_color * (scan_strength * (1.0 - t * t * (3.0 - 2.0 * t)));
 }
 
 // ---- クリスタル (core の dielectric_f0 / transmission_terms / shade_surface と同じ) ----
@@ -498,7 +465,6 @@ float4 psmain(VSOut i) : SV_Target {
     }
     color += m.emission;  // 発光
     color += shine_light(i.opos, slot);  // シャイン
-    color += bevel_scan_light(i.arc, i.loop, slot);  // 光走査
     // 乗算済み: 透けて見える分は色を足していないので、αだけ下げる
     return float4(color * exposure, tt.y) * alpha;
 }

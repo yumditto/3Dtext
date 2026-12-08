@@ -14,7 +14,6 @@
 
 #include "clipper_transpose.hpp"
 
-#include "text3d/contour_loop.hpp"
 #include "text3d/parallel.hpp"
 
 #include <algorithm>
@@ -43,9 +42,6 @@ constexpr double kMiterLimit = 4.0;
 constexpr float kMinTriangleArea = 1e-6f;
 // tessellate.cpp と同じ値
 constexpr float kCollinearSin = 1.0e-5f;
-// ベベルの帯の三角形 1 枚の中で、輪郭に沿った位置の差 (px) が「一番長い辺 × これ + ベベルの幅」を
-// 超えたら、頂点が反対側の輪郭に振り分けられた誤りとみなす
-constexpr float kLoopSpanSlack = 2.0f;
 
 struct TessDeleter {
     void operator()(TESStesselator* t) const { tessDeleteTess(t); }
@@ -75,8 +71,6 @@ struct RingVertex {
     Vec2 normal_avg;
     Vec2 dir_prev;  // この頂点から前の頂点への向き
     Vec2 dir_next;  // この頂点から次の頂点への向き
-    float loop = 0.0f;       // 輪郭に沿った位置 (段 0 の輪郭の一番近い所)
-    float perimeter = 0.0f;  // その輪郭の周の長さ (px)
 };
 
 std::uint64_t key_of(Vec2 p) {
@@ -88,8 +82,7 @@ std::uint64_t key_of(Vec2 p) {
 
 using RingMap = std::unordered_map<std::uint64_t, RingVertex>;
 
-void add_ring(RingMap& map, const std::vector<Contour>& ring, std::uint16_t level, float cos_limit,
-              const ContourLoopMap& loops) {
+void add_ring(RingMap& map, const std::vector<Contour>& ring, std::uint16_t level, float cos_limit) {
     for (const auto& c : ring) {
         const size_t n = c.size();
         for (size_t i = 0; i < n; ++i) {
@@ -105,7 +98,6 @@ void add_ring(RingMap& map, const std::vector<Contour>& ring, std::uint16_t leve
             v.smooth = dot(v.normal_prev, v.normal_next) >= cos_limit && length(v.normal_avg) > 0.0f;
             v.dir_prev = normalize2(prev - cur);
             v.dir_next = normalize2(next - cur);
-            v.loop = loops.lookup(cur, &v.perimeter);
             map[key_of(cur)] = v;
         }
     }
@@ -210,10 +202,10 @@ bool add_contours(TESStesselator* tess, const std::vector<Contour>& contours) {
 // inner は outer の内側に含まれるので、偶奇規則で「outer の中で inner の外」だけが残る
 bool add_band(BevelShape& shape, const std::vector<float>& insets, const std::vector<Contour>& outer,
               std::uint16_t outer_level, const std::vector<Contour>& inner, std::uint16_t inner_level,
-              std::uint8_t segment, float cos_limit, const ContourLoopMap& loops) {
+              std::uint8_t segment, float cos_limit) {
     RingMap map;
-    add_ring(map, outer, outer_level, cos_limit, loops);
-    add_ring(map, inner, inner_level, cos_limit, loops);  // 同じ位置なら内側の段を優先 (起きない想定)
+    add_ring(map, outer, outer_level, cos_limit);
+    add_ring(map, inner, inner_level, cos_limit);  // 同じ位置なら内側の段を優先 (起きない想定)
 
     TessPtr tess(tessNewTess(nullptr));
     if (!tess) return false;
@@ -247,23 +239,8 @@ bool add_band(BevelShape& shape, const std::vector<float>& insets, const std::ve
             inset[k] = insets[v[k]->level];
         }
         const Vec2 outward_dir = descent_direction(p, inset);
-        // 輪郭に沿った位置: 継ぎ目をまたぐなら 1 ずらしてそろえる。細い線の中ほどで反対側の輪郭や別の輪郭に
-        // 振り分けられて、三角形の大きさに比べて大きく離れた場合は、一番外側の段の頂点の値にそろえる
-        // (光が帯の中で飛ばないように)
-        float loop[3] = {v[0]->loop, loop_unwrap(v[0]->loop, v[1]->loop), loop_unwrap(v[0]->loop, v[2]->loop)};
-        const float span = std::max({loop[0], loop[1], loop[2]}) - std::min({loop[0], loop[1], loop[2]});
-        const float max_edge = std::max({length(p[1] - p[0]), length(p[2] - p[1]), length(p[0] - p[2])});
-        const float perimeter = std::max({v[0]->perimeter, v[1]->perimeter, v[2]->perimeter, 1e-3f});
-        const bool same_contour = v[0]->perimeter == v[1]->perimeter && v[1]->perimeter == v[2]->perimeter;
-        if (!same_contour || span * perimeter > kLoopSpanSlack * max_edge + insets.back()) {
-            int outermost = 0;
-            for (int k = 1; k < 3; ++k) {
-                if (v[k]->level < v[outermost]->level) outermost = k;
-            }
-            for (float& u : loop) u = loop[outermost];
-        }
         for (int k = 0; k < 3; ++k) {
-            shape.band.push_back({p[k], v[k]->level, corner_outward(*v[k], centroid, outward_dir), loop[k]});
+            shape.band.push_back({p[k], v[k]->level, corner_outward(*v[k], centroid, outward_dir)});
         }
         shape.band_segment.push_back(segment);
     }
@@ -368,20 +345,6 @@ void set_normal(BevelProfilePoint& pt, float di, float dr) {
     }
 }
 
-void set_arc(std::vector<BevelProfilePoint>& points) {
-    float total = 0.0f;
-    std::vector<float> acc(points.size(), 0.0f);
-    for (size_t i = 1; i < points.size(); ++i) {
-        const float di = points[i].inset - points[i - 1].inset;
-        const float dr = points[i].rise - points[i - 1].rise;
-        total += std::sqrt(di * di + dr * dr);
-        acc[i] = total;
-    }
-    for (size_t i = 0; i < points.size(); ++i) {
-        points[i].arc = total > 0.0f ? acc[i] / total : static_cast<float>(i) / static_cast<float>(std::max<size_t>(points.size() - 1, 1));
-    }
-}
-
 }  // namespace
 
 float bevel_quality_curve_tolerance(BevelQuality quality) {
@@ -450,7 +413,6 @@ std::vector<BevelProfilePoint> sample_bevel_profile(BevelProfile profile, int se
         points.front().rise = 0.0f;
         points.back().inset = w;
         points.back().rise = d;
-        set_arc(points);
         return points;
     }
 
@@ -470,7 +432,6 @@ std::vector<BevelProfilePoint> sample_bevel_profile(BevelProfile profile, int se
         set_normal(pt, std::max(di, 0.0f), dr);
         points.push_back(pt);
     }
-    set_arc(points);
     return points;
 }
 
@@ -487,8 +448,6 @@ BevelShape build_bevel_shape(const FlatShape& shape, const std::vector<float>& i
     // 段 0 = 元の境界輪郭 (側面と同じ頂点)
     std::vector<Contour> outer = clean(shape.boundaries, kMinEdgeLength);
     if (outer.empty()) return bevel;
-    // 輪郭に沿った位置は段 0 (側面と同じ輪郭) で測る。側面の頂点と同じ値になる
-    const ContourLoopMap loops(outer);
     Clipper2Lib::PathsD base;
     base.reserve(outer.size());
     for (const auto& c : outer) {
@@ -534,7 +493,7 @@ BevelShape build_bevel_shape(const FlatShape& shape, const std::vector<float>& i
         const std::uint16_t outer_level = i == 0 ? 0 : used_levels[i - 1];
         const auto segment = static_cast<std::uint8_t>(std::min<int>(outer_level, 255));
         band_ok[i] = static_cast<char>(
-            add_band(bands[i], insets, outer_ring, outer_level, rings[i], used_levels[i], segment, cos_limit, loops));
+            add_band(bands[i], insets, outer_ring, outer_level, rings[i], used_levels[i], segment, cos_limit));
     });
     for (size_t i = 0; i < band_count; ++i) {
         if (!band_ok[i]) return {};

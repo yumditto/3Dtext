@@ -7,7 +7,6 @@ add_library(text3d_core STATIC
   src/bloom.cpp
   src/border.cpp
   src/camera.cpp
-  src/contour_loop.cpp
   src/drop_shadow.cpp
   src/environment.cpp
   src/extrude.cpp
@@ -25,6 +24,8 @@ add_library(text3d_core STATIC
   src/shading.cpp
   src/shine.cpp
   src/spike_scene.cpp
+  src/supersample.cpp
+  src/depth_of_field.cpp
   src/surface_pattern.cpp
   src/gradient.cpp
   src/iridescence.cpp

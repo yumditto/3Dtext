@@ -44,10 +44,12 @@
 #include "text3d/ambient_occlusion.hpp"
 #include "text3d/bevel.hpp"
 #include "text3d/camera.hpp"
+#include "text3d/depth_of_field.hpp"
 #include "text3d/drop_shadow.hpp"
 #include "text3d/gradient.hpp"
 #include "text3d/preset_file.hpp"
 #include "text3d/iridescence.hpp"
+#include "text3d/supersample.hpp"
 #include "text3d/surface_pattern.hpp"
 #include "text3d/text_animator.hpp"
 #include "text3d/text_glow.hpp"
@@ -134,13 +136,13 @@ struct RenderedObject {
     GlintParams glint;
     ShineParams shine;
     float shine_center = 0.0f;
-    BevelScanParams bevel_scan;
     SurfacePatterns patterns{};  // 傷や模様
     ColorGradient gradient;      // 多色グラデーション
     IridescenceParams iridescence;  // 虹色の映り込み
     TextGlowParams text_glow;       // 文字本体の発光 (点滅を掛けた後の強さ)
     DropShadowParams shadow;        // 文字の影
     AoParams ao;                    // すき間の陰り
+    DofParams dof;                  // 被写界深度
     bool culling = true;
     int out_width = 1920, out_height = 1080;
 };
@@ -280,6 +282,10 @@ FILTER_ITEM_SELECT::ITEM bevel_sides_list[] = {
 };
 FILTER_ITEM_SELECT::ITEM msaa_list[] = {
     {L"なし", 1}, {L"2倍", 2}, {L"4倍", 4}, {L"8倍", 8}, {nullptr, 0},
+};
+// 高品質の縮小 (SSAA): 縦横 k 倍の大きさで描いて k×k の平均で縮める
+FILTER_ITEM_SELECT::ITEM ssaa_list[] = {
+    {L"なし", 1}, {L"2×2", 2}, {L"3×3", 3}, {nullptr, 0},
 };
 
 auto text_item = FILTER_ITEM_TEXT(L"テキスト", L"大当り");
@@ -459,41 +465,6 @@ auto shine_softness_item = FILTER_ITEM_TRACK(L"シャイン::ぼかし(%)", 60.0
 auto shine_color_item = FILTER_ITEM_COLOR(L"シャイン::色", 0xffffff);
 auto shine_target_item = FILTER_ITEM_SELECT(L"シャイン::当てる所", static_cast<int>(ShineTarget::TextFrontBevel), shine_target_list);
 
-// 光走査
-//   断面に沿って: ベベルの断面に沿って、外周 → 内側 (または逆) へ走る光の線。輪郭に沿ってベベル全体に同時に現れる
-//   輪郭を一周: 光が輪郭に沿って回る (側面とベベル)。どの輪郭も同じ時間で一周する
-FILTER_ITEM_SELECT::ITEM scan_mode_list[] = {
-    {L"断面に沿って", static_cast<int>(BevelScanMode::Profile)},
-    {L"輪郭を一周", static_cast<int>(BevelScanMode::Loop)},
-    {nullptr, 0},
-};
-FILTER_ITEM_SELECT::ITEM scan_direction_list[] = {
-    {L"外から内へ・時計回り", 0},
-    {L"内から外へ・反時計回り", 1},
-    {nullptr, 0},
-};
-// 値: bit0 = 縁取りにも、bit1 = 側面にも
-FILTER_ITEM_SELECT::ITEM scan_target_list[] = {
-    {L"文字のベベル", 0},
-    {L"文字と縁取りのベベル", 1},
-    {L"文字の側面とベベル", 2},
-    {L"文字と縁取りの側面とベベル", 3},
-    {nullptr, 0},
-};
-auto group_scan = FILTER_ITEM_GROUP(L"光走査", false);
-auto scan_strength_item = FILTER_ITEM_TRACK(L"光走査::強さ(%)", 0.0, 0.0, 2000.0, 0.1, L"なし");
-auto scan_mode_item = FILTER_ITEM_SELECT(L"光走査::種類", static_cast<int>(BevelScanMode::Profile), scan_mode_list);
-auto scan_count_item = FILTER_ITEM_TRACK(L"光走査::光の数(一周)", 1.0, 1.0, kMaxBevelScanCount, 1.0);
-auto scan_position_item = FILTER_ITEM_TRACK(L"光走査::位置(%)", 50.0, 0.0, 100.0, 0.01);
-auto scan_duration_item = FILTER_ITEM_TRACK(L"光走査::流れる時間(秒)", 0.0, 0.0, 100.0, 0.01, L"位置で指定");
-auto scan_delay_item = FILTER_ITEM_TRACK(L"光走査::開始(秒)", 0.0, 0.0, 1000.0, 0.01);
-auto scan_interval_item = FILTER_ITEM_TRACK(L"光走査::間隔(秒)", 0.0, 0.0, 100.0, 0.01, L"1回だけ");
-auto scan_width_item = FILTER_ITEM_TRACK(L"光走査::幅(%)", 30.0, 0.0, 100.0, 0.1);
-auto scan_softness_item = FILTER_ITEM_TRACK(L"光走査::ぼかし(%)", 60.0, 0.0, 100.0, 0.1);
-auto scan_direction_item = FILTER_ITEM_SELECT(L"光走査::向き", 0, scan_direction_list);
-auto scan_color_item = FILTER_ITEM_COLOR(L"光走査::色", 0xffffff);
-auto scan_target_item = FILTER_ITEM_SELECT(L"光走査::当てる所", 0, scan_target_list);
-
 // 傷や模様 (core/include/text3d/surface_pattern.hpp)。2 つまで重ねられる。
 //   凹凸 (ヘアライン・傷・梨地) は法線を傾けて質感の映り込みを乱す。柄 (縞・市松・水玉・六角) は質感の色を「色」に近づける
 FILTER_ITEM_SELECT::ITEM pattern_type_list[] = {
@@ -597,6 +568,13 @@ auto group_ao = FILTER_ITEM_GROUP(L"すき間の陰り", false);
 auto ao_strength_item = FILTER_ITEM_TRACK(L"陰り::強さ(%)", 0.0, 0.0, 100.0, 0.1, L"なし");
 auto ao_radius_item = FILTER_ITEM_TRACK(L"陰り::範囲(px)", 24.0, 1.0, 500.0, 0.1);
 
+// 被写界深度 (DOF): ピントの位置から奥行きが離れた所をぼかす。ピントの位置は文字の中心 (視点の注視点) からのずれ
+auto group_dof = FILTER_ITEM_GROUP(L"被写界深度", false);
+auto dof_blur_item = FILTER_ITEM_TRACK(L"被写界深度::ぼけ(px)", 0.0, 0.0, 200.0, 0.1, L"なし");
+auto dof_focus_item = FILTER_ITEM_TRACK(L"被写界深度::ピントの位置(px)", 0.0, -5000.0, 5000.0, 0.1);
+auto dof_range_item = FILTER_ITEM_TRACK(L"被写界深度::ピントの範囲(px)", 20.0, 0.0, 5000.0, 0.1);
+auto dof_falloff_item = FILTER_ITEM_TRACK(L"被写界深度::ぼけきる距離(px)", 200.0, 0.0, 5000.0, 0.1);
+
 // 質感プリセット: 質感・ライティング・演出の設定をファイルに保存し、別のオブジェクトで読み込む
 void save_preset_clicked(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR item);
 void load_preset_clicked(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR item);
@@ -669,9 +647,6 @@ FILTER_ITEM_HIDE_RULE anim_hide_rules[] = {
 };
 #undef TEXT3D_ANIM_HIDE
 static_assert(std::size(anim_hide_rules) == 19, "items[] の anim_hide_rules の並びと合わせる");
-// 光走査の「光の数」は「輪郭を一周」のときだけ見せる
-auto scan_count_hide = FILTER_ITEM_HIDE_RULE(L"光走査::光の数(一周)", L"光走査::種類", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL,
-                                             static_cast<int>(BevelScanMode::Profile));
 
 auto group_rotation = FILTER_ITEM_GROUP(L"文字の向き");
 auto rx_item = FILTER_ITEM_TRACK(kItemRotX, 0.0, -3600.0, 3600.0, 0.01);
@@ -682,6 +657,7 @@ auto group_output = FILTER_ITEM_GROUP(L"出力", false);
 auto out_width_item = FILTER_ITEM_TRACK(L"出力の幅", 0.0, 0.0, 8192.0, 1.0, L"シーン");
 auto out_height_item = FILTER_ITEM_TRACK(L"出力の高さ", 0.0, 0.0, 8192.0, 1.0, L"シーン");
 auto msaa_item = FILTER_ITEM_SELECT(L"アンチエイリアス", 4, msaa_list);
+auto ssaa_item = FILTER_ITEM_SELECT(L"高品質の縮小", 1, ssaa_list);
 auto culling_item = FILTER_ITEM_CHECK(L"裏面を描かない", true);
 auto log_item = FILTER_ITEM_CHECK(L"ログ出力", false);
 auto group_end = FILTER_ITEM_GROUP(L"");
@@ -709,8 +685,6 @@ void* items[] = {
     &glint_spacing_item,
     &group_shine, &shine_strength_item, &shine_position_item, &shine_duration_item, &shine_delay_item, &shine_interval_item,
     &shine_angle_item, &shine_width_item, &shine_softness_item, &shine_color_item, &shine_target_item,
-    &group_scan, &scan_strength_item, &scan_mode_item, &scan_position_item, &scan_duration_item, &scan_delay_item, &scan_interval_item,
-    &scan_width_item, &scan_softness_item, &scan_count_item, &scan_direction_item, &scan_color_item, &scan_target_item,
     &pattern_items[0].group, &pattern_items[0].type, &pattern_items[0].target, &pattern_items[0].strength,
     &pattern_items[0].scale, &pattern_items[0].angle, &pattern_items[0].color,
     &pattern_items[1].group, &pattern_items[1].type, &pattern_items[1].target, &pattern_items[1].strength,
@@ -719,6 +693,7 @@ void* items[] = {
     &group_text_glow, &glow_strength_item, &glow_mode_item, &glow_color_item, &glow_target_item, &glow_pulse_speed_item,
     &glow_pulse_depth_item,
     &group_ao, &ao_strength_item, &ao_radius_item,
+    &group_dof, &dof_blur_item, &dof_focus_item, &dof_range_item, &dof_falloff_item,
     &group_shadow, &shadow_opacity_item, &shadow_color_item, &shadow_distance_item, &shadow_angle_item, &shadow_blur_item,
     &group_preset, &preset_with_shape_item, &preset_save_item, &preset_load_item,
     &group_anim, &anim_enable_item, &anim_duration_item, &anim_start_item, &anim_unit_item,
@@ -726,7 +701,7 @@ void* items[] = {
     &anim_rx_item, &anim_ry_item, &anim_rz_item, &anim_scale_item, &anim_opacity_item,
     &anim_pivot_x_item, &anim_pivot_y_item, &anim_pivot_z_item,
     &group_rotation, &rx_item, &ry_item, &rz_item,
-    &group_output, &out_width_item, &out_height_item, &msaa_item, &culling_item, &log_item,
+    &group_output, &out_width_item, &out_height_item, &msaa_item, &ssaa_item, &culling_item, &log_item,
     &group_end, &view_item,
     // 非表示の条件は最後に置く (SDK の CHANGELOG: 以前は HIDE_RULE より後の項目の値が反映されない不具合があった)
 #define TEXT3D_BORDER_HIDE(I)                                                                                      \
@@ -739,7 +714,7 @@ void* items[] = {
     &anim_hide_rules[5], &anim_hide_rules[6], &anim_hide_rules[7], &anim_hide_rules[8], &anim_hide_rules[9],
     &anim_hide_rules[10], &anim_hide_rules[11], &anim_hide_rules[12], &anim_hide_rules[13], &anim_hide_rules[14],
     &anim_hide_rules[15], &anim_hide_rules[16], &anim_hide_rules[17], &anim_hide_rules[18],
-    &scan_count_hide, &env_file_hide, &glow_color_hide,
+    &env_file_hide, &glow_color_hide,
     &gradient_hide_rules[0], &gradient_hide_rules[1], &gradient_hide_rules[2], &gradient_hide_rules[3],
     &pattern_items[0].hide_items[0], &pattern_items[0].hide_items[1], &pattern_items[0].hide_items[2],
     &pattern_items[0].hide_items[3], &pattern_items[0].hide_items[4],
@@ -822,14 +797,12 @@ std::vector<LPCWSTR> preset_item_names(bool with_shape) {
                       glint_length_item.name, glint_spacing_item.name, shine_strength_item.name, shine_position_item.name,
                       shine_duration_item.name, shine_delay_item.name, shine_interval_item.name, shine_angle_item.name,
                       shine_width_item.name, shine_softness_item.name, shine_color_item.name, shine_target_item.name,
-                      scan_strength_item.name, scan_mode_item.name, scan_position_item.name, scan_duration_item.name,
-                      scan_delay_item.name, scan_interval_item.name, scan_width_item.name, scan_softness_item.name,
-                      scan_count_item.name, scan_direction_item.name, scan_color_item.name, scan_target_item.name,
                       iri_strength_item.name, iri_thickness_item.name, iri_variation_item.name, iri_scale_item.name,
                       iri_target_item.name, glow_strength_item.name, glow_mode_item.name, glow_color_item.name,
                       glow_target_item.name, glow_pulse_speed_item.name, glow_pulse_depth_item.name,
                       shadow_opacity_item.name, shadow_color_item.name, shadow_distance_item.name, shadow_angle_item.name,
-                      shadow_blur_item.name, ao_strength_item.name, ao_radius_item.name}) {
+                      shadow_blur_item.name, ao_strength_item.name, ao_radius_item.name, dof_blur_item.name,
+                      dof_focus_item.name, dof_range_item.name, dof_falloff_item.name}) {
         n.push_back(x);
     }
     for (const PatternItems& p : pattern_items) {
@@ -1010,18 +983,20 @@ struct FrameCamera {
     float far_z = 100000.0f;
 };
 
-FrameCamera make_frame_camera(const ViewData& view, float width, float height) {
+// focal_scale: 描く大きさ / 出力の大きさ (高品質の縮小なら k、エディタならウィンドウの高さ / 出力の高さ)。
+// 焦点距離をこの倍率で伸ばすと、どの大きさで描いても出力と同じ写り方になる
+FrameCamera make_frame_camera(const ViewData& view, float width, float height, float focal_scale = 1.0f) {
     Camera cam;
     cam.eye = orbit_eye({}, view.yaw, view.pitch, view.distance);
     cam.target = {};
-    cam.focal_px = view.distance;
+    cam.focal_px = view.distance * focal_scale;
     cam.far_z = view.distance + 20000.0f;
     return {perspective_px(width, height, cam.focal_px, cam.near_z, cam.far_z) * view_matrix(cam), cam.eye, cam.focal_px,
             cam.near_z, cam.far_z};
 }
 
-win::FrameParams frame_params(const RenderedObject& r, float width, float height) {
-    const FrameCamera fc = make_frame_camera(r.view, width, height);
+win::FrameParams frame_params(const RenderedObject& r, float width, float height, float focal_scale = 1.0f) {
+    const FrameCamera fc = make_frame_camera(r.view, width, height, focal_scale);
     win::FrameParams p;
     p.view_proj = fc.view_proj;
     p.eye = fc.eye;
@@ -1029,6 +1004,8 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
     p.proj_near = fc.near_z;
     p.proj_far = fc.far_z;
     p.ao = r.ao;
+    p.dof = r.dof;
+    p.dof_focus_z = r.view.distance + r.dof.focus_offset;  // 注視点 (文字の中心) までの距離 + ずらし
     p.materials = r.materials;
     p.exposure = r.exposure;
     p.environment = r.environment.get();
@@ -1039,7 +1016,6 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
     p.glint = r.glint;
     p.shine = r.shine;
     p.shine_center = r.shine_center;
-    p.bevel_scan = r.bevel_scan;
     p.patterns = r.patterns;
     p.gradient = r.gradient;
     p.iridescence = r.iridescence;
@@ -1201,22 +1177,6 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
             r.shine.slot_mask = shine_slot_mask(static_cast<ShineTarget>(std::clamp(shine_target_item.value, 0, 2)));
             if (r.source && r.source->mesh) r.shine_center = shine_center(r.source->mesh->bounds, r.shine);
         }
-        r.bevel_scan.strength = static_cast<float>(scan_strength_item.value / 100.0);
-        if (r.bevel_scan.strength > 0.0f) {
-            r.bevel_scan.position = scan_duration_item.value > 0.0
-                                        ? shine_auto_position(video->object->time, scan_delay_item.value,
-                                                              scan_interval_item.value, scan_duration_item.value)
-                                        : static_cast<float>(scan_position_item.value / 100.0);
-            r.bevel_scan.width = static_cast<float>(scan_width_item.value / 100.0);
-            r.bevel_scan.softness = static_cast<float>(scan_softness_item.value / 100.0);
-            r.bevel_scan.inward = scan_direction_item.value != 1;
-            r.bevel_scan.color = win::color_item_to_linear(scan_color_item);
-            r.bevel_scan.mode = scan_mode_item.value == static_cast<int>(BevelScanMode::Loop) ? BevelScanMode::Loop
-                                                                                                : BevelScanMode::Profile;
-            r.bevel_scan.count = static_cast<int>(std::lround(scan_count_item.value));
-            const int target = std::clamp(scan_target_item.value, 0, 3);
-            r.bevel_scan.slot_mask = bevel_scan_slot_mask((target & 1) != 0, (target & 2) != 0);
-        }
         for (int k = 0; k < kMaxSurfacePatterns; ++k) {
             const PatternItems& it = pattern_items[k];
             SurfacePattern& pat = r.patterns[static_cast<std::size_t>(k)];
@@ -1249,6 +1209,10 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         }
         r.ao.strength = static_cast<float>(std::clamp(ao_strength_item.value, 0.0, 100.0) / 100.0);
         r.ao.radius = static_cast<float>(ao_radius_item.value);
+        r.dof.blur = static_cast<float>(std::clamp(dof_blur_item.value, 0.0, static_cast<double>(kDofMaxBlur)));
+        r.dof.focus_offset = static_cast<float>(dof_focus_item.value);
+        r.dof.focus_range = static_cast<float>(std::max(0.0, dof_range_item.value));
+        r.dof.falloff = static_cast<float>(std::max(0.0, dof_falloff_item.value));
         {
             DropShadowParams& sh = r.shadow;
             sh.opacity = static_cast<float>(std::clamp(shadow_opacity_item.value, 0.0, 100.0) / 100.0);
@@ -1267,8 +1231,12 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         video->set_image_data(nullptr, r.out_width, r.out_height);
         ID3D11Texture2D* target = video->get_image_texture2d ? video->get_image_texture2d() : nullptr;
         const std::vector<win::DrawItem> draw_items = {resolve_draw_item(r, inst->anim_cache, inst)};
-        win::FrameParams params = frame_params(r, static_cast<float>(r.out_width), static_cast<float>(r.out_height));
+        // 高品質の縮小: 内部は縦横 k 倍で描く (大きすぎるときは core が k を下げる)
+        const int ssaa = supersample_scale(ssaa_item.value, r.out_width, r.out_height, win::kMaxTextureSize);
+        win::FrameParams params = frame_params(r, static_cast<float>(r.out_width * ssaa),
+                                               static_cast<float>(r.out_height * ssaa), static_cast<float>(ssaa));
         params.msaa = msaa_item.value;
+        params.ssaa = ssaa;
         win::RenderReport report;
         bool ok = false;
         {
@@ -1292,6 +1260,7 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
                           report.triangles, report.state_unchanged ? L"unchanged" : report.state_diff.c_str());
             if (report.shader_compile_ms >= 0.0) line += format(L" shader=%.1fms", report.shader_compile_ms);
             if (report.env_upload_ms >= 0.0) line += format(L" env=%.1fms", report.env_upload_ms);
+            if (report.ssaa_used > 1) line += format(L" ssaa=%dx%d", report.ssaa_used, report.ssaa_used);
         }
         if (!line.empty() && line != inst->last_log) {
             inst->last_log = line;
@@ -1308,7 +1277,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.18.0 (ambient occlusion)",
+    L"text3d_b v0.21.0 (bevel scan removed)",
     items,
     func_proc_video,
     nullptr,
@@ -1457,12 +1426,13 @@ void render_view() {
         if (item.vertices) draw_items.push_back(item);
     }
     // 出力 (シーンの大きさ) と同じ写り方になるよう、ウィンドウの高さに合わせて焦点距離を縮める
-    win::FrameParams params = frame_params(r, static_cast<float>(w), static_cast<float>(h));
-    if (r.out_height > 0) {
-        const float scale = static_cast<float>(h) / static_cast<float>(r.out_height);
-        const FrameCamera fc = make_frame_camera(r.view, static_cast<float>(w) / scale, static_cast<float>(h) / scale);
-        params.view_proj = fc.view_proj;
-    }
+    // (焦点距離も同じ倍率にするので、すき間の陰りの範囲も出力と一致する)
+    const float scale = r.out_height > 0 ? static_cast<float>(h) / static_cast<float>(r.out_height) : 1.0f;
+    win::FrameParams params = frame_params(r, static_cast<float>(w), static_cast<float>(h), scale);
+    // 出力の px で決める量 (影の距離・ぼかし、被写界深度のぼけ) も表示の倍率に合わせる
+    params.shadow.distance *= scale;
+    params.shadow.blur *= scale;
+    params.dof.blur *= scale;
     params.guard = win::StateGuard::Manual;  // 自前のデバイスなので退避は不要だが、軽い方で
     win::RenderReport report;
     g_ed.renderer.render(back.Get(), draw_items, params, report);
@@ -1783,7 +1753,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.18.0 (ambient occlusion)",
+    L"text3d_b v0.21.0 (bevel scan removed)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

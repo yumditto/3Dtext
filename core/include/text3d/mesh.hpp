@@ -40,18 +40,10 @@ struct MeshVertex {
     Vec3 normal;
     ColorRGBA color;
     FaceId face;
-    // ベベルの断面に沿った位置 (側面とつながる外周 0 → 前面・背面とつながる内側 1)。ベベル以外は負。
-    // 光走査 (bevel_scan.hpp) がベベルの上を走る光の線の位置に使う
-    float bevel_arc = kNoBevelArc;
-    // 輪郭に沿った位置 (一周 0 → 1、contour_loop.hpp)。側面とベベルだけが持ち、それ以外は kNoContourLoop。
-    // 継ぎ目をまたぐ三角形では 1 ずらした値 (-1〜2) になる。光走査の「輪郭を一周」に使う
-    float contour_loop = kNoContourLoop;
     // 文字アニメで動かす前の位置 (build_text_mesh() が付ける)。模様・グラデーションを文字に貼り付けておくのに使う
     Vec3 rest{};
     // この頂点の文字の外接矩形 (rest の xy。縁取りは文字全体の矩形)。グラデーションの「文字ごと」に使う
     float glyph_lo_x = 0.0f, glyph_lo_y = 0.0f, glyph_hi_x = 0.0f, glyph_hi_y = 0.0f;
-    static constexpr float kNoBevelArc = -1.0f;
-    static constexpr float kNoContourLoop = -100.0f;
 };
 
 // 四角形リスト: 4頂点ずつで1枚 (SDK の QUAD_* 頂点リストと同じ並び)

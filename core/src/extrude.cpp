@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 
-#include "text3d/contour_loop.hpp"
 
 namespace text3d {
 
@@ -59,7 +58,6 @@ void append_side_walls(TriangleList& out, const Contour& raw, float smooth_angle
 
     const FaceId face{FaceGroup::Side, 0};
     const ColorRGBA col{};
-    const std::vector<float> loop = contour_loop_positions(c);
     reserve_more(out, n * 6);
     for (size_t i = 0; i < n; ++i) {
         const size_t j = (i + 1) % n;
@@ -70,13 +68,10 @@ void append_side_walls(TriangleList& out, const Contour& raw, float smooth_angle
         const Vec3 nn1{n1.x, n1.y, 0.0f};
         const Vec2 p0 = c[i] + offset;
         const Vec2 p1 = c[j] + offset;
-        const float u0 = loop[i];
-        const float u1 = loop_unwrap(u0, loop[j]);
-        const float no_arc = MeshVertex::kNoBevelArc;
-        const MeshVertex v0f{to_vec3(p0, zf), nn0, col, face, no_arc, u0};
-        const MeshVertex v0b{to_vec3(p0, zb), nn0, col, face, no_arc, u0};
-        const MeshVertex v1f{to_vec3(p1, zf), nn1, col, face, no_arc, u1};
-        const MeshVertex v1b{to_vec3(p1, zb), nn1, col, face, no_arc, u1};
+        const MeshVertex v0f{to_vec3(p0, zf), nn0, col, face};
+        const MeshVertex v0b{to_vec3(p0, zb), nn0, col, face};
+        const MeshVertex v1f{to_vec3(p1, zf), nn1, col, face};
+        const MeshVertex v1b{to_vec3(p1, zb), nn1, col, face};
         // 外から見て時計回り (winding_normal が外向き法線の逆向き) になる順
         out.insert(out.end(), {v0f, v1b, v1f, v0f, v0b, v1b});
     }
@@ -123,9 +118,7 @@ void add_bevel(TriangleList& out, const BevelShape& bevel, const std::vector<Bev
             v[k] = {to_vec3(p, z_side + sign * pp.rise),
                     {c.outward.x * pp.normal_out, c.outward.y * pp.normal_out, sign * pp.normal_up},
                     {},
-                    face,
-                    pp.arc,
-                    c.loop};
+                    face};
         }
         // 帯の三角形は前面側から見て時計回り。背面側は左右が反転するので逆にする
         if (front) {

@@ -26,6 +26,7 @@
 #include "text3d/bevel.hpp"
 #include "text3d/bloom.hpp"
 #include "text3d/camera.hpp"
+#include "text3d/depth_of_field.hpp"
 #include "text3d/drop_shadow.hpp"
 #include "text3d/environment.hpp"
 #include "text3d/gradient.hpp"
@@ -178,9 +179,6 @@ struct Options {
     BloomParams bloom;  // --bloom 強さ[,しきい値[,広がり 0〜1]]
     GlintParams glint;  // --glint 強さ[,しきい値[,本数[,角度[,長さ (高さに対する割合)]]]]
     ShineParams shine;  // --shine 強さ,位置(0〜1)[,角度[,幅[,ぼかし(0〜1)[,色 RRGGBB]]]]、--shine-target text|all|every
-    // 光走査: --bevel-scan 強さ,位置(0〜1)[,幅(0〜1)[,ぼかし(0〜1)[,向き in|out[,色 RRGGBB[,縁取りにも 0|1]]]]]
-    // 光走査 (一周): --bevel-scan-loop 強さ,位置(0〜1)[,幅(周の割合)[,ぼかし[,数[,向き cw|ccw[,色 RRGGBB[,縁取りにも 0|1]]]]]]
-    BevelScanParams scan;
     // 傷や模様: --pattern 種類,当てる所[,強さ(0〜1)[,大きさ(px)[,角度[,色 RRGGBB]]]] (最大2つ)
     //   種類 hairline|scratch|satin|stripe|checker|dot|hex、当てる所 front|bevel|side|text|b1..b4|borders|all
     SurfacePatterns patterns{};
@@ -195,6 +193,8 @@ struct Options {
     DropShadowParams shadow;
     // すき間の陰り: --ao 強さ(0〜1)[,範囲px]
     AoParams ao;
+    // 被写界深度: --dof ぼけpx[,ピントの位置px[,ピントの範囲px[,ぼけきる奥行きpx]]]
+    DofParams dof;
     std::string out = "preview.ppm";
     // 項目を少しずつ動かしたときの形の作り直しの時間を測る (size / depth / bevel-width / bevel-depth / borderN)
     std::string bench;
@@ -331,32 +331,26 @@ bool parse(int argc, char** argv, Options& o) {
             o.shine.softness = num(4, o.shine.softness);
             if (fs.size() > 5 && !fs[5].empty()) o.shine.color = hex_to_linear(fs[5]);
         }
-        else if (k == "--bevel-scan") {
-            std::string v = next();
-            std::vector<std::string> fs;
-            size_t start = 0;
-            while (true) {
-                const size_t comma = v.find(',', start);
-                fs.push_back(v.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
-                if (comma == std::string::npos) break;
-                start = comma + 1;
-            }
-            auto num = [&](size_t idx, float def) {
-                return idx < fs.size() && !fs[idx].empty() ? static_cast<float>(std::atof(fs[idx].c_str())) : def;
-            };
-            o.scan.strength = num(0, 1.0f);
-            o.scan.position = num(1, 0.5f);
-            o.scan.width = num(2, o.scan.width);
-            o.scan.softness = num(3, o.scan.softness);
-            if (fs.size() > 4 && !fs[4].empty()) o.scan.inward = fs[4] != "out";
-            if (fs.size() > 5 && !fs[5].empty()) o.scan.color = hex_to_linear(fs[5]);
-            o.scan.slot_mask = bevel_scan_slot_mask(fs.size() > 6 && fs[6] == "1");
-        }
         else if (k == "--ao") {
             std::string v = next();
             const size_t comma = v.find(',');
             o.ao.strength = static_cast<float>(std::atof(v.substr(0, comma).c_str()));
             if (comma != std::string::npos) o.ao.radius = static_cast<float>(std::atof(v.substr(comma + 1).c_str()));
+        }
+        else if (k == "--dof") {
+            std::string v = next();
+            std::vector<float> fs;
+            size_t start = 0;
+            while (true) {
+                const size_t comma = v.find(',', start);
+                fs.push_back(static_cast<float>(std::atof(v.substr(start, comma == std::string::npos ? std::string::npos : comma - start).c_str())));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+            o.dof.blur = fs[0];
+            if (fs.size() > 1) o.dof.focus_offset = fs[1];
+            if (fs.size() > 2) o.dof.focus_range = fs[2];
+            if (fs.size() > 3) o.dof.falloff = fs[3];
         }
         else if (k == "--shadow") {
             std::string v = next();
@@ -504,29 +498,6 @@ bool parse(int argc, char** argv, Options& o) {
             pat.scale = num(3, pat.scale);
             pat.angle_deg = num(4, pat.angle_deg);
             if (fs.size() > 5 && !fs[5].empty()) pat.color = hex_to_linear(fs[5]);
-        }
-        else if (k == "--bevel-scan-loop") {
-            std::string v = next();
-            std::vector<std::string> fs;
-            size_t start = 0;
-            while (true) {
-                const size_t comma = v.find(',', start);
-                fs.push_back(v.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
-                if (comma == std::string::npos) break;
-                start = comma + 1;
-            }
-            auto num = [&](size_t idx, float def) {
-                return idx < fs.size() && !fs[idx].empty() ? static_cast<float>(std::atof(fs[idx].c_str())) : def;
-            };
-            o.scan.mode = BevelScanMode::Loop;
-            o.scan.strength = num(0, 1.0f);
-            o.scan.position = num(1, 0.0f);
-            o.scan.width = num(2, 0.1f);
-            o.scan.softness = num(3, o.scan.softness);
-            o.scan.count = static_cast<int>(num(4, 1.0f));
-            if (fs.size() > 5 && !fs[5].empty()) o.scan.inward = fs[5] != "ccw";
-            if (fs.size() > 6 && !fs[6].empty()) o.scan.color = hex_to_linear(fs[6]);
-            o.scan.slot_mask = bevel_scan_slot_mask(fs.size() > 7 && fs[7] == "1", true);
         }
         else if (k == "--glint") {
             std::string v = next();
@@ -786,16 +757,11 @@ int main(int argc, char** argv) {
         float sx, sy, z, inv_w;
         Vec3 wpos, n, opos, onrm, rest;
         FaceId face;
-        float arc, loop;
     };
     // シャイン (GPU の scene.hlsl の shine_light と同じ)
     const bool shine_on = o.shine.strength > 0.0f;
     const Vec2 shine_dir = shine_direction(o.shine.angle_deg);
     const float shine_c = shine_center(mesh.bounds, o.shine);
-    // 光走査 (GPU の scene.hlsl の bevel_scan_light と同じ)
-    const bool scan_on = o.scan.strength > 0.0f;
-    const bool scan_loop = o.scan.mode == BevelScanMode::Loop;
-    const float scan_c = scan_loop ? bevel_scan_loop_center(o.scan) : bevel_scan_center(o.scan);
     // mode: 0 不透明 (深度 LESS で色と深度) / 1 深度だけ / 2 深度が同じ所だけ色を重ねる (GPU の半透明の描き方と同じ)
     auto raster = [&](std::size_t begin, std::size_t end, int mode, float opacity) {
         for (size_t i = begin; i + 2 < end; i += 3) {
@@ -816,8 +782,6 @@ int main(int argc, char** argv) {
                 v[k].onrm = mv.normal;
                 v[k].rest = mv.rest;
                 v[k].face = mv.face;
-                v[k].arc = mv.bevel_arc;
-                v[k].loop = mv.contour_loop;
             }
             if (clip) continue;
             // 裏面カリング: 規約は「表面を見て画面上で時計回り」= y下の画面で符号付き面積が正
@@ -886,13 +850,6 @@ int main(int argc, char** argv) {
                         const float sp = shine_profile(opos, shine_dir, shine_c, o.shine.width, o.shine.softness);
                         col = col + o.shine.color * (o.shine.strength * sp * lp.exposure);
                     }
-                    if (scan_on && ((o.scan.slot_mask >> mesh_material_slot(v[0].face)) & 1u)) {
-                        const float arc = (v[0].arc * a + v[1].arc * b + v[2].arc * c) * s;
-                        const float loop = (v[0].loop * a + v[1].loop * b + v[2].loop * c) * s;
-                        const float sp = scan_loop ? bevel_scan_loop_profile(loop, scan_c, o.scan.width, o.scan.softness, o.scan.count)
-                                                   : bevel_scan_profile(arc, scan_c, o.scan.width, o.scan.softness);
-                        col = col + o.scan.color * (o.scan.strength * sp * lp.exposure);
-                    }
                     if (mode == 0) {
                         p.depth = z;
                         p.color = col;
@@ -928,6 +885,22 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < fb.size(); ++i) depth[i] = fb[i].alpha > 0.0f ? fb[i].depth : 1.0f;
         const std::vector<float> ao = blur_ao(compute_ao_raw(depth, ac, o.ao), depth, ac, o.ao);
         for (size_t i = 0; i < fb.size(); ++i) fb[i].color = fb[i].color * ao_factor(ao[i], o.ao);
+    }
+    // 被写界深度 (GPU と同じく、すき間の陰りの後・ブルームの前)。ピント = 視点から注視点 (原点) まで + ずらし
+    if (o.dof.blur > 0.0f) {
+        HdrImage hdr(W, H);
+        std::vector<float> depth(fb.size());
+        for (size_t i = 0; i < fb.size(); ++i) {
+            hdr.pixels[i] = {fb[i].color.x, fb[i].color.y, fb[i].color.z, fb[i].alpha};
+            depth[i] = fb[i].alpha > 0.0f ? fb[i].depth : 1.0f;
+        }
+        const float focus_z = length(cam.target - cam.eye) + o.dof.focus_offset;
+        apply_depth_of_field(hdr, depth, cam.near_z, cam.far_z, focus_z, o.dof, static_cast<float>(o.ss),
+                             dof_downsample_factor(o.ss));
+        for (size_t i = 0; i < fb.size(); ++i) {
+            fb[i].color = {hdr.pixels[i].x, hdr.pixels[i].y, hdr.pixels[i].z};
+            fb[i].alpha = hdr.pixels[i].w;
+        }
     }
     // 影の元 (GPU と同じく、ブルームの前の α から作る)。試し描きは o.ss 倍で描くので、距離とぼかしも o.ss 倍
     HdrImage shadow_src, shadow_mask;

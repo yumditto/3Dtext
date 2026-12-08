@@ -27,10 +27,13 @@
 #include "text3d/iridescence.hpp"
 #include "text3d/text_glow.hpp"
 #include "text3d/ambient_occlusion.hpp"
+#include "text3d/depth_of_field.hpp"
 #include "text3d/drop_shadow.hpp"
 #include "text3d/text_animator.hpp"
 
 namespace text3d::win {
+
+inline constexpr int kMaxTextureSize = 16384;  // D3D11 のテクスチャの上限 (内部の大きさもこれまで)
 
 // GPU に渡す頂点。face = FaceGroup | (段番号 << 8) | (縁の番号 << 16) | (透明度 << 24)。
 // 透明度は 0 = 不透明、255 = 透明 (文字アニメの不透明度。scene.hlsl の face_alpha)
@@ -38,8 +41,6 @@ struct GpuVertex {
     float px, py, pz;
     float nx, ny, nz;
     std::uint32_t face;
-    float bevel_arc;  // ベベルの断面に沿った位置 (0〜1、ベベル以外は負)。光走査に使う
-    float contour_loop;  // 輪郭に沿った位置 (一周 0〜1、側面・ベベル以外は MeshVertex::kNoContourLoop)
     float rx, ry, rz;    // 文字アニメで動かす前の位置 (MeshVertex::rest)。模様・グラデーションに使う
     float glyph_box[4];  // 文字の外接矩形 (lo.x, lo.y, hi.x, hi.y)。グラデーションの「文字ごと」に使う
 };
@@ -91,7 +92,6 @@ struct FrameParams {
     GlintParams glint;  // グリント (core/include/text3d/bloom.hpp)。intensity 0 ならなし
     ShineParams shine;  // シャイン (core/include/text3d/shine.hpp)。strength 0 ならなし
     float shine_center = 0.0f;  // 帯の中心 (shine_center(bounds, shine) で求めた値)
-    BevelScanParams bevel_scan;  // 光走査 (core/include/text3d/shine.hpp)。strength 0 ならなし
     SurfacePatterns patterns{};  // 傷や模様 (core/include/text3d/surface_pattern.hpp)。type None ならなし
     ColorGradient gradient;      // 多色グラデーション (core/include/text3d/gradient.hpp)。enabled false ならなし
     Vec2 gradient_lo, gradient_hi;  // 「文字列全体」の範囲 (TextMesh::letters_bounds の xy)
@@ -101,6 +101,13 @@ struct FrameParams {
     float proj_focal_px = 0.0f;
     float proj_near = 1.0f;
     float proj_far = 100000.0f;
+    // 高品質の縮小: 内部を出力の ssaa 倍 (1〜4) で描き、最後に縮める。core の supersample_scale で下げることがある。
+    // view_proj・proj_focal_px は内部の大きさ (出力 × supersample_scale(ssaa, 出力の幅, 高さ, 16384)) で作ること
+    int ssaa = 1;
+    // 被写界深度 (core/include/text3d/depth_of_field.hpp)。blur 0 ならなし。blur は出力の px (エディタは表示の倍率を掛けて渡す)。
+    // dof_focus_z は視点からピントまでの距離 (注視点までの距離 + focus_offset)。深度から戻すのに proj_near/far を使う
+    DofParams dof;
+    float dof_focus_z = 1024.0f;
     DropShadowParams shadow;        // 文字の影 (core/include/text3d/drop_shadow.hpp)。opacity 0 ならなし
     TextGlowParams text_glow;       // 文字本体の発光。strength 0 ならなし。点滅 (text_glow_pulse) は掛けてから渡す
     StateGuard guard = StateGuard::Swap;
@@ -111,6 +118,7 @@ struct RenderReport {
     bool ok = false;
     std::wstring error;
     int msaa_used = 0;
+    int ssaa_used = 1;  // 高品質の縮小の倍率
     StateGuard guard_used = StateGuard::Swap;
     bool state_unchanged = true;
     std::wstring state_diff;  // 変わっていた状態の名前 (空なら変化なし)
@@ -178,6 +186,23 @@ public:
         float pad2[2];
     };
 
+    // dof.hlsl の cbuffer Dof と同じ並び (64 バイト)
+    struct DofConstants {
+        float full_size[2];
+        float small_size[2];
+        float near_z;
+        float far_z;
+        float focus_z;
+        float blur;
+        float focus_range;
+        float falloff;
+        float px_scale;
+        std::uint32_t factor;
+        float dir[2];
+        std::int32_t reach;
+        float pad;
+    };
+
     // ao.hlsl の cbuffer Ao と同じ並び (32 バイト)
     struct AoConstants {
         float size[2];
@@ -191,6 +216,7 @@ public:
 
 private:
     static constexpr std::size_t kGlintTextures = 6;  // 明るい所・横の最大・間引いた光源・作業 2 枚・筋の合計
+    HRESULT create_level(UINT w, UINT h, DXGI_FORMAT format, BloomLevel& lv);
     bool ensure_bloom(int levels, RenderReport& report);
     bool ensure_glint(RenderReport& report);
     void begin_glow_passes(ID3D11DeviceContext* ctx);
@@ -202,7 +228,9 @@ private:
     bool ensure_shadow(RenderReport& report);
     bool ensure_ao(RenderReport& report);
     void run_ao(ID3D11DeviceContext* ctx, const FrameParams& params, RenderReport& report);
-    ID3D11ShaderResourceView* run_shadow(ID3D11DeviceContext* ctx, const FrameParams& params, RenderReport& report);
+    bool ensure_dof(UINT small_w, UINT small_h, RenderReport& report);
+    void run_dof(ID3D11DeviceContext* ctx, const FrameParams& params, RenderReport& report);
+    ID3D11ShaderResourceView* run_shadow(ID3D11DeviceContext* ctx, const DropShadowParams& shadow, RenderReport& report);
     std::size_t draw_translucent(ID3D11DeviceContext* ctx, const DrawItem& item, UINT vertex_count,
                                  const FrameParams& params);
     bool draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, const std::vector<DrawItem>& items,
@@ -245,6 +273,13 @@ private:
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ao_blur_ps_[2];
     Microsoft::WRL::ComPtr<ID3D11PixelShader> ao_apply_ps_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> ao_cb_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> dof_color_ps_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> dof_coc_ps_[2];    // [0] 深度が MSAA でない / [1] MSAA
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> dof_dilate_ps_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> dof_gather_ps_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> dof_tent_ps_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> dof_apply_ps_[2];
+    Microsoft::WRL::ComPtr<ID3D11Buffer> dof_cb_;
     Microsoft::WRL::ComPtr<ID3D11BlendState> blend_multiply_;  // AO を色に掛ける
     Microsoft::WRL::ComPtr<ID3D11SamplerState> border_zero_;     // グリントの筋 (画像の外は 0)
     Microsoft::WRL::ComPtr<ID3D11BlendState> blend_additive_;    // グリントの筋を足す
@@ -269,10 +304,14 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> resolved_srv_;
 
     std::vector<BloomLevel> bloom_down_;  // 縮小 (1/2, 1/4, …)
+    int ssaa_ = 1;                       // 今のフレームの高品質の縮小の倍率
     std::vector<BloomLevel> ao_;         // AO: 生と ぼかした後 (元の大きさ、2 枚)
     std::vector<BloomLevel> shadow_;     // 影: 縮小した α と作業用 (1/2 の大きさ、2 枚)
     std::vector<BloomLevel> bloom_up_;    // 拡大して重ねた結果 (段の数 - 1)
     std::vector<BloomLevel> glint_;       // グリント (1/2 の大きさ、kGlintTextures 枚)
+    // 被写界深度: 縮小した色・ぼけの半径と奥行き・広げ (横)・広げ (縦)・集めた色・テント (縮小の大きさ) と、元の画像のコピー
+    std::vector<BloomLevel> dof_;
+    BloomLevel dof_sharp_;
     std::vector<MeshBuffer> meshes_;
     std::wstring device_summary_;
 };

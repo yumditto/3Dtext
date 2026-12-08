@@ -146,8 +146,7 @@ B方式の明るさの式は core の `lighting` (`shade_surface`) が基準で�
 - フェーズB4a (発光する縁取り・ブルーム): [docs/phaseB4a-glow-bloom.md](docs/phaseB4a-glow-bloom.md)
 - フェーズB4b (シャイン): [docs/phaseB4b-shine.md](docs/phaseB4b-shine.md)
 - フェーズB4c (グリント): [docs/phaseB4c-glint.md](docs/phaseB4c-glint.md)
-- フェーズB4d (ベベルの種類・光走査): [docs/phaseB4d-bevel-profiles-scan.md](docs/phaseB4d-bevel-profiles-scan.md)
-- フェーズB4e (輪郭を一周する光走査): [docs/phaseB4e-bevel-scan-loop.md](docs/phaseB4e-bevel-scan-loop.md)
+- フェーズB4d (ベベルの種類): [docs/phaseB4d-bevel-profiles.md](docs/phaseB4d-bevel-profiles.md) (光走査 B4d・B4e は v0.21.0 で削除)
 - フェーズB4f (クリスタルの質感): [docs/phaseB4f-crystal.md](docs/phaseB4f-crystal.md)
 - フェーズB4h (傷や模様): [docs/phaseB4h-surface-patterns.md](docs/phaseB4h-surface-patterns.md)
 - フェーズB4i (ベベルの精度・質感の統合・多色グラデーション): [docs/phaseB4i-bevel-quality-gradient.md](docs/phaseB4i-bevel-quality-gradient.md)
@@ -157,6 +156,8 @@ B方式の明るさの式は core の `lighting` (`shade_surface`) が基準で�
 - フェーズB4m (質感プリセットの保存・読み込み): [docs/phaseB4m-presets.md](docs/phaseB4m-presets.md)
 - フェーズB5a (文字の影): [docs/phaseB5a-drop-shadow.md](docs/phaseB5a-drop-shadow.md)
 - フェーズB5b (すき間の陰り): [docs/phaseB5b-ambient-occlusion.md](docs/phaseB5b-ambient-occlusion.md)
+- フェーズB5c (高品質の縮小): [docs/phaseB5c-supersample.md](docs/phaseB5c-supersample.md)
+- フェーズB5d (被写界深度): [docs/phaseB5d-depth-of-field.md](docs/phaseB5d-depth-of-field.md)
 
 ## フェーズ0 の検証
 

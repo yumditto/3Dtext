@@ -138,11 +138,8 @@ TEST_CASE("sample_bevel_profile: B4d の形 (階段・二段面取り・S字・�
             CHECK(pts.front().rise == 0.0f);
             CHECK(pts.back().inset == 6.0f);
             CHECK(pts.back().rise == 3.0f);
-            CHECK(pts.front().arc == 0.0f);
-            CHECK(pts.back().arc == doctest::Approx(1.0f));
             for (size_t i = 1; i < pts.size(); ++i) {
                 CHECK(pts[i].inset > pts[i - 1].inset);  // build_bevel_shape の約束
-                CHECK(pts[i].arc >= pts[i - 1].arc);
             }
             for (const auto& p : pts) {
                 CHECK(p.normal_out * p.normal_out + p.normal_up * p.normal_up == doctest::Approx(1.0f));
@@ -290,7 +287,7 @@ TEST_CASE("extrude + ベベル: 丸み・くぼみ・多段・穴あき") {
     }
 }
 
-TEST_CASE("extrude + ベベル: B4d の形も閉じた立体で、断面に沿った位置を頂点に持つ") {
+TEST_CASE("extrude + ベベル: B4d の形も閉じた立体") {
     for (int pi = static_cast<int>(BevelProfile::Step); pi < kBevelProfileCount; ++pi) {
         const auto profile = static_cast<BevelProfile>(pi);
         CAPTURE(pi);
@@ -299,25 +296,9 @@ TEST_CASE("extrude + ベベル: B4d の形も閉じた立体で、断面に沿�
         check_solid(g);
         bool has_bevel = false;
         for (const auto& v : g.walls) {
-            if (v.face.group == FaceGroup::FrontBevel || v.face.group == FaceGroup::BackBevel) {
-                has_bevel = true;
-                CHECK(v.bevel_arc >= 0.0f);
-                CHECK(v.bevel_arc <= 1.0f);
-            } else {
-                CHECK(v.bevel_arc < 0.0f);
-            }
+            if (v.face.group == FaceGroup::FrontBevel || v.face.group == FaceGroup::BackBevel) has_bevel = true;
         }
         CHECK(has_bevel);
-        for (const auto& v : g.caps) CHECK(v.bevel_arc < 0.0f);
-    }
-    // 平らな面取り: 外周 (側面とつながる所) は 0、前面とつながる所は 1
-    const ExtrudedGlyph flat = extrude(square_shape(20), bevel_params(10, BevelSides::Front, BevelProfile::Flat, 2, 2, 2));
-    for (const auto& v : flat.walls) {
-        if (v.face.group != FaceGroup::FrontBevel) continue;
-        const bool on_edge = v.pos.x < 1e-3f || v.pos.x > 20.0f - 1e-3f || v.pos.y < 1e-3f || v.pos.y > 20.0f - 1e-3f;
-        const bool on_cap = v.pos.z == doctest::Approx(-5.0f);
-        if (on_edge) CHECK(v.bevel_arc == doctest::Approx(0.0f));
-        if (on_cap) CHECK(v.bevel_arc == doctest::Approx(1.0f));
     }
 }
 
