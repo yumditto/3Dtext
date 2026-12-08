@@ -9,6 +9,7 @@ add_executable(text3d_core_tests
   test_bloom.cpp
   test_border.cpp
   test_camera.cpp
+  test_contour_loop.cpp
   test_extrude.cpp
   test_layout.cpp
   test_math.cpp

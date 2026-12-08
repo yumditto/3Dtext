@@ -32,6 +32,7 @@ struct GpuVertex {
     float nx, ny, nz;
     std::uint32_t face;
     float bevel_arc;  // ベベルの断面に沿った位置 (0〜1、ベベル以外は負)。光走査に使う
+    float contour_loop;  // 輪郭に沿った位置 (一周 0〜1、側面・ベベル以外は MeshVertex::kNoContourLoop)
 };
 
 std::vector<GpuVertex> to_gpu_vertices(const TriangleList& tris);

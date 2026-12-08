@@ -386,19 +386,31 @@ auto shine_softness_item = FILTER_ITEM_TRACK(L"シャイン::ぼかし(%)", 60.0
 auto shine_color_item = FILTER_ITEM_COLOR(L"シャイン::色", 0xffffff);
 auto shine_target_item = FILTER_ITEM_SELECT(L"シャイン::当てる所", static_cast<int>(ShineTarget::TextFrontBevel), shine_target_list);
 
-// 光走査: ベベルの断面に沿って、外周 → 内側 (または逆) へ走る光の線。輪郭に沿ってベベル全体に同時に現れる
-FILTER_ITEM_SELECT::ITEM scan_direction_list[] = {
-    {L"外側から内側へ", 0},
-    {L"内側から外側へ", 1},
+// 光走査
+//   断面に沿って: ベベルの断面に沿って、外周 → 内側 (または逆) へ走る光の線。輪郭に沿ってベベル全体に同時に現れる
+//   輪郭を一周: 光が輪郭に沿って回る (側面とベベル)。どの輪郭も同じ時間で一周する
+FILTER_ITEM_SELECT::ITEM scan_mode_list[] = {
+    {L"断面に沿って", static_cast<int>(BevelScanMode::Profile)},
+    {L"輪郭を一周", static_cast<int>(BevelScanMode::Loop)},
     {nullptr, 0},
 };
+FILTER_ITEM_SELECT::ITEM scan_direction_list[] = {
+    {L"外から内へ・時計回り", 0},
+    {L"内から外へ・反時計回り", 1},
+    {nullptr, 0},
+};
+// 値: bit0 = 縁取りにも、bit1 = 側面にも
 FILTER_ITEM_SELECT::ITEM scan_target_list[] = {
     {L"文字のベベル", 0},
     {L"文字と縁取りのベベル", 1},
+    {L"文字の側面とベベル", 2},
+    {L"文字と縁取りの側面とベベル", 3},
     {nullptr, 0},
 };
 auto group_scan = FILTER_ITEM_GROUP(L"光走査", false);
 auto scan_strength_item = FILTER_ITEM_TRACK(L"光走査::強さ(%)", 0.0, 0.0, 2000.0, 0.1, L"なし");
+auto scan_mode_item = FILTER_ITEM_SELECT(L"光走査::種類", static_cast<int>(BevelScanMode::Profile), scan_mode_list);
+auto scan_count_item = FILTER_ITEM_TRACK(L"光走査::光の数(一周)", 1.0, 1.0, kMaxBevelScanCount, 1.0);
 auto scan_position_item = FILTER_ITEM_TRACK(L"光走査::位置(%)", 50.0, 0.0, 100.0, 0.01);
 auto scan_duration_item = FILTER_ITEM_TRACK(L"光走査::流れる時間(秒)", 0.0, 0.0, 100.0, 0.01, L"位置で指定");
 auto scan_delay_item = FILTER_ITEM_TRACK(L"光走査::開始(秒)", 0.0, 0.0, 1000.0, 0.01);
@@ -471,6 +483,9 @@ FILTER_ITEM_HIDE_RULE anim_hide_rules[] = {
 };
 #undef TEXT3D_ANIM_HIDE
 static_assert(std::size(anim_hide_rules) == 19, "items[] の anim_hide_rules の並びと合わせる");
+// 光走査の「光の数」は「輪郭を一周」のときだけ見せる
+auto scan_count_hide = FILTER_ITEM_HIDE_RULE(L"光走査::光の数(一周)", L"光走査::種類", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL,
+                                             static_cast<int>(BevelScanMode::Profile));
 
 auto group_rotation = FILTER_ITEM_GROUP(L"文字の向き");
 auto rx_item = FILTER_ITEM_TRACK(kItemRotX, 0.0, -3600.0, 3600.0, 0.01);
@@ -507,8 +522,8 @@ void* items[] = {
     &glint_spacing_item,
     &group_shine, &shine_strength_item, &shine_position_item, &shine_duration_item, &shine_delay_item, &shine_interval_item,
     &shine_angle_item, &shine_width_item, &shine_softness_item, &shine_color_item, &shine_target_item,
-    &group_scan, &scan_strength_item, &scan_position_item, &scan_duration_item, &scan_delay_item, &scan_interval_item,
-    &scan_width_item, &scan_softness_item, &scan_direction_item, &scan_color_item, &scan_target_item,
+    &group_scan, &scan_strength_item, &scan_mode_item, &scan_position_item, &scan_duration_item, &scan_delay_item, &scan_interval_item,
+    &scan_width_item, &scan_softness_item, &scan_count_item, &scan_direction_item, &scan_color_item, &scan_target_item,
     &group_anim, &anim_enable_item, &anim_duration_item, &anim_start_item, &anim_unit_item,
     &anim_order_item, &anim_overlap_item, &anim_easing_item, &anim_curve_item, &anim_seed_item, &anim_x_item, &anim_y_item, &anim_z_item,
     &anim_rx_item, &anim_ry_item, &anim_rz_item, &anim_scale_item, &anim_opacity_item,
@@ -527,6 +542,7 @@ void* items[] = {
     &anim_hide_rules[5], &anim_hide_rules[6], &anim_hide_rules[7], &anim_hide_rules[8], &anim_hide_rules[9],
     &anim_hide_rules[10], &anim_hide_rules[11], &anim_hide_rules[12], &anim_hide_rules[13], &anim_hide_rules[14],
     &anim_hide_rules[15], &anim_hide_rules[16], &anim_hide_rules[17], &anim_hide_rules[18],
+    &scan_count_hide,
     nullptr,
 };
 
@@ -804,7 +820,11 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
             r.bevel_scan.softness = static_cast<float>(scan_softness_item.value / 100.0);
             r.bevel_scan.inward = scan_direction_item.value != 1;
             r.bevel_scan.color = win::color_item_to_linear(scan_color_item);
-            r.bevel_scan.slot_mask = bevel_scan_slot_mask(scan_target_item.value == 1);
+            r.bevel_scan.mode = scan_mode_item.value == static_cast<int>(BevelScanMode::Loop) ? BevelScanMode::Loop
+                                                                                                : BevelScanMode::Profile;
+            r.bevel_scan.count = static_cast<int>(std::lround(scan_count_item.value));
+            const int target = std::clamp(scan_target_item.value, 0, 3);
+            r.bevel_scan.slot_mask = bevel_scan_slot_mask((target & 1) != 0, (target & 2) != 0);
         }
         r.culling = culling_item.value;
         const int ow = static_cast<int>(std::lround(out_width_item.value));
@@ -856,7 +876,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.8.0 (bevel profiles, bevel scan)",
+    L"text3d_b v0.9.0 (bevel scan loop)",
     items,
     func_proc_video,
     nullptr,
@@ -1331,7 +1351,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.8.0 (bevel profiles, bevel scan)",
+    L"text3d_b v0.9.0 (bevel scan loop)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }
