@@ -28,6 +28,7 @@
 #include "text3d/lighting.hpp"
 #include "text3d/pbr.hpp"
 #include "text3d/render_order.hpp"
+#include "text3d/outer_glow.hpp"
 #include "text3d/shine.hpp"
 #include "text3d/text_animator.hpp"
 #include "text3d/text_mesh.hpp"
@@ -164,6 +165,9 @@ struct Options {
     float anim_opacity = 1.0f;                       // 動き始めの不透明度 (0〜1)
     float anim_pivot[3] = {0, 0, 0};                 // 回転・拡大の中心のずれ
     BloomParams bloom;  // --bloom 強さ[,しきい値[,広がり 0〜1]]
+    // 外側発光: --outer-glow 強さ,幅(出力の px)[,ぼかし(0〜1)[,色 RRGGBB]]
+    OuterGlowParams outer_glow;
+    float outer_glow_px = 0.0f;
     GlintParams glint;  // --glint 強さ[,しきい値[,本数[,角度[,長さ (高さに対する割合)]]]]
     ShineParams shine;  // --shine 強さ,位置(0〜1)[,角度[,幅[,ぼかし(0〜1)[,色 RRGGBB]]]]、--shine-target text|all|every
     // 光走査: --bevel-scan 強さ,位置(0〜1)[,幅(0〜1)[,ぼかし(0〜1)[,向き in|out[,色 RRGGBB[,縁取りにも 0|1]]]]]
@@ -317,6 +321,24 @@ bool parse(int argc, char** argv, Options& o) {
             if (fs.size() > 4 && !fs[4].empty()) o.scan.inward = fs[4] != "out";
             if (fs.size() > 5 && !fs[5].empty()) o.scan.color = hex_to_linear(fs[5]);
             o.scan.slot_mask = bevel_scan_slot_mask(fs.size() > 6 && fs[6] == "1");
+        }
+        else if (k == "--outer-glow") {
+            std::string v = next();
+            std::vector<std::string> fs;
+            size_t start = 0;
+            while (true) {
+                const size_t comma = v.find(',', start);
+                fs.push_back(v.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+            auto num = [&](size_t idx, float def) {
+                return idx < fs.size() && !fs[idx].empty() ? static_cast<float>(std::atof(fs[idx].c_str())) : def;
+            };
+            o.outer_glow.intensity = num(0, 1.0f);
+            o.outer_glow_px = num(1, 12.0f);
+            o.outer_glow.softness = num(2, o.outer_glow.softness);
+            if (fs.size() > 3 && !fs[3].empty()) o.outer_glow.color = hex_to_linear(fs[3]);
         }
         else if (k == "--bevel-scan-loop") {
             std::string v = next();
@@ -627,10 +649,13 @@ int main(int argc, char** argv) {
         raster(g->first, g->first + g->count, 2, g->opacity);
     }
     // ブルーム (GPU と同じく、トーンマップの前の HDR・乗算済みαで)
-    if (o.bloom.intensity > 0.0f || o.glint.intensity > 0.0f) {
+    if (o.bloom.intensity > 0.0f || o.glint.intensity > 0.0f || o.outer_glow.intensity > 0.0f) {
         HdrImage hdr(W, H);
         for (size_t i = 0; i < fb.size(); ++i) hdr.pixels[i] = {fb[i].color.x, fb[i].color.y, fb[i].color.z, fb[i].alpha};
-        apply_glow(hdr, o.bloom, o.glint);
+        // 外側発光は GPU と同じく、ブルーム・グリントより先に形の後ろへ (幅は出力の高さに対する割合にする)
+        OuterGlowParams og = o.outer_glow;
+        og.width = o.outer_glow_px / static_cast<float>(std::max(o.height, 1));
+        apply_glow(hdr, o.bloom, o.glint, og);
         for (size_t i = 0; i < fb.size(); ++i) {
             fb[i].color = {hdr.pixels[i].x, hdr.pixels[i].y, hdr.pixels[i].z};
             fb[i].alpha = hdr.pixels[i].w;

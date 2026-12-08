@@ -4,6 +4,7 @@
 Texture2D<float4> src : register(t0);
 Texture2D<float4> bloom : register(t1);  // ブルームのにじみ (1/2 の大きさ)。bloom_intensity > 0 のときだけ
 Texture2D<float4> glint : register(t2);  // グリントの筋 (1/2 の大きさ)。glint_intensity > 0 のときだけ
+Texture2D<float4> seeds : register(t3);  // 外側発光: 一番近い形の中の画素の座標 (全体の大きさ)。outer_intensity > 0 のときだけ
 SamplerState linear_clamp : register(s0);
 
 cbuffer Post : register(b0) {
@@ -13,6 +14,11 @@ cbuffer Post : register(b0) {
     float glint_intensity;
     float2 out_size;  // 出力の大きさ (px)
     float2 pad2;
+    float3 outer_color;  // 外側発光 (core の apply_outer_glow)。outer_intensity 0 ならなし
+    float outer_intensity;
+    float outer_width;  // 幅 (px)
+    float outer_softness;
+    float2 pad3;
 };
 
 float4 vsmain(uint id : SV_VertexID) : SV_Position {
@@ -32,7 +38,19 @@ float3 aces(float3 x) {
 // 乗算済みαのまま出力する (本体の画像は乗算済みα: SDK の VERTEX_COLOR のコメント・サンプル case 3)
 float4 psmain(float4 pos : SV_Position) : SV_Target {
     float4 c = src.Load(int3(pos.xy, 0));
-    bool glow = bloom_intensity > 0.0 || glint_intensity > 0.0;
+    if (outer_intensity > 0.0 && outer_width > 0.0) {
+        // 形の後ろに重ねる (core の apply_outer_glow と同じ)
+        float2 s = seeds.Load(int3(pos.xy, 0)).xy;
+        if (s.x > -0.5e9) {
+            float d = length(s - (floor(pos.xy) + 0.5));
+            float inner = outer_width * (1.0 - saturate(outer_softness));
+            float t = saturate((d - inner) / max(outer_width - inner, 1e-3));
+            float p = 1.0 - t * t * (3.0 - 2.0 * t);
+            float under = 1.0 - saturate(c.a);
+            c = float4(c.rgb + outer_color * (outer_intensity * p) * under, c.a + p * saturate(outer_intensity) * under);
+        }
+    }
+    bool glow = bloom_intensity > 0.0 || glint_intensity > 0.0 || outer_intensity > 0.0;
     if (glow) {
         // core の apply_glow / bloom_composite と同じ: にじみと筋を足し、その明るさの分だけ不透明度を上げる
         float2 uv = pos.xy / out_size;

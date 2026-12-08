@@ -87,8 +87,13 @@ struct PostConstants {
     float glint_intensity;
     float out_size[2];
     float pad2[2];
+    float outer_color[3];
+    float outer_intensity;
+    float outer_width;
+    float outer_softness;
+    float pad3[2];
 };
-static_assert(sizeof(PostConstants) == 32);
+static_assert(sizeof(PostConstants) == 64);
 
 
 void copy_matrix(float (&dst)[16], const Mat4& m) {
@@ -134,7 +139,8 @@ struct StateSnapshot {
     ComPtr<ID3D11Buffer> vb0;
     UINT vb0_stride = 0, vb0_offset = 0;
     ComPtr<ID3D11Buffer> vs_cb0, ps_cb0;
-    ComPtr<ID3D11ShaderResourceView> ps_srv0, ps_srv1, ps_srv2;  // t0 = 環境マップ・HDR、t1 = ブルーム、t2 = グリント
+    // t0 = 環境マップ・HDR、t1 = ブルーム、t2 = グリント、t3 = 外側発光
+    ComPtr<ID3D11ShaderResourceView> ps_srv0, ps_srv1, ps_srv2, ps_srv3;
     ComPtr<ID3D11SamplerState> ps_sampler0, ps_sampler1;
     ComPtr<ID3D11RasterizerState> rs;
     UINT viewport_count = 0;
@@ -160,6 +166,7 @@ struct StateSnapshot {
         ctx->PSGetShaderResources(0, 1, &ps_srv0);
         ctx->PSGetShaderResources(1, 1, &ps_srv1);
         ctx->PSGetShaderResources(2, 1, &ps_srv2);
+        ctx->PSGetShaderResources(3, 1, &ps_srv3);
         ctx->PSGetSamplers(0, 1, &ps_sampler0);
         ctx->PSGetSamplers(1, 1, &ps_sampler1);
         ctx->RSGetState(&rs);
@@ -190,6 +197,7 @@ struct StateSnapshot {
         add(ps_srv0 == o.ps_srv0, L"PS_SRV0");
         add(ps_srv1 == o.ps_srv1, L"PS_SRV1");
         add(ps_srv2 == o.ps_srv2, L"PS_SRV2");
+        add(ps_srv3 == o.ps_srv3, L"PS_SRV3");
         add(ps_sampler0 == o.ps_sampler0, L"PS_Sampler0");
         add(ps_sampler1 == o.ps_sampler1, L"PS_Sampler1");
         add(rs == o.rs, L"Rasterizer");
@@ -240,8 +248,9 @@ public:
         ctx_->VSSetConstantBuffers(0, 1, &cb);
         cb = snap_.ps_cb0.Get();
         ctx_->PSSetConstantBuffers(0, 1, &cb);
-        ID3D11ShaderResourceView* srvs[3] = {snap_.ps_srv0.Get(), snap_.ps_srv1.Get(), snap_.ps_srv2.Get()};
-        ctx_->PSSetShaderResources(0, 3, srvs);
+        ID3D11ShaderResourceView* srvs[4] = {snap_.ps_srv0.Get(), snap_.ps_srv1.Get(), snap_.ps_srv2.Get(),
+                                             snap_.ps_srv3.Get()};
+        ctx_->PSSetShaderResources(0, 4, srvs);
         ID3D11SamplerState* smp[2] = {snap_.ps_sampler0.Get(), snap_.ps_sampler1.Get()};
         ctx_->PSSetSamplers(0, 2, smp);
         ctx_->RSSetState(snap_.rs.Get());
@@ -335,7 +344,7 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
 
     const auto t0 = std::chrono::steady_clock::now();
     ComPtr<ID3DBlob> vs, ps, post_vs, post_ps, bloom_vs, bloom_pre, bloom_down, bloom_up, glint_bright, glint_rowmax,
-        glint_select, glint_streak;
+        glint_select, glint_streak, jfa_init, jfa_step;
     const char* scene = shaders::k_scene;
     const char* post = shaders::k_post;
     const char* bloom = shaders::k_bloom;
@@ -350,7 +359,9 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
         !compile(bloom, sizeof(shaders::k_bloom) - 1, "psglintbright", "ps_5_0", glint_bright, report.error) ||
         !compile(bloom, sizeof(shaders::k_bloom) - 1, "psglintrowmax", "ps_5_0", glint_rowmax, report.error) ||
         !compile(bloom, sizeof(shaders::k_bloom) - 1, "psglintselect", "ps_5_0", glint_select, report.error) ||
-        !compile(bloom, sizeof(shaders::k_bloom) - 1, "psglintstreak", "ps_5_0", glint_streak, report.error)) {
+        !compile(bloom, sizeof(shaders::k_bloom) - 1, "psglintstreak", "ps_5_0", glint_streak, report.error) ||
+        !compile(bloom, sizeof(shaders::k_bloom) - 1, "psjfainit", "ps_5_0", jfa_init, report.error) ||
+        !compile(bloom, sizeof(shaders::k_bloom) - 1, "psjfastep", "ps_5_0", jfa_step, report.error)) {
         return false;
     }
     report.shader_compile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -377,6 +388,8 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
     make_ps(glint_rowmax.Get(), glint_rowmax_ps_);
     make_ps(glint_select.Get(), glint_select_ps_);
     make_ps(glint_streak.Get(), glint_streak_ps_);
+    make_ps(jfa_init.Get(), jfa_init_ps_);
+    make_ps(jfa_step.Get(), jfa_step_ps_);
     if (FAILED(hr)) {
         report.error = hr_text(L"シェーダの作成に失敗", hr);
         return false;
@@ -863,6 +876,55 @@ ID3D11ShaderResourceView* Renderer::run_glint(ID3D11DeviceContext* ctx, const Fr
     return accum.srv.Get();
 }
 
+bool Renderer::ensure_outer_glow(RenderReport& report) {
+    if (outer_.size() == 2 && outer_[0].width == width_ && outer_[0].height == height_) return true;
+    outer_.clear();
+    for (int i = 0; i < 2; ++i) {
+        BloomLevel lv;
+        lv.width = width_;
+        lv.height = height_;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = width_;
+        td.Height = height_;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R32G32_FLOAT;  // 座標 (画素) をそのまま持つ
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        HRESULT hr = device_->CreateTexture2D(&td, nullptr, &lv.tex);
+        if (SUCCEEDED(hr)) hr = device_->CreateRenderTargetView(lv.tex.Get(), nullptr, &lv.rtv);
+        if (SUCCEEDED(hr)) hr = device_->CreateShaderResourceView(lv.tex.Get(), nullptr, &lv.srv);
+        if (FAILED(hr)) {
+            report.error = hr_text(L"外側発光用テクスチャの作成に失敗", hr);
+            outer_.clear();
+            return false;
+        }
+        outer_.push_back(std::move(lv));
+    }
+    report.resources_recreated = true;
+    return true;
+}
+
+// 外側発光 (core の outer_glow_seeds と同じジャンプフラッディング)。一番近い形の中の画素の座標の SRV を返す
+ID3D11ShaderResourceView* Renderer::run_outer_glow(ID3D11DeviceContext* ctx, const FrameParams& params, float width_px,
+                                                   RenderReport& report) {
+    if (!(params.outer_glow.intensity > 0.0f) || !(width_px > 0.0f)) return nullptr;
+    if (!ensure_outer_glow(report)) return nullptr;
+    begin_glow_passes(ctx);
+    GlowConstants c{};
+    c.threshold = kOuterGlowSeedAlpha;
+    glow_pass(ctx, jfa_init_ps_.Get(), resolved_srv_.Get(), nullptr, width_, height_, outer_[0], c, nullptr);
+    size_t cur = 0;
+    for (int step = outer_glow_first_step(width_px); step >= 1; step /= 2) {
+        c.glint_radius = step;
+        glow_pass(ctx, jfa_step_ps_.Get(), outer_[cur].srv.Get(), nullptr, width_, height_, outer_[1 - cur], c, nullptr);
+        cur = 1 - cur;
+    }
+    end_glow_passes(ctx);
+    return outer_[cur].srv.Get();
+}
+
 std::size_t Renderer::draw_translucent(ID3D11DeviceContext* ctx, const DrawItem& item, UINT vertex_count,
                                        const FrameParams& params) {
     // 奥から順に並べる (視点からの距離 = クリップ座標の w)
@@ -1014,6 +1076,8 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
     ctx->OMSetRenderTargets(1, &no_scene_rtv, nullptr);
     ID3D11ShaderResourceView* bloom_srv = run_bloom(ctx, params, report);
     ID3D11ShaderResourceView* glint_srv = run_glint(ctx, params, report);
+    const float outer_width_px = outer_glow_width_px(params.outer_glow, static_cast<int>(height_));
+    ID3D11ShaderResourceView* seeds_srv = run_outer_glow(ctx, params, outer_width_px, report);
 
     // 3. トーンマップして object 画像へ書き込む (乗算済みα)
     ID3D11RenderTargetView* out_rtv = target_rtv.Get();
@@ -1035,21 +1099,26 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
                                bloom_srv ? params.bloom.intensity : 0.0f,
                                glint_srv ? params.glint.intensity : 0.0f,
                                {static_cast<float>(width_), static_cast<float>(height_)},
+                               {0.0f, 0.0f},
+                               {params.outer_glow.color.x, params.outer_glow.color.y, params.outer_glow.color.z},
+                               seeds_srv ? params.outer_glow.intensity : 0.0f,
+                               outer_width_px,
+                               params.outer_glow.softness,
                                {0.0f, 0.0f}};
         std::memcpy(mapped.pData, &pc, sizeof(pc));
         ctx->Unmap(post_cb_.Get(), 0);
     }
     cb = post_cb_.Get();
     ctx->PSSetConstantBuffers(0, 1, &cb);
-    ID3D11ShaderResourceView* srvs[3] = {resolved_srv_.Get(), bloom_srv, glint_srv};
-    ctx->PSSetShaderResources(0, 3, srvs);
+    ID3D11ShaderResourceView* srvs[4] = {resolved_srv_.Get(), bloom_srv, glint_srv, seeds_srv};
+    ctx->PSSetShaderResources(0, 4, srvs);
     ID3D11SamplerState* post_smp = linear_clamp_.Get();
     ctx->PSSetSamplers(0, 1, &post_smp);
     ctx->Draw(3, 0);
 
     // 自前のリソースを外しておく (本体の画像を参照し続けないため)
-    ID3D11ShaderResourceView* no_srv[3] = {nullptr, nullptr, nullptr};
-    ctx->PSSetShaderResources(0, 3, no_srv);
+    ID3D11ShaderResourceView* no_srv[4] = {nullptr, nullptr, nullptr, nullptr};
+    ctx->PSSetShaderResources(0, 4, no_srv);
     ID3D11RenderTargetView* no_rtv = nullptr;
     ctx->OMSetRenderTargets(1, &no_rtv, nullptr);
 

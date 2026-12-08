@@ -8,6 +8,7 @@
 //   psglintrowmax: 横 ±glint_radius の a の最大
 //   psglintselect: 縦 ±glint_radius の最大 (t0 = 横の最大) と比べ、一番明るい点だけ残す (t1 = 抜き出した画像)
 //   psglintstreak: 4 タップを streak_step 画素おきに、重み streak_atten^(step*i) で読む (画像の外は 0)
+//   外側発光: psjfainit / psjfastep (ファイルの最後)
 // 全画面三角形 1 枚 (頂点バッファなし、Draw(3))。サンプラは LINEAR + CLAMP (core の sample_bilinear と同じ)
 Texture2D<float4> src : register(t0);   // 読む画像 (縮小: 1 段大きい画像、拡大: 1 段小さい拡大結果)
 Texture2D<float4> base : register(t1);  // 拡大のときだけ: 同じ大きさの縮小結果
@@ -128,4 +129,39 @@ float4 psglintstreak(float4 pos : SV_Position) : SV_Target {
         s += src.SampleLevel(border_zero, uv - d * i, 0) * w;
     }
     return s;
+}
+
+// ---- 外側発光 (core の outer_glow_seeds と同じジャンプフラッディング) ----
+//   psjfainit: src = 描いた画像 (全体の大きさ)。α が threshold 以上なら自分の画素の中心、なければ「なし」
+//   psjfastep: src = 前の結果。glint_radius 画素おきの 3×3 の中で一番近い「形の中」の画素を選ぶ
+// 書き込み先は R32G32_FLOAT (x, y = 画素の中心の座標。なしは -1e9)
+static const float NO_SEED = -1.0e9;
+
+float4 psjfainit(float4 pos : SV_Position) : SV_Target {
+    float a = src.Load(int3(pos.xy, 0)).a;
+    float2 s = a >= threshold ? floor(pos.xy) + 0.5 : float2(NO_SEED, NO_SEED);
+    return float4(s, 0.0, 0.0);
+}
+
+float4 psjfastep(float4 pos : SV_Position) : SV_Target {
+    int2 p = int2(pos.xy);
+    int2 size = int2(src_size);
+    float2 center = floor(pos.xy) + 0.5;
+    float2 best = float2(NO_SEED, NO_SEED);
+    float best_d = 1.0e30;
+    [unroll] for (int dy = -1; dy <= 1; ++dy) {
+        [unroll] for (int dx = -1; dx <= 1; ++dx) {
+            int2 q = p + int2(dx, dy) * glint_radius;
+            if (q.x < 0 || q.y < 0 || q.x >= size.x || q.y >= size.y) continue;
+            float2 s = src.Load(int3(q, 0)).xy;
+            if (s.x <= NO_SEED * 0.5) continue;
+            float2 e = s - center;
+            float d = dot(e, e);
+            if (d < best_d) {
+                best_d = d;
+                best = s;
+            }
+        }
+    }
+    return float4(best, 0.0, 0.0);
 }

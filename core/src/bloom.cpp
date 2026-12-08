@@ -234,6 +234,10 @@ HdrImage compute_glint(const HdrImage& hdr, const GlintParams& params) {
 void apply_glow(HdrImage& hdr, const BloomParams& bloom, const GlintParams& glint) {
     const HdrImage b = compute_bloom(hdr, bloom);
     const HdrImage g = compute_glint(hdr, glint);
+    composite_glow(hdr, b, bloom.intensity, g, glint.intensity);
+}
+
+void composite_glow(HdrImage& hdr, const HdrImage& b, float bloom_intensity, const HdrImage& g, float glint_intensity) {
     if (b.pixels.empty() && g.pixels.empty()) return;
     for (int y = 0; y < hdr.height; ++y) {
         for (int x = 0; x < hdr.width; ++x) {
@@ -242,11 +246,11 @@ void apply_glow(HdrImage& hdr, const BloomParams& bloom, const GlintParams& glin
             Vec3 light{};
             if (!b.pixels.empty()) {
                 const Vec4 s = sample_bilinear(b, u, v);
-                light = light + Vec3{s.x, s.y, s.z} * bloom.intensity;
+                light = light + Vec3{s.x, s.y, s.z} * bloom_intensity;
             }
             if (!g.pixels.empty()) {
                 const Vec4 s = sample_bilinear(g, u, v);
-                light = light + Vec3{s.x, s.y, s.z} * glint.intensity;
+                light = light + Vec3{s.x, s.y, s.z} * glint_intensity;
             }
             hdr.at(x, y) = bloom_composite(hdr.at(x, y), light);
         }

@@ -125,6 +125,7 @@ struct RenderedObject {
     ShineParams shine;
     float shine_center = 0.0f;
     BevelScanParams bevel_scan;
+    OuterGlowParams outer_glow;  // 幅は出力の高さに対する割合 (エディタの大きさでも同じ見た目になるように)
     bool culling = true;
     int out_width = 1920, out_height = 1080;
 };
@@ -386,6 +387,13 @@ auto shine_softness_item = FILTER_ITEM_TRACK(L"シャイン::ぼかし(%)", 60.0
 auto shine_color_item = FILTER_ITEM_COLOR(L"シャイン::色", 0xffffff);
 auto shine_target_item = FILTER_ITEM_SELECT(L"シャイン::当てる所", static_cast<int>(ShineTarget::TextFrontBevel), shine_target_list);
 
+// 外側発光: 文字・縁取りの外側に、一定の幅でにじむ光 (ブルームと違い、明るさによらず幅が一定)
+auto group_outer_glow = FILTER_ITEM_GROUP(L"外側発光", false);
+auto outer_glow_intensity_item = FILTER_ITEM_TRACK(L"外側発光::強さ(%)", 0.0, 0.0, 1000.0, 0.1, L"なし");
+auto outer_glow_width_item = FILTER_ITEM_TRACK(L"外側発光::幅(px)", 10.0, 0.0, 500.0, 0.1);
+auto outer_glow_softness_item = FILTER_ITEM_TRACK(L"外側発光::ぼかし(%)", 100.0, 0.0, 100.0, 0.1);
+auto outer_glow_color_item = FILTER_ITEM_COLOR(L"外側発光::色", 0xffd060);
+
 // 光走査
 //   断面に沿って: ベベルの断面に沿って、外周 → 内側 (または逆) へ走る光の線。輪郭に沿ってベベル全体に同時に現れる
 //   輪郭を一周: 光が輪郭に沿って回る (側面とベベル)。どの輪郭も同じ時間で一周する
@@ -522,6 +530,8 @@ void* items[] = {
     &glint_spacing_item,
     &group_shine, &shine_strength_item, &shine_position_item, &shine_duration_item, &shine_delay_item, &shine_interval_item,
     &shine_angle_item, &shine_width_item, &shine_softness_item, &shine_color_item, &shine_target_item,
+    &group_outer_glow, &outer_glow_intensity_item, &outer_glow_width_item, &outer_glow_softness_item,
+    &outer_glow_color_item,
     &group_scan, &scan_strength_item, &scan_mode_item, &scan_position_item, &scan_duration_item, &scan_delay_item, &scan_interval_item,
     &scan_width_item, &scan_softness_item, &scan_count_item, &scan_direction_item, &scan_color_item, &scan_target_item,
     &group_anim, &anim_enable_item, &anim_duration_item, &anim_start_item, &anim_unit_item,
@@ -666,6 +676,7 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
     p.shine = r.shine;
     p.shine_center = r.shine_center;
     p.bevel_scan = r.bevel_scan;
+    p.outer_glow = r.outer_glow;
     p.culling = r.culling;
     p.msaa = 4;
     return p;
@@ -831,6 +842,10 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         const int oh = static_cast<int>(std::lround(out_height_item.value));
         r.out_width = ow > 0 ? ow : video->scene->width;
         r.out_height = oh > 0 ? oh : video->scene->height;
+        r.outer_glow.intensity = static_cast<float>(outer_glow_intensity_item.value / 100.0);
+        r.outer_glow.width = static_cast<float>(outer_glow_width_item.value) / static_cast<float>(std::max(r.out_height, 1));
+        r.outer_glow.softness = static_cast<float>(outer_glow_softness_item.value / 100.0);
+        r.outer_glow.color = win::color_item_to_linear(outer_glow_color_item);
 
         video->set_image_data(nullptr, r.out_width, r.out_height);
         ID3D11Texture2D* target = video->get_image_texture2d ? video->get_image_texture2d() : nullptr;
@@ -876,7 +891,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.10.0 (crystal)",
+    L"text3d_b v0.11.0 (outer glow)",
     items,
     func_proc_video,
     nullptr,
@@ -1351,7 +1366,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.10.0 (crystal)",
+    L"text3d_b v0.11.0 (outer glow)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

@@ -109,6 +109,8 @@ HdrImage compute_glint(const HdrImage& hdr, const GlintParams& params);
 
 // 画像全体にブルームとグリントをかける (CPU の試し描き用)。にじみと筋を足してから bloom_composite で合成する
 void apply_glow(HdrImage& hdr, const BloomParams& bloom, const GlintParams& glint);
+// compute_bloom / compute_glint の結果を hdr に重ねる (空の画像は使わない)
+void composite_glow(HdrImage& hdr, const HdrImage& bloom, float bloom_intensity, const HdrImage& glint, float glint_intensity);
 // ブルームだけ
 void apply_bloom(HdrImage& hdr, const BloomParams& params);
 

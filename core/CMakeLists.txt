@@ -15,6 +15,7 @@ add_library(text3d_core STATIC
   src/material.cpp
   src/math.cpp
   src/mesh.cpp
+  src/outer_glow.cpp
   src/outline.cpp
   src/pbr.cpp
   src/render_order.cpp

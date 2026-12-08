@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "text3d/bloom.hpp"
+#include "text3d/outer_glow.hpp"
 #include "text3d/camera.hpp"
 #include "text3d/environment.hpp"
 #include "text3d/mesh.hpp"
@@ -80,6 +81,7 @@ struct FrameParams {
     int msaa = 4;  // 1/2/4/8。使えない値は下げる
     BloomParams bloom;  // ブルーム (core/include/text3d/bloom.hpp)。intensity 0 ならなし
     GlintParams glint;  // グリント (core/include/text3d/bloom.hpp)。intensity 0 ならなし
+    OuterGlowParams outer_glow;  // 外側発光 (core/include/text3d/outer_glow.hpp)。intensity 0 ならなし、幅は高さに対する割合
     ShineParams shine;  // シャイン (core/include/text3d/shine.hpp)。strength 0 ならなし
     float shine_center = 0.0f;  // 帯の中心 (shine_center(bounds, shine) で求めた値)
     BevelScanParams bevel_scan;  // 光走査 (core/include/text3d/shine.hpp)。strength 0 ならなし
@@ -164,6 +166,9 @@ private:
     void end_glow_passes(ID3D11DeviceContext* ctx);
     ID3D11ShaderResourceView* run_bloom(ID3D11DeviceContext* ctx, const FrameParams& params, RenderReport& report);
     ID3D11ShaderResourceView* run_glint(ID3D11DeviceContext* ctx, const FrameParams& params, RenderReport& report);
+    bool ensure_outer_glow(RenderReport& report);
+    ID3D11ShaderResourceView* run_outer_glow(ID3D11DeviceContext* ctx, const FrameParams& params, float width_px,
+                                             RenderReport& report);
     std::size_t draw_translucent(ID3D11DeviceContext* ctx, const DrawItem& item, UINT vertex_count,
                                  const FrameParams& params);
     bool draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, const std::vector<DrawItem>& items,
@@ -200,6 +205,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11PixelShader> glint_rowmax_ps_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> glint_select_ps_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> glint_streak_ps_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> jfa_init_ps_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> jfa_step_ps_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> border_zero_;     // グリントの筋 (画像の外は 0)
     Microsoft::WRL::ComPtr<ID3D11BlendState> blend_additive_;    // グリントの筋を足す
 
@@ -223,6 +230,7 @@ private:
     std::vector<BloomLevel> bloom_down_;  // 縮小 (1/2, 1/4, …)
     std::vector<BloomLevel> bloom_up_;    // 拡大して重ねた結果 (段の数 - 1)
     std::vector<BloomLevel> glint_;       // グリント (1/2 の大きさ、kGlintTextures 枚)
+    std::vector<BloomLevel> outer_;       // 外側発光のジャンプフラッディング (全体の大きさ、2 枚を交互に)
     std::vector<MeshBuffer> meshes_;
     std::wstring device_summary_;
 };
