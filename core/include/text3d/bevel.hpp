@@ -72,6 +72,7 @@ struct BevelCorner {
     Vec2 pos;
     std::uint16_t level = 0;  // 断面の何番目の点に乗るか (0 = 外周)
     Vec2 outward;             // 輪郭の外向き単位法線 (角では、その三角形が接する辺のもの)
+    float loop = 0.0f;        // 輪郭に沿った位置 (contour_loop.hpp)。三角形の中で継ぎ目をまたがないようそろえた値
 };
 
 struct BevelShape {

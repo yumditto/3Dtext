@@ -59,9 +59,12 @@ struct SceneConstants {
     float scan_width;
     float scan_softness;
     std::uint32_t scan_mask;
+    std::uint32_t scan_mode;  // 0 断面, 1 一周
+    std::uint32_t scan_count;
+    float scan_pad[2];
 };
 static_assert(kMeshMaterialSlots == 20, "scene.hlsl の materials[] の数と合わせる");
-static_assert(sizeof(SceneConstants) == 176 + 32 * kMeshMaterialSlots + 48 + 32);
+static_assert(sizeof(SceneConstants) == 176 + 32 * kMeshMaterialSlots + 48 + 48);
 
 GpuMaterial to_gpu(const PbrMaterial& m) {
     return {{m.base_color.x, m.base_color.y, m.base_color.z}, m.metallic, m.roughness,
@@ -266,7 +269,7 @@ std::uint32_t pack_face(FaceId f) {
 }
 
 GpuVertex to_gpu(const MeshVertex& v) {
-    return {v.pos.x, v.pos.y, v.pos.z, v.normal.x, v.normal.y, v.normal.z, pack_face(v.face), v.bevel_arc};
+    return {v.pos.x, v.pos.y, v.pos.z, v.normal.x, v.normal.y, v.normal.z, pack_face(v.face), v.bevel_arc, v.contour_loop};
 }
 
 }  // namespace
@@ -380,8 +383,9 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
         {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"FACEID", 0, DXGI_FORMAT_R32_UINT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"BEVELARC", 0, DXGI_FORMAT_R32_FLOAT, 0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"CONTOURLOOP", 0, DXGI_FORMAT_R32_FLOAT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
-    static_assert(sizeof(GpuVertex) == 32);
+    static_assert(sizeof(GpuVertex) == 36);
     hr = device->CreateInputLayout(elements, static_cast<UINT>(std::size(elements)), vs->GetBufferPointer(),
                                    vs->GetBufferSize(), &layout_);
     if (FAILED(hr)) {
@@ -978,7 +982,10 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
         c.scan_color[1] = params.bevel_scan.color.y;
         c.scan_color[2] = params.bevel_scan.color.z;
         c.scan_strength = params.bevel_scan.strength;
-        c.scan_center = bevel_scan_center(params.bevel_scan);
+        const bool scan_loop = params.bevel_scan.mode == BevelScanMode::Loop;
+        c.scan_center = scan_loop ? bevel_scan_loop_center(params.bevel_scan) : bevel_scan_center(params.bevel_scan);
+        c.scan_mode = scan_loop ? 1u : 0u;
+        c.scan_count = static_cast<std::uint32_t>(std::clamp(params.bevel_scan.count, 1, kMaxBevelScanCount));
         c.scan_width = params.bevel_scan.width;
         c.scan_softness = params.bevel_scan.softness;
         c.scan_mask = params.bevel_scan.slot_mask;

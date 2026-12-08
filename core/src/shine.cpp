@@ -63,10 +63,12 @@ float shine_auto_position(double time, double delay, double interval, double dur
     return static_cast<float>(std::clamp(t / duration, 0.0, 1.0));
 }
 
-std::uint32_t bevel_scan_slot_mask(bool include_borders) {
-    if (!include_borders) return 0x2u;
+std::uint32_t bevel_scan_slot_mask(bool include_borders, bool include_sides) {
+    // 面の番号: 1 = ベベル、2 = 側面 (mesh_material_slot)
+    const std::uint32_t faces = include_sides ? 0x6u : 0x2u;
+    if (!include_borders) return faces;
     std::uint32_t m = 0;
-    for (int layer = 0; layer <= kMaxBorderLayers; ++layer) m |= 0x2u << (layer * 4);
+    for (int layer = 0; layer <= kMaxBorderLayers; ++layer) m |= faces << (layer * 4);
     return m;
 }
 
@@ -83,7 +85,28 @@ float bevel_scan_profile(float arc, float center, float width, float softness) {
     if (half <= 0.0f) return 0.0f;
     const float d = std::abs(arc - center);
     const float inner = half * (1.0f - std::clamp(softness, 0.0f, 1.0f));
-    const float t = std::clamp((d - inner) / std::max(half - inner, 1e-4f), 0.0f, 1.0f);
+    const float t = std::clamp((d - inner) / std::max(half - inner, 1e-5f), 0.0f, 1.0f);
+    return 1.0f - t * t * (3.0f - 2.0f * t);
+}
+
+float bevel_scan_loop_center(const BevelScanParams& params) {
+    const float t = std::isfinite(params.position) ? params.position : 0.0f;
+    const float c = params.inward ? t : -t;
+    return c - std::floor(c);
+}
+
+float bevel_scan_loop_profile(float loop, float center, float width, float softness, int count) {
+    if (!(loop > MeshVertex::kNoContourLoop * 0.5f)) return 0.0f;
+    const int n = std::clamp(count, 1, kMaxBevelScanCount);
+    const float spacing = 1.0f / static_cast<float>(n);
+    const float half = std::clamp(width, 0.0f, spacing) * 0.5f;
+    if (half <= 0.0f) return 0.0f;
+    // 一番近い光までの距離 (周に対する割合)
+    float s = (loop - center) * static_cast<float>(n) + 0.5f;
+    s = s - std::floor(s) - 0.5f;
+    const float d = std::abs(s) * spacing;
+    const float inner = half * (1.0f - std::clamp(softness, 0.0f, 1.0f));
+    const float t = std::clamp((d - inner) / std::max(half - inner, 1e-5f), 0.0f, 1.0f);
     return 1.0f - t * t * (3.0f - 2.0f * t);
 }
 

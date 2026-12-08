@@ -43,7 +43,11 @@ struct MeshVertex {
     // ベベルの断面に沿った位置 (側面とつながる外周 0 → 前面・背面とつながる内側 1)。ベベル以外は負。
     // 光走査 (bevel_scan.hpp) がベベルの上を走る光の線の位置に使う
     float bevel_arc = kNoBevelArc;
+    // 輪郭に沿った位置 (一周 0 → 1、contour_loop.hpp)。側面とベベルだけが持ち、それ以外は kNoContourLoop。
+    // 継ぎ目をまたぐ三角形では 1 ずらした値 (-1〜2) になる。光走査の「輪郭を一周」に使う
+    float contour_loop = kNoContourLoop;
     static constexpr float kNoBevelArc = -1.0f;
+    static constexpr float kNoContourLoop = -100.0f;
 };
 
 // 四角形リスト: 4頂点ずつで1枚 (SDK の QUAD_* 頂点リストと同じ並び)
