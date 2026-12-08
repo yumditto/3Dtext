@@ -43,6 +43,7 @@
 #include "text3d/alias.hpp"
 #include "text3d/bevel.hpp"
 #include "text3d/camera.hpp"
+#include "text3d/drop_shadow.hpp"
 #include "text3d/gradient.hpp"
 #include "text3d/preset_file.hpp"
 #include "text3d/iridescence.hpp"
@@ -137,6 +138,7 @@ struct RenderedObject {
     ColorGradient gradient;      // 多色グラデーション
     IridescenceParams iridescence;  // 虹色の映り込み
     TextGlowParams text_glow;       // 文字本体の発光 (点滅を掛けた後の強さ)
+    DropShadowParams shadow;        // 文字の影
     bool culling = true;
     int out_width = 1920, out_height = 1080;
 };
@@ -580,6 +582,14 @@ auto glow_color_item = FILTER_ITEM_COLOR(L"発光::色", 0xffa040);
 auto glow_target_item = FILTER_ITEM_SELECT(L"発光::当てる所", 0, iridescence_target_list);
 auto glow_pulse_speed_item = FILTER_ITEM_TRACK(L"発光::点滅の速さ(回/秒)", 0.0, 0.0, 30.0, 0.01, L"点滅しない");
 auto glow_pulse_depth_item = FILTER_ITEM_TRACK(L"発光::点滅の深さ(%)", 60.0, 0.0, 100.0, 0.1);
+// 影 (ドロップシャドウ): 描いた文字の形をずらし・ぼかして、後ろに置く
+auto group_shadow = FILTER_ITEM_GROUP(L"影", false);
+auto shadow_opacity_item = FILTER_ITEM_TRACK(L"影::濃さ(%)", 0.0, 0.0, 100.0, 0.1, L"なし");
+auto shadow_color_item = FILTER_ITEM_COLOR(L"影::色", 0x000000);
+auto shadow_distance_item = FILTER_ITEM_TRACK(L"影::距離(px)", 12.0, 0.0, 1000.0, 0.1);
+auto shadow_angle_item = FILTER_ITEM_TRACK(L"影::向き(度)", 45.0, -360.0, 360.0, 0.1);
+auto shadow_blur_item = FILTER_ITEM_TRACK(L"影::ぼかし(px)", 8.0, 0.0, 500.0, 0.1);
+
 // 質感プリセット: 質感・ライティング・演出の設定をファイルに保存し、別のオブジェクトで読み込む
 void save_preset_clicked(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR item);
 void load_preset_clicked(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR item);
@@ -701,6 +711,7 @@ void* items[] = {
     &group_iridescence, &iri_strength_item, &iri_thickness_item, &iri_variation_item, &iri_scale_item, &iri_target_item,
     &group_text_glow, &glow_strength_item, &glow_mode_item, &glow_color_item, &glow_target_item, &glow_pulse_speed_item,
     &glow_pulse_depth_item,
+    &group_shadow, &shadow_opacity_item, &shadow_color_item, &shadow_distance_item, &shadow_angle_item, &shadow_blur_item,
     &group_preset, &preset_with_shape_item, &preset_save_item, &preset_load_item,
     &group_anim, &anim_enable_item, &anim_duration_item, &anim_start_item, &anim_unit_item,
     &anim_order_item, &anim_overlap_item, &anim_easing_item, &anim_curve_item, &anim_seed_item, &anim_x_item, &anim_y_item, &anim_z_item,
@@ -806,7 +817,9 @@ std::vector<LPCWSTR> preset_item_names(bool with_shape) {
                       scan_count_item.name, scan_direction_item.name, scan_color_item.name, scan_target_item.name,
                       iri_strength_item.name, iri_thickness_item.name, iri_variation_item.name, iri_scale_item.name,
                       iri_target_item.name, glow_strength_item.name, glow_mode_item.name, glow_color_item.name,
-                      glow_target_item.name, glow_pulse_speed_item.name, glow_pulse_depth_item.name}) {
+                      glow_target_item.name, glow_pulse_speed_item.name, glow_pulse_depth_item.name,
+                      shadow_opacity_item.name, shadow_color_item.name, shadow_distance_item.name, shadow_angle_item.name,
+                      shadow_blur_item.name}) {
         n.push_back(x);
     }
     for (const PatternItems& p : pattern_items) {
@@ -1013,6 +1026,7 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
     p.gradient = r.gradient;
     p.iridescence = r.iridescence;
     p.text_glow = r.text_glow;
+    p.shadow = r.shadow;
     if (r.source && r.source->mesh) {
         const Bounds& lb = r.source->mesh->letters_bounds;
         p.gradient_lo = {lb.min.x, lb.min.y};
@@ -1214,6 +1228,15 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
             g.strength = static_cast<float>(std::max(0.0, glow_strength_item.value) / 100.0) *
                          text_glow_pulse(g, video->object->time);
         }
+        {
+            DropShadowParams& sh = r.shadow;
+            sh.opacity = static_cast<float>(std::clamp(shadow_opacity_item.value, 0.0, 100.0) / 100.0);
+            const auto& c = shadow_color_item.value;
+            sh.color = {static_cast<float>(c.r) / 255.0f, static_cast<float>(c.g) / 255.0f, static_cast<float>(c.b) / 255.0f};
+            sh.distance = static_cast<float>(shadow_distance_item.value);
+            sh.angle_deg = static_cast<float>(shadow_angle_item.value);
+            sh.blur = static_cast<float>(shadow_blur_item.value);
+        }
         r.culling = culling_item.value;
         const int ow = static_cast<int>(std::lround(out_width_item.value));
         const int oh = static_cast<int>(std::lround(out_height_item.value));
@@ -1264,7 +1287,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.16.0 (presets)",
+    L"text3d_b v0.17.0 (drop shadow)",
     items,
     func_proc_video,
     nullptr,
@@ -1739,7 +1762,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.16.0 (presets)",
+    L"text3d_b v0.17.0 (drop shadow)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

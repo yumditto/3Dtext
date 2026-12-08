@@ -25,6 +25,7 @@
 #include "text3d/bevel.hpp"
 #include "text3d/bloom.hpp"
 #include "text3d/camera.hpp"
+#include "text3d/drop_shadow.hpp"
 #include "text3d/environment.hpp"
 #include "text3d/gradient.hpp"
 #include "text3d/iridescence.hpp"
@@ -189,6 +190,8 @@ struct Options {
     IridescenceParams iridescence;
     // 文字本体の発光: --glow 強さ(1 = 100%)[,色 RRGGBB|surface[,当てる所 face|front|bevel|side|text|b1..b4|borders|all]]
     TextGlowParams glow;
+    // 文字の影: --shadow 濃さ(0〜1)[,距離px[,向き度[,ぼかしpx[,色 RRGGBB]]]]
+    DropShadowParams shadow;
     std::string out = "preview.ppm";
 };
 
@@ -343,6 +346,29 @@ bool parse(int argc, char** argv, Options& o) {
             if (fs.size() > 4 && !fs[4].empty()) o.scan.inward = fs[4] != "out";
             if (fs.size() > 5 && !fs[5].empty()) o.scan.color = hex_to_linear(fs[5]);
             o.scan.slot_mask = bevel_scan_slot_mask(fs.size() > 6 && fs[6] == "1");
+        }
+        else if (k == "--shadow") {
+            std::string v = next();
+            std::vector<std::string> fs;
+            size_t start = 0;
+            while (true) {
+                const size_t comma = v.find(',', start);
+                fs.push_back(v.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+            auto num = [&](size_t idx, float def) {
+                return idx < fs.size() && !fs[idx].empty() ? static_cast<float>(std::atof(fs[idx].c_str())) : def;
+            };
+            o.shadow.opacity = num(0, 0.8f);
+            o.shadow.distance = num(1, o.shadow.distance);
+            o.shadow.angle_deg = num(2, o.shadow.angle_deg);
+            o.shadow.blur = num(3, o.shadow.blur);
+            if (fs.size() > 4 && fs[4].size() == 6) {
+                const long c = std::strtol(fs[4].c_str(), nullptr, 16);
+                o.shadow.color = {static_cast<float>((c >> 16) & 255) / 255.0f, static_cast<float>((c >> 8) & 255) / 255.0f,
+                                  static_cast<float>(c & 255) / 255.0f};
+            }
         }
         else if (k == "--glow") {
             std::string v = next();
@@ -842,6 +868,15 @@ int main(int argc, char** argv) {
         raster(g->first, g->first + g->count, 1, g->opacity);
         raster(g->first, g->first + g->count, 2, g->opacity);
     }
+    // 影の元 (GPU と同じく、ブルームの前の α から作る)。試し描きは o.ss 倍で描くので、距離とぼかしも o.ss 倍
+    HdrImage shadow_src, shadow_mask;
+    DropShadowParams shadow_ss = o.shadow;
+    shadow_ss.blur *= static_cast<float>(o.ss);
+    if (o.shadow.opacity > 0.0f) {
+        shadow_src = HdrImage(W, H);
+        for (size_t i = 0; i < fb.size(); ++i) shadow_src.pixels[i] = {0.0f, 0.0f, 0.0f, fb[i].alpha};
+        shadow_mask = compute_drop_shadow_mask(shadow_src, shadow_ss);
+    }
     // ブルーム (GPU と同じく、トーンマップの前の HDR・乗算済みαで)
     if (o.bloom.intensity > 0.0f || o.glint.intensity > 0.0f) {
         HdrImage hdr(W, H);
@@ -868,18 +903,26 @@ int main(int argc, char** argv) {
                     // GPU の変換パス (post.hlsl) と同じく、αで割り戻してトーンマップ → pow(1/2.2) → αを掛け直す
                     auto g = [](float f) { return std::pow(std::clamp(f, 0.0f, 1.0f), 1.0f / 2.2f); };
                     Vec3 fg;
+                    float alpha = p.alpha;
                     if (p.alpha > 0.0f) {
                         const Vec3 c = tonemap_aces(p.color * (1.0f / p.alpha));
                         fg = Vec3{g(c.x), g(c.y), g(c.z)} * p.alpha;
-                        cover += p.alpha;
                     }
+                    if (o.shadow.opacity > 0.0f) {
+                        // GPU の post.hlsl と同じ: トーンマップの後、文字の後ろに影を置く
+                        const float s = drop_shadow_alpha(shadow_src, shadow_mask, shadow_ss, X, Y, static_cast<float>(o.ss));
+                        const Vec4 d = drop_shadow_composite({fg.x, fg.y, fg.z, alpha}, o.shadow.color, s);
+                        fg = {d.x, d.y, d.z};
+                        alpha = d.w;
+                    }
+                    cover += alpha;
                     Vec3 bg;
                     if (o.background == "studio") {
                         const float t = static_cast<float>(Y) / static_cast<float>(H);
                         const Vec3 c = Vec3{0.010f, 0.012f, 0.020f} * (1.0f - t) + Vec3{0.050f, 0.040f, 0.060f} * t;
                         bg = Vec3{g(c.x), g(c.y), g(c.z)};
                     }
-                    sum = sum + fg + bg * (1.0f - p.alpha);
+                    sum = sum + fg + bg * (1.0f - alpha);
                 }
             }
             const float inv = 1.0f / static_cast<float>(o.ss * o.ss);

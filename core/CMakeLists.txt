@@ -7,6 +7,7 @@ add_library(text3d_core STATIC
   src/border.cpp
   src/camera.cpp
   src/contour_loop.cpp
+  src/drop_shadow.cpp
   src/environment.cpp
   src/extrude.cpp
   src/half.cpp
