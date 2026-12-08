@@ -2,6 +2,7 @@
 // 3Dテキスト コア: 文字列から押し出し済みの 3D メッシュを作る
 //
 // 字形の取得 (DirectWrite など) は GlyphSource として外から渡す。コアは Windows に依存しない
+#include <array>
 #include <cstddef>
 #include <string_view>
 #include <unordered_map>
@@ -49,6 +50,12 @@ struct TextMesh {
     std::vector<ExtrudedGlyph> borders;
     Bounds bounds;                      // 全頂点の外接直方体。空なら 0
     Bounds letters_bounds;              // 文字だけ (縁取りを除く) の外接直方体。グラデーションの「文字列全体」に使う
+    // 側面 (FaceGroup::Side) の奥行きの範囲 (z の最小, 最大)。[0] = 文字、[1〜] = 縁取り。側面が無ければ (0, 0)。
+    // 側面の溝 (side_groove.hpp) の位置を決めるのに使う
+    std::array<Vec2, kMaxBorderLayers + 1> side_z{};
+    // 縁ごと ([0] = 文字、[1〜] = 縁取り) の全頂点の外接直方体。頂点が無ければ 0。
+    // 縁取りのグラデーション (gradient.hpp の GradientSet) の範囲に使う
+    std::array<Bounds, kMaxBorderLayers + 1> layer_bounds{};
     TextLayout layout;
     std::size_t triangle_count = 0;
     std::size_t failed_glyphs = 0;      // アウトラインはあるのに三角形分割できなかった文字の数

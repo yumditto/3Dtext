@@ -22,6 +22,7 @@
 #include "text3d/mesh.hpp"
 #include "text3d/pbr.hpp"
 #include "text3d/shine.hpp"
+#include "text3d/side_groove.hpp"
 #include "text3d/surface_pattern.hpp"
 #include "text3d/gradient.hpp"
 #include "text3d/iridescence.hpp"
@@ -95,6 +96,10 @@ struct FrameParams {
     SurfacePatterns patterns{};  // 傷や模様 (core/include/text3d/surface_pattern.hpp)。type None ならなし
     ColorGradient gradient;      // 多色グラデーション (core/include/text3d/gradient.hpp)。enabled false ならなし
     Vec2 gradient_lo, gradient_hi;  // 「文字列全体」の範囲 (TextMesh::letters_bounds の xy)
+    // 縁取りごとのグラデーション ([i] = 縁取り i + 1)。縁取りの面では文字のグラデーションより優先する (core の GradientSet)。
+    // 範囲はその縁取りの外接矩形 (TextMesh::layer_bounds[i + 1] の xy)
+    std::array<ColorGradient, kMaxBorderLayers> border_gradients{};
+    std::array<Vec2, kMaxBorderLayers> border_gradient_lo{}, border_gradient_hi{};
     IridescenceParams iridescence;  // 虹色の映り込み (core/include/text3d/iridescence.hpp)。strength 0 ならなし
     AoParams ao;                    // すき間の陰り (core/include/text3d/ambient_occlusion.hpp)。strength 0 ならなし
     // 投影のパラメータ (view_proj を作った perspective_px の値)。AO で深度から位置を戻すのに使う。0 なら AO なし
@@ -109,6 +114,9 @@ struct FrameParams {
     DofParams dof;
     float dof_focus_z = 1024.0f;
     DropShadowParams shadow;        // 文字の影 (core/include/text3d/drop_shadow.hpp)。opacity 0 ならなし
+    // 側面の溝 (core/include/text3d/side_groove.hpp)。count 0 ならなし。side_z は TextMesh::side_z (縁ごとの側面の奥行きの範囲)
+    SideGrooveParams side_groove;
+    std::array<Vec2, kMaxBorderLayers + 1> side_z{};
     TextGlowParams text_glow;       // 文字本体の発光。strength 0 ならなし。点滅 (text_glow_pulse) は掛けてから渡す
     StateGuard guard = StateGuard::Swap;
     bool measure_gpu = false;  // GPU の完了を待って時間を測る (重くなる)

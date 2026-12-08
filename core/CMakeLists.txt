@@ -26,6 +26,7 @@ add_library(text3d_core STATIC
   src/spike_scene.cpp
   src/supersample.cpp
   src/depth_of_field.cpp
+  src/side_groove.cpp
   src/surface_pattern.cpp
   src/gradient.cpp
   src/iridescence.cpp

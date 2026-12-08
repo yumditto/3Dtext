@@ -43,6 +43,15 @@ cbuffer Scene : register(b0) {
     // 文字本体の発光 (core/include/text3d/text_glow.hpp)。glow_strength 0 ならなし。点滅は CPU で掛けてある
     float3 glow_color;    float glow_strength;
     uint glow_mask;       uint glow_mode;      float2 glow_pad;  // 0 指定の色 / 1 面の色
+    // 側面の溝 (core/include/text3d/side_groove.hpp)。groove_count 0 ならなし
+    uint groove_count;    float groove_width;  float groove_depth;  float groove_dark;
+    uint groove_mask;     float3 groove_pad;
+    float4 groove_range[5];  // 縁ごとの側面の奥行きの範囲 (z0, z1)。core の TextMesh::side_z
+    // 縁取りごとのグラデーション ([i] = 縁取り i + 1)。縁取りの面では文字のグラデーションより優先する
+    float4 bgrad_stops[32];  // [縁取り * 8 + k]。rgb = 色, a = 位置
+    float4 bgrad_box[4];     // 範囲 = 縁取りの外接矩形 (lo.xy, hi.xy)
+    float4 bgrad_dir[4];     // 向き (xy)
+    uint4 bgrad_info[4];     // 色の数 (0 ならなし), 当てる面のビット, 0 掛ける / 1 置き換える, -
 };
 
 Texture2D<float4> env_map : register(t0);
@@ -320,14 +329,18 @@ void apply_patterns(uint slot, float3 p, inout float3 N, inout Material m) {
 }
 
 // ---- 多色グラデーション (core/src/gradient.cpp と同じ式) ----
-float3 sample_gradient(float t) {
-    uint n = min(grad_count, 8u);
-    float3 c = grad_stops[0].rgb;
-    if (t > grad_stops[0].a) {
+// 色の並び stops[base + 0..n-1] の位置 t の色。文字は grad_stops、縁取りは bgrad_stops
+float4 gradient_stop(bool border, uint index) { return border ? bgrad_stops[index] : grad_stops[index & 7u]; }
+
+float3 sample_gradient(bool border, uint base, uint count, float t) {
+    uint n = min(count, 8u);
+    float4 first = gradient_stop(border, base);
+    float3 c = first.rgb;
+    if (t > first.a) {
         [unroll] for (uint k = 1; k < 8u; ++k) {
             if (k < n) {
-                float4 a = grad_stops[k - 1];
-                float4 b = grad_stops[k];
+                float4 a = gradient_stop(border, base + k - 1);
+                float4 b = gradient_stop(border, base + k);
                 if (t > a.a) {
                     float span = b.a - a.a;
                     float f = span > 1e-6 ? saturate((t - a.a) / span) : 1.0;
@@ -339,16 +352,30 @@ float3 sample_gradient(float t) {
     return c;
 }
 
-void apply_gradient(uint slot, float3 rest, float4 gbox, inout Material m) {
-    if (grad_count == 0 || ((grad_mask >> slot) & 1u) == 0u) return;
-    float4 box = grad_range == 1 ? gbox : grad_whole;
-    float2 xs = float2(box.x, box.z) * grad_dir.x;
-    float2 ys = float2(box.y, box.w) * grad_dir.y;
+float gradient_position(float2 p, float2 dir, float4 box) {
+    float2 xs = float2(box.x, box.z) * dir.x;
+    float2 ys = float2(box.y, box.w) * dir.y;
     float lo = min(xs.x, xs.y) + min(ys.x, ys.y);
     float hi = max(xs.x, xs.y) + max(ys.x, ys.y);
     float span = hi - lo;
-    float t = span > 1e-6 ? saturate((dot(rest.xy, grad_dir) - lo) / span) : 0.5;
-    float3 c = sample_gradient(t);
+    return span > 1e-6 ? saturate((dot(p, dir) - lo) / span) : 0.5;
+}
+
+// core の apply_gradients: 縁取りの面は、その縁取り自身のグラデーションがあればそれ、なければ文字のもの
+void apply_gradient(uint slot, float3 rest, float4 gbox, inout Material m) {
+    uint layer = slot / 4u;
+    if (layer >= 1u && layer <= 4u) {
+        uint4 info = bgrad_info[layer - 1u];
+        if (info.x != 0u && ((info.y >> slot) & 1u) != 0u) {
+            float t = gradient_position(rest.xy, bgrad_dir[layer - 1u].xy, bgrad_box[layer - 1u]);
+            float3 bc = sample_gradient(true, (layer - 1u) * 8u, info.x, t);
+            m.base_color = info.z == 1u ? bc : m.base_color * bc;
+            return;
+        }
+    }
+    if (grad_count == 0 || ((grad_mask >> slot) & 1u) == 0u) return;
+    float t = gradient_position(rest.xy, grad_dir, grad_range == 1 ? gbox : grad_whole);
+    float3 c = sample_gradient(false, 0u, grad_count, t);
     m.base_color = grad_blend == 1 ? c : m.base_color * c;
 }
 
@@ -399,16 +426,38 @@ void apply_text_glow(uint slot, inout Material m) {
     }
 }
 
+// 側面の溝 (core の side_groove_shade / apply_side_groove と同じ)。on (回転前の法線) を傾け、光に掛ける倍率を返す
+float apply_side_groove(uint slot, float z, inout float3 on) {
+    if (groove_count == 0u || ((groove_mask >> slot) & 1u) == 0u) return 1.0;
+    float2 range = groove_range[min(slot / 4u, 4u)].xy;
+    int n = (int)min(groove_count, 8u);
+    if (!(range.y > range.x) || !(groove_width > 0.0)) return 1.0;
+    float spacing = (range.y - range.x) / (float)(n + 1);
+    float k = clamp(round((z - range.x) / spacing), 1.0, (float)n);
+    float zc = range.x + k * spacing;
+    float hw = min(groove_width * 0.5, spacing * 0.5);
+    float u = (z - zc) / hw;
+    if (!(abs(u) < 1.0)) return 1.0;
+    float h = 0.5 + 0.5 * cos(PI * u);
+    float dh_du = -0.5 * PI * sin(PI * u);
+    float tilt = groove_depth * dh_du / hw;
+    if (tilt != 0.0) on = normalize(float3(on.x, on.y, on.z + tilt));
+    return 1.0 - saturate(groove_dark) * h;
+}
+
 // 乗算済みαで出す (半透明の文字は ONE, INV_SRC_ALPHA で重ねる。post.hlsl で割り戻す)
 float4 psmain(VSOut i) : SV_Target {
     uint slot = mesh_material_slot(i.face);
     Material m = materials[slot];
     float3 N = normalize(i.nrm);
     apply_gradient(slot, i.rest, i.gbox, m);  // 多色グラデーション (動かす前の位置で決める)
-    if (view_mode == 0 && (patterns[0].type != 0 || patterns[1].type != 0)) {
-        // 傷や模様: 動かす前の位置で法線・色・粗さを変え、法線を world で回す
+    bool grooved = view_mode == 0 && groove_count != 0u && ((groove_mask >> slot) & 1u) != 0u;
+    float groove_occ = 1.0;
+    if (view_mode == 0 && (patterns[0].type != 0 || patterns[1].type != 0 || grooved)) {
+        // 傷や模様・側面の溝: 動かす前の位置で法線・色・粗さを変え、法線を world で回す
         float3 on = normalize(i.onrm);
         apply_patterns(slot, i.rest, on, m);
+        groove_occ = apply_side_groove(slot, i.rest.z, on);
         N = normalize(mul((float3x3)world, on));
     }
     apply_text_glow(slot, m);  // 文字本体の発光
@@ -463,6 +512,7 @@ float4 psmain(VSOut i) : SV_Target {
                              crystal_through(V, N, ior + disp, rough).b);
         color += seen * m.base_color * tt.x;
     }
+    color *= groove_occ;  // 側面の溝の奥 (光だけ暗くする)
     color += m.emission;  // 発光
     color += shine_light(i.opos, slot);  // シャイン
     // 乗算済み: 透けて見える分は色を足していないので、αだけ下げる
