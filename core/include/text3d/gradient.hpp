@@ -1,9 +1,10 @@
 #pragma once
-// 3Dテキスト コア: 文字の前面・ベベルの多色グラデーション
+// 3Dテキスト コア: 文字の多色グラデーション (前面・ベベル、選べば側面・縁取りにも)
 //
 // 文字の座標 (文字アニメで動かす前の位置 MeshVertex::rest) の xy を、角度の向きへ投影した位置で色を決める。
 // 範囲は「文字列全体」(文字だけの外接矩形) か「文字ごと」(その文字の外接矩形 MeshVertex::glyph_min/max)。
 // 色は材質の色に掛ける (白で元のまま) か、材質の色を置き換える。
+// 側面も同じ xy の位置で色を決めるので、前面のグラデーションがそのまま奥へ押し出されたように見える。
 // B方式のシェーダ (scene.hlsl の gradient_color) はここの式を写したもの。
 #include <array>
 #include <cstdint>
@@ -25,6 +26,17 @@ enum class GradientRange : std::uint8_t {
     Whole = 0,     // 文字列全体で 1 つのグラデーション
     PerGlyph = 1,  // 文字ごとに同じグラデーション
 };
+
+// 当てる所
+enum class GradientTarget : std::uint8_t {
+    TextFrontBevel = 0,      // 文字の前面とベベル (既定)
+    TextWithSide = 1,        // 文字の前面・ベベル・側面
+    TextSide = 2,            // 文字の側面だけ
+    AllWithSide = 3,         // 文字と縁取りの前面・ベベル・側面
+    Count,
+};
+// 当てる面のビット (mesh_material_slot = 縁の番号 × 4 + 面、面 0 前面 / 1 ベベル / 2 側面 / 3 背面)
+std::uint32_t gradient_slot_mask(GradientTarget target);
 
 struct GradientStop {
     Vec3 color{1.0f, 1.0f, 1.0f};  // リニア

@@ -5,6 +5,19 @@
 
 namespace text3d {
 
+std::uint32_t gradient_slot_mask(GradientTarget target) {
+    switch (target) {
+        case GradientTarget::TextWithSide: return 0x7u;
+        case GradientTarget::TextSide: return 0x4u;
+        case GradientTarget::AllWithSide: {
+            std::uint32_t m = 0;
+            for (int layer = 0; layer <= kMaxBorderLayers; ++layer) m |= 0x7u << (layer * 4);
+            return m;
+        }
+        default: return 0x3u;
+    }
+}
+
 void sort_gradient_stops(ColorGradient& g) {
     g.count = std::clamp(g.count, 0, kMaxGradientStops);
     for (int i = 0; i < g.count; ++i) {

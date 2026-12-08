@@ -321,7 +321,7 @@ auto face_material_item = FILTER_ITEM_SELECT(L"前面・ベベルの質感", 0, 
 auto side_material_item = FILTER_ITEM_SELECT(L"側面の質感", 0, win::kMaterialPresetItems);
 auto roughness_item = FILTER_ITEM_TRACK(L"粗さの倍率(%)", 100.0, 0.0, 400.0, 1.0);
 
-// 多色グラデーション (前面・ベベル)。core/include/text3d/gradient.hpp
+// 多色グラデーション (前面・ベベル。「当てる所」で側面・縁取りにも)。core/include/text3d/gradient.hpp
 auto gradient_enable_item = FILTER_ITEM_CHECK(L"グラデーション", false);
 // 色の数は 1〜8、位置つき (0〜100%)。既定は 上 白 → 中 黄 → 下 橙 (銀に掛けると金のグラデーション)
 FILTER_ITEM_COLOR_LIST<kMaxGradientStops> gradient_colors_item = [] {
@@ -343,15 +343,24 @@ FILTER_ITEM_SELECT::ITEM gradient_range_list[] = {
     {L"文字ごと", static_cast<int>(GradientRange::PerGlyph)},
     {nullptr, 0},
 };
+FILTER_ITEM_SELECT::ITEM gradient_target_list[] = {
+    {L"文字の前面とベベル", static_cast<int>(GradientTarget::TextFrontBevel)},
+    {L"文字の前面・ベベル・側面", static_cast<int>(GradientTarget::TextWithSide)},
+    {L"文字の側面", static_cast<int>(GradientTarget::TextSide)},
+    {L"文字と縁取りの前面・ベベル・側面", static_cast<int>(GradientTarget::AllWithSide)},
+    {nullptr, 0},
+};
 auto gradient_blend_item = FILTER_ITEM_SELECT(L"グラデーションの塗り方", 0, gradient_blend_list);
 auto gradient_range_item = FILTER_ITEM_SELECT(L"グラデーションの範囲", 0, gradient_range_list);
 auto gradient_angle_item = FILTER_ITEM_TRACK(L"グラデーションの角度", 0.0, -360.0, 360.0, 0.01);
+auto gradient_target_item = FILTER_ITEM_SELECT(L"グラデーションの当てる所", 0, gradient_target_list);
 // グラデーションを使わないときは設定を隠す
 FILTER_ITEM_HIDE_RULE gradient_hide_rules[] = {
     FILTER_ITEM_HIDE_RULE(L"グラデーションの色", L"グラデーション", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0),
     FILTER_ITEM_HIDE_RULE(L"グラデーションの塗り方", L"グラデーション", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0),
     FILTER_ITEM_HIDE_RULE(L"グラデーションの範囲", L"グラデーション", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0),
     FILTER_ITEM_HIDE_RULE(L"グラデーションの角度", L"グラデーション", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0),
+    FILTER_ITEM_HIDE_RULE(L"グラデーションの当てる所", L"グラデーション", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0),
 };
 
 // 縁取り: 「縁取りの数」で使う本数を選び、使わない縁取りのグループは隠す (FILTER_ITEM_HIDE_RULE)
@@ -685,6 +694,7 @@ void* items[] = {
     &bevel_segments_item, &bevel_quality_item,
     &group_material, &face_material_item, &side_material_item, &roughness_item,
     &gradient_enable_item, &gradient_colors_item, &gradient_blend_item, &gradient_range_item, &gradient_angle_item,
+    &gradient_target_item,
     &group_border, &border_count_item, &border_join_item,
     &border_items[0].group, &border_items[0].width, &border_items[0].step_back, &border_items[0].thickness,
     &border_items[0].bevel, &border_items[0].bevel_profile, &border_items[0].material, &border_items[0].color, &border_items[0].glow,
@@ -731,7 +741,7 @@ void* items[] = {
     &anim_hide_rules[10], &anim_hide_rules[11], &anim_hide_rules[12], &anim_hide_rules[13], &anim_hide_rules[14],
     &anim_hide_rules[15], &anim_hide_rules[16], &anim_hide_rules[17], &anim_hide_rules[18],
     &env_file_hide, &glow_color_hide,
-    &gradient_hide_rules[0], &gradient_hide_rules[1], &gradient_hide_rules[2], &gradient_hide_rules[3],
+    &gradient_hide_rules[0], &gradient_hide_rules[1], &gradient_hide_rules[2], &gradient_hide_rules[3], &gradient_hide_rules[4],
     &pattern_items[0].hide_items[0], &pattern_items[0].hide_items[1], &pattern_items[0].hide_items[2],
     &pattern_items[0].hide_items[3], &pattern_items[0].hide_items[4],
     &pattern_items[1].hide_items[0], &pattern_items[1].hide_items[1], &pattern_items[1].hide_items[2],
@@ -798,7 +808,8 @@ std::vector<LPCWSTR> preset_item_names(bool with_shape) {
         }
     }
     for (LPCWSTR x : {face_material_item.name, side_material_item.name, roughness_item.name, gradient_enable_item.name,
-                      gradient_colors_item.name, gradient_blend_item.name, gradient_range_item.name, gradient_angle_item.name}) {
+                      gradient_colors_item.name, gradient_blend_item.name, gradient_range_item.name, gradient_angle_item.name,
+                      gradient_target_item.name}) {
         n.push_back(x);
     }
     for (const BorderItems& b : border_items) {
@@ -954,6 +965,8 @@ ColorGradient gradient_from_items() {
                                                                                     : GradientBlend::Multiply;
     g.range = gradient_range_item.value == static_cast<int>(GradientRange::PerGlyph) ? GradientRange::PerGlyph
                                                                                       : GradientRange::Whole;
+    g.slot_mask = gradient_slot_mask(static_cast<GradientTarget>(
+        std::clamp(gradient_target_item.value, 0, static_cast<int>(GradientTarget::Count) - 1)));
     return g;
 }
 
@@ -1302,7 +1315,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.22.0 (side grooves)",
+    L"text3d_b v0.23.0 (gradient on sides)",
     items,
     func_proc_video,
     nullptr,
@@ -1778,7 +1791,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.22.0 (side grooves)",
+    L"text3d_b v0.23.0 (gradient on sides)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

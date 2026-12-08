@@ -72,3 +72,23 @@ TEST_CASE("グラデーション: 掛ける・置き換える、当てない面�
     apply_gradient(g, 0, {0, 20, 0}, {-10, -20}, {10, 20}, off);
     CHECK(off.base_color.x == doctest::Approx(0.5f));
 }
+
+TEST_CASE("グラデーション: 当てる所のビット (側面も選べる)") {
+    CHECK(gradient_slot_mask(GradientTarget::TextFrontBevel) == 0x3u);
+    CHECK(gradient_slot_mask(GradientTarget::TextWithSide) == 0x7u);
+    CHECK(gradient_slot_mask(GradientTarget::TextSide) == 0x4u);
+    const std::uint32_t all = gradient_slot_mask(GradientTarget::AllWithSide);
+    for (int slot = 0; slot < kMeshMaterialSlots; ++slot) CHECK(((all >> slot) & 1u) == (slot % 4 != 3 ? 1u : 0u));
+    // 側面 (面 2) にも同じ xy の位置の色が掛かる
+    ColorGradient g;
+    g.enabled = true;
+    g.count = 2;
+    g.stops[0] = {{1.0f, 0.0f, 0.0f}, 0.0f};
+    g.stops[1] = {{0.0f, 0.0f, 1.0f}, 1.0f};
+    g.slot_mask = gradient_slot_mask(GradientTarget::TextWithSide);
+    PbrMaterial side;
+    side.base_color = {1.0f, 1.0f, 1.0f};
+    apply_gradient(g, 2, Vec3{5.0f, 0.0f, 30.0f}, Vec2{0.0f, 0.0f}, Vec2{10.0f, 10.0f}, side);  // 上端 → 赤
+    CHECK(side.base_color.x == doctest::Approx(1.0f));
+    CHECK(side.base_color.z == doctest::Approx(0.0f));
+}

@@ -184,7 +184,7 @@ struct Options {
     //   種類 hairline|scratch|satin|stripe|checker|dot|hex、当てる所 front|bevel|side|text|b1..b4|borders|all
     SurfacePatterns patterns{};
     int pattern_count = 0;
-    // 多色グラデーション (前面・ベベル): --gradient 角度,whole|glyph,mul|replace,RRGGBB@位置(0〜100),...
+    // 多色グラデーション: --gradient 角度,whole|glyph,mul|replace,RRGGBB@位置(0〜100),...  当てる所: --gradient-target 0〜3 (1 = 側面も)
     ColorGradient gradient;
     // 虹色の映り込み: --iridescence 強さ(0〜1)[,厚さnm[,むら(0〜1)[,むらの大きさpx[,当てる所]]]]
     IridescenceParams iridescence;
@@ -339,6 +339,10 @@ bool parse(int argc, char** argv, Options& o) {
             const size_t comma = v.find(',');
             o.ao.strength = static_cast<float>(std::atof(v.substr(0, comma).c_str()));
             if (comma != std::string::npos) o.ao.radius = static_cast<float>(std::atof(v.substr(comma + 1).c_str()));
+        }
+        else if (k == "--gradient-target") {
+            o.gradient.slot_mask = gradient_slot_mask(static_cast<GradientTarget>(
+                std::clamp(std::atoi(next()), 0, static_cast<int>(GradientTarget::Count) - 1)));
         }
         else if (k == "--groove") {
             std::string v = next();
