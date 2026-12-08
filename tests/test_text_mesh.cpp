@@ -192,6 +192,21 @@ TEST_CASE("build_text_mesh: 縁取りは全文字でつながった形で、外�
     CHECK(m.layer_bounds[3].max.x == 0.0f);
 }
 
+TEST_CASE("build_text_mesh: 頂点に文字列での位置 (文字ごとの質感用) を付ける") {
+    FakeGlyphs src;
+    TextMeshParams p = params();
+    BorderLayerParams lp;
+    lp.width = 4.0f;
+    p.borders.layers = {lp};
+    const TextMesh m = build_text_mesh(U"O O", src, p);  // 空白は形が無いので glyphs は 2 つ
+    REQUIRE(m.glyphs.size() == 2);
+    for (const MeshVertex& v : m.glyphs[0].caps) CHECK(v.letter == 0u);
+    for (const MeshVertex& v : m.glyphs[1].walls) CHECK(v.letter == 2u);
+    for (const ExtrudedGlyph& b : m.borders) {
+        for (const MeshVertex& v : b.caps) CHECK(v.letter == kNoLetter);
+    }
+}
+
 TEST_CASE("build_text_mesh: 動かす前の位置と文字の外接矩形を頂点に付ける") {
     FakeGlyphs src;
     TextMeshParams p = params();

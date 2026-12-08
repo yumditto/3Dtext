@@ -185,9 +185,11 @@ void stamp_rest_positions(TextMesh& mesh) {
     }
     mesh.letters_bounds = any ? Bounds{all_lo, all_hi} : Bounds{};
     const std::array<float, 4> whole{all_lo.x, all_lo.y, all_hi.x, all_hi.y};
-    const auto stamp = [](TriangleList& list, const std::array<float, 4>& own, const std::array<float, 4>& border_box) {
+    const auto stamp = [](TriangleList& list, const std::array<float, 4>& own, const std::array<float, 4>& border_box,
+                          std::uint32_t letter) {
         for (MeshVertex& v : list) {
             v.rest = v.pos;
+            v.letter = letter;
             const std::array<float, 4>& b = v.face.layer == 0 ? own : border_box;
             v.glyph_lo_x = b[0];
             v.glyph_lo_y = b[1];
@@ -196,12 +198,13 @@ void stamp_rest_positions(TextMesh& mesh) {
         }
     };
     for (std::size_t i = 0; i < mesh.glyphs.size(); ++i) {
-        stamp(mesh.glyphs[i].caps, boxes[i], whole);
-        stamp(mesh.glyphs[i].walls, boxes[i], whole);
+        const auto letter = static_cast<std::uint32_t>(std::min<std::size_t>(mesh.glyphs[i].text_index, kNoLetter - 1));
+        stamp(mesh.glyphs[i].caps, boxes[i], whole, letter);
+        stamp(mesh.glyphs[i].walls, boxes[i], whole, letter);
     }
     for (ExtrudedGlyph& b : mesh.borders) {
-        stamp(b.caps, whole, whole);
-        stamp(b.walls, whole, whole);
+        stamp(b.caps, whole, whole, kNoLetter);
+        stamp(b.walls, whole, whole, kNoLetter);
     }
     // 側面の奥行きの範囲 (縁ごと)
     std::array<bool, kMaxBorderLayers + 1> seen{};

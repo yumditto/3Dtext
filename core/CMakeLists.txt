@@ -12,6 +12,7 @@ add_library(text3d_core STATIC
   src/extrude.cpp
   src/half.cpp
   src/layout.cpp
+  src/letter_material.cpp
   src/lighting.cpp
   src/material.cpp
   src/math.cpp
