@@ -73,7 +73,7 @@ jobs:
           }
           # AO は深度が MSAA のときの版も (AO_MSAA)
           foreach ($e in @("psao", "psaoblur")) {
-            & $fxc.FullName /nologo /O3 /D AO_MSAA=1 /E $e /T ps_5_0 /Fo "$env:RUNNER_TEMPo.$e.msaa.cso" "plugin/bcommon/shaders/ao.hlsl"
+            & $fxc.FullName /nologo /O3 /D AO_MSAA=1 /E $e /T ps_5_0 /Fo "$env:RUNNER_TEMP\ao.$e.msaa.cso" "plugin/bcommon/shaders/ao.hlsl"
             if ($LASTEXITCODE -ne 0) { exit 1 }
           }
       - name: 3Dテキストプラグインを成果物として保存
