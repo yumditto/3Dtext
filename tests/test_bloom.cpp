@@ -1,6 +1,9 @@
 #include <doctest.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <vector>
 
 #include "text3d/bloom.hpp"
 #include "text3d/environment.hpp"
@@ -102,4 +105,92 @@ TEST_CASE("発光: 光が当たらなくても emission の分だけ明るい") 
     CHECK(lit.x - dark.x == doctest::Approx(2.0f * lp.exposure));
     CHECK(lit.y - dark.y == doctest::Approx(0.0f));
     CHECK(lit.z - dark.z == doctest::Approx(1.0f * lp.exposure));
+}
+
+TEST_CASE("グリント: 筋の向きと減衰") {
+    GlintParams gp;
+    gp.rays = 4;
+    gp.angle_deg = 0.0f;
+    const Vec2f d0 = glint_ray_direction(gp, 0);
+    const Vec2f d1 = glint_ray_direction(gp, 1);
+    CHECK(d0.x == doctest::Approx(1.0f));
+    CHECK(d1.y == doctest::Approx(1.0f));  // 90 度 (y 下なので下向き)
+    gp.length = 0.1f;
+    const float a = glint_attenuation(gp, 500);  // 50 画素で 5%
+    CHECK(std::pow(a, 50.0f) == doctest::Approx(0.05f).epsilon(1e-3));
+    gp.length = 0.0f;
+    CHECK(glint_attenuation(gp, 500) == doctest::Approx(0.0f));
+}
+
+TEST_CASE("グリント: 4 回のパスで距離 n に a^n の重みで伸びる") {
+    // 1 行の画像の左端の点を右へ伸ばす
+    HdrImage img(300, 1);
+    img.at(0, 0) = {1, 1, 1, 0};
+    const float a = 0.97f;
+    HdrImage cur = img;
+    int step = 1;
+    for (int p = 0; p < kGlintPasses; ++p) {
+        cur = glint_streak_pass(cur, {1.0f, 0.0f}, step, a, 1.0f);
+        step *= 4;
+    }
+    CHECK(cur.at(0, 0).x == doctest::Approx(1.0f));
+    CHECK(cur.at(1, 0).x == doctest::Approx(a));
+    CHECK(cur.at(37, 0).x == doctest::Approx(std::pow(a, 37.0f)).epsilon(1e-4));
+    CHECK(cur.at(200, 0).x == doctest::Approx(std::pow(a, 200.0f)).epsilon(1e-3));
+}
+
+TEST_CASE("グリント: 明るい点から十字に筋が出る (斜めには出ない)") {
+    HdrImage img(128, 128);
+    for (int y = 62; y < 66; ++y) {
+        for (int x = 62; x < 66; ++x) img.at(x, y) = {30.0f, 30.0f, 30.0f, 1.0f};
+    }
+    GlintParams gp;
+    gp.intensity = 1.0f;
+    gp.rays = 4;
+    gp.angle_deg = 0.0f;
+    gp.length = 0.3f;
+    HdrImage out = img;
+    apply_glow(out, BloomParams{}, gp);
+    const float right = out.at(90, 64).x;
+    const float up = out.at(64, 38).x;
+    const float diag = out.at(84, 84).x;
+    CHECK(right > 0.01f);
+    CHECK(up > 0.01f);
+    CHECK(diag < right * 0.1f);
+    CHECK(out.at(90, 64).w > 0.0f);
+}
+
+TEST_CASE("グリント: 明るい線から間隔をあけた点だけが残る") {
+    HdrImage img(256, 64);
+    for (int x = 20; x < 236; ++x) {
+        for (int y = 30; y < 34; ++y) img.at(x, y) = {10.0f, 10.0f, 10.0f, 1.0f};  // 横に長いハイライト
+    }
+    GlintParams gp;
+    gp.threshold = 2.0f;
+    gp.spacing = 0.25f;  // 1/2 の高さ 32 × 0.25 = 半径 8
+    CHECK(glint_spacing_radius(gp, 32) == 8);
+    const HdrImage src = glint_source(img, gp);
+    std::vector<int> xs;
+    for (int y = 0; y < src.height; ++y) {
+        for (int x = 0; x < src.width; ++x) {
+            if (src.at(x, y).x > 0.0f) xs.push_back(x);
+        }
+    }
+    CHECK(xs.size() >= 4);
+    CHECK(xs.size() <= 16);  // 線の長さ 108 / 間隔 8 程度
+    // どの 2 点も半径より離れている (同じ行・列の窓に 2 点入らない)
+    for (size_t i = 0; i < xs.size(); ++i) {
+        for (size_t j = i + 1; j < xs.size(); ++j) {
+            if (std::abs(xs[i] - xs[j]) <= 8) {
+                // 同じ x 付近なら別の行のはず (この画像は 2 行しかないので起きない)
+                CHECK(false);
+            }
+        }
+    }
+    // 間隔 0 なら全部残る
+    gp.spacing = 0.0f;
+    const HdrImage all = glint_source(img, gp);
+    int count = 0;
+    for (const Vec4& p : all.pixels) count += p.x > 0.0f ? 1 : 0;
+    CHECK(count > 150);
 }

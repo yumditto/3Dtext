@@ -121,6 +121,7 @@ struct RenderedObject {
     float env_rotation = 0.0f;
     float key_light = 1.0f;
     BloomParams bloom;
+    GlintParams glint;
     ShineParams shine;
     float shine_center = 0.0f;
     bool culling = true;
@@ -348,6 +349,15 @@ auto bloom_intensity_item = FILTER_ITEM_TRACK(L"ブルーム::強さ(%)", 0.0, 0
 auto bloom_threshold_item = FILTER_ITEM_TRACK(L"ブルーム::しきい値", 1.0, 0.0, 10.0, 0.01);
 auto bloom_scatter_item = FILTER_ITEM_TRACK(L"ブルーム::広がり(%)", 70.0, 0.0, 100.0, 0.1);
 
+// グリント: 強いハイライトから星形に伸びる光の筋
+auto group_glint = FILTER_ITEM_GROUP(L"グリント", false);
+auto glint_intensity_item = FILTER_ITEM_TRACK(L"グリント::強さ(%)", 0.0, 0.0, 5000.0, 0.1, L"なし");
+auto glint_threshold_item = FILTER_ITEM_TRACK(L"グリント::しきい値", 2.0, 0.0, 20.0, 0.01);
+auto glint_rays_item = FILTER_ITEM_TRACK(L"グリント::本数", 4.0, 2.0, 16.0, 1.0);
+auto glint_angle_item = FILTER_ITEM_TRACK(L"グリント::角度", 45.0, -360.0, 360.0, 0.1);
+auto glint_length_item = FILTER_ITEM_TRACK(L"グリント::長さ(%)", 10.0, 0.0, 50.0, 0.01);
+auto glint_spacing_item = FILTER_ITEM_TRACK(L"グリント::間隔(%)", 5.0, 0.0, 12.0, 0.01, L"間引かない");
+
 // シャイン: 文字の上を流れる光の帯。「流れる時間」が 0 なら「位置」で動かす (トラックバーに移動を付ける)
 FILTER_ITEM_SELECT::ITEM shine_target_list[] = {
     {L"文字の前面とベベル", static_cast<int>(ShineTarget::TextFrontBevel)},
@@ -461,6 +471,8 @@ void* items[] = {
     &border_items[3].bevel, &border_items[3].material, &border_items[3].color, &border_items[3].glow,
     &group_light, &exposure_item, &env_intensity_item, &env_rotation_item, &key_light_item,
     &group_bloom, &bloom_intensity_item, &bloom_threshold_item, &bloom_scatter_item,
+    &group_glint, &glint_intensity_item, &glint_threshold_item, &glint_rays_item, &glint_angle_item, &glint_length_item,
+    &glint_spacing_item,
     &group_shine, &shine_strength_item, &shine_position_item, &shine_duration_item, &shine_delay_item, &shine_interval_item,
     &shine_angle_item, &shine_width_item, &shine_softness_item, &shine_color_item, &shine_target_item,
     &group_anim, &anim_enable_item, &anim_duration_item, &anim_start_item, &anim_unit_item,
@@ -588,6 +600,7 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
     p.env_rotation_deg = r.env_rotation;
     p.key_light = r.key_light;
     p.bloom = r.bloom;
+    p.glint = r.glint;
     p.shine = r.shine;
     p.shine_center = r.shine_center;
     p.culling = r.culling;
@@ -715,6 +728,12 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         r.bloom.intensity = static_cast<float>(bloom_intensity_item.value / 100.0);
         r.bloom.threshold = static_cast<float>(bloom_threshold_item.value);
         r.bloom.scatter = static_cast<float>(bloom_scatter_item.value / 100.0);
+        r.glint.intensity = static_cast<float>(glint_intensity_item.value / 100.0);
+        r.glint.threshold = static_cast<float>(glint_threshold_item.value);
+        r.glint.rays = static_cast<int>(std::lround(glint_rays_item.value));
+        r.glint.angle_deg = static_cast<float>(glint_angle_item.value);
+        r.glint.length = static_cast<float>(glint_length_item.value / 100.0);
+        r.glint.spacing = static_cast<float>(glint_spacing_item.value / 100.0);
         r.shine.strength = static_cast<float>(shine_strength_item.value / 100.0);
         if (r.shine.strength > 0.0f) {
             r.shine.position = shine_duration_item.value > 0.0
@@ -778,7 +797,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.6.0 (shine)",
+    L"text3d_b v0.7.0 (glint)",
     items,
     func_proc_video,
     nullptr,
@@ -1253,7 +1272,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.6.0 (shine)",
+    L"text3d_b v0.7.0 (glint)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

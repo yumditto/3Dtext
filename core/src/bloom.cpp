@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 namespace text3d {
 
@@ -34,17 +35,21 @@ Vec3 bloom_prefilter(Vec3 c, float threshold, float knee) {
     return c * contrib;
 }
 
-Vec4 sample_bilinear(const HdrImage& img, float u, float v) {
+Vec4 sample_bilinear(const HdrImage& img, float u, float v) { return sample_bilinear(img, u, v, false); }
+
+Vec4 sample_bilinear(const HdrImage& img, float u, float v, bool border_zero) {
     if (img.width <= 0 || img.height <= 0) return {};
     const float x = u * static_cast<float>(img.width) - 0.5f;
     const float y = v * static_cast<float>(img.height) - 0.5f;
     const float fx = std::floor(x), fy = std::floor(y);
     const float tx = x - fx, ty = y - fy;
-    const auto clampi = [](int i, int n) { return std::clamp(i, 0, n - 1); };
-    const int x0 = clampi(static_cast<int>(fx), img.width), x1 = clampi(static_cast<int>(fx) + 1, img.width);
-    const int y0 = clampi(static_cast<int>(fy), img.height), y1 = clampi(static_cast<int>(fy) + 1, img.height);
-    const Vec4 a = lerp(img.at(x0, y0), img.at(x1, y0), tx);
-    const Vec4 b = lerp(img.at(x0, y1), img.at(x1, y1), tx);
+    const int ix = static_cast<int>(fx), iy = static_cast<int>(fy);
+    const auto texel = [&](int px, int py) -> Vec4 {
+        if (border_zero && (px < 0 || py < 0 || px >= img.width || py >= img.height)) return {};
+        return img.at(std::clamp(px, 0, img.width - 1), std::clamp(py, 0, img.height - 1));
+    };
+    const Vec4 a = lerp(texel(ix, iy), texel(ix + 1, iy), tx);
+    const Vec4 b = lerp(texel(ix, iy + 1), texel(ix + 1, iy + 1), tx);
     return lerp(a, b, ty);
 }
 
@@ -120,17 +125,134 @@ Vec4 bloom_composite(Vec4 pixel, Vec3 bloom) {
     return {pixel.x + bloom.x, pixel.y + bloom.y, pixel.z + bloom.z, pixel.w + g * (1.0f - pixel.w)};
 }
 
-void apply_bloom(HdrImage& hdr, const BloomParams& params) {
-    const HdrImage b = compute_bloom(hdr, params);
-    if (b.pixels.empty()) return;
+Vec2f glint_ray_direction(const GlintParams& params, int k) {
+    const int rays = std::clamp(params.rays, 1, kMaxGlintRays);
+    const float a = (params.angle_deg + 360.0f * static_cast<float>(k) / static_cast<float>(rays)) * 3.14159265358979f / 180.0f;
+    return {std::cos(a), std::sin(a)};
+}
+
+float glint_attenuation(const GlintParams& params, int src_height) {
+    // 長さ L 画素で a^L = 0.05 (明るさ 5%)
+    const float len = std::max(params.length, 0.0f) * static_cast<float>(std::max(src_height, 1));
+    if (len < 1.0f) return 0.0f;
+    return std::exp(std::log(0.05f) / len);
+}
+
+HdrImage glint_streak_pass(const HdrImage& src, Vec2f dir, int step, float attenuation, float gain) {
+    HdrImage dst(src.width, src.height);
+    float w[4];
+    for (int i = 0; i < 4; ++i) w[i] = std::pow(attenuation, static_cast<float>(step * i)) * gain;
+    const float dx = dir.x * static_cast<float>(step) / static_cast<float>(src.width);
+    const float dy = dir.y * static_cast<float>(step) / static_cast<float>(src.height);
+    for (int y = 0; y < src.height; ++y) {
+        for (int x = 0; x < src.width; ++x) {
+            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(src.width);
+            const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(src.height);
+            Vec4 s{};
+            for (int i = 0; i < 4; ++i) {
+                const float fi = static_cast<float>(i);
+                s = add(s, scale(sample_bilinear(src, u - dx * fi, v - dy * fi, true), w[i]));
+            }
+            dst.at(x, y) = s;
+        }
+    }
+    return dst;
+}
+
+float glint_hash(int x, int y) {
+    std::uint32_t h = static_cast<std::uint32_t>(x) * 1973u + static_cast<std::uint32_t>(y) * 9277u + 0x68E31DA4u;
+    h = (h ^ (h >> 15)) * 0x2C1B3C6Du;
+    h = (h ^ (h >> 12)) * 0x297A2D39u;
+    h ^= h >> 15;
+    return static_cast<float>(h & 0xffffu) / 65535.0f;
+}
+
+int glint_spacing_radius(const GlintParams& params, int src_height) {
+    const float r = std::max(params.spacing, 0.0f) * static_cast<float>(std::max(src_height, 1));
+    return std::clamp(static_cast<int>(std::lround(r)), 0, kMaxGlintSpacing);
+}
+
+HdrImage glint_source(const HdrImage& hdr, const GlintParams& params) {
+    HdrImage bright = bloom_downsample(hdr, bloom_level_size(hdr.width, 0), bloom_level_size(hdr.height, 0));
+    // rgb = 抜き出した明るさ、w = 比べるための値 (明るさの最大 × 乱数で少しずらす)
+    for (int y = 0; y < bright.height; ++y) {
+        for (int x = 0; x < bright.width; ++x) {
+            Vec4& p = bright.at(x, y);
+            const Vec3 c = bloom_prefilter({p.x, p.y, p.z}, params.threshold, params.knee);
+            const float br = std::max({c.x, c.y, c.z});
+            p = {c.x, c.y, c.z, br > 0.0f ? br * (1.0f + 0.05f * glint_hash(x, y)) : 0.0f};
+        }
+    }
+    const int r = glint_spacing_radius(params, bright.height);
+    if (r <= 0) return bright;
+    // まわりの最大 (横 → 縦の 2 回に分ける)。画像の外は 0
+    const auto key_at = [](const HdrImage& img, int x, int y) {
+        if (x < 0 || y < 0 || x >= img.width || y >= img.height) return 0.0f;
+        return img.at(x, y).w;
+    };
+    HdrImage rowmax(bright.width, bright.height);
+    for (int y = 0; y < bright.height; ++y) {
+        for (int x = 0; x < bright.width; ++x) {
+            float m = 0.0f;
+            for (int d = -r; d <= r; ++d) m = std::max(m, key_at(bright, x + d, y));
+            rowmax.at(x, y).w = m;
+        }
+    }
+    HdrImage out(bright.width, bright.height);
+    for (int y = 0; y < bright.height; ++y) {
+        for (int x = 0; x < bright.width; ++x) {
+            float m = 0.0f;
+            for (int d = -r; d <= r; ++d) m = std::max(m, key_at(rowmax, x, y + d));
+            const Vec4& p = bright.at(x, y);
+            if (p.w > 0.0f && p.w >= m) out.at(x, y) = {p.x, p.y, p.z, 0.0f};
+        }
+    }
+    return out;
+}
+
+HdrImage compute_glint(const HdrImage& hdr, const GlintParams& params) {
+    if (!(params.intensity > 0.0f) || hdr.width <= 0 || hdr.height <= 0) return {};
+    const HdrImage bright = glint_source(hdr, params);
+    const float a = glint_attenuation(params, bright.height);
+    HdrImage sum(bright.width, bright.height);
+    if (a <= 0.0f) return sum;
+    const int rays = std::clamp(params.rays, 1, kMaxGlintRays);
+    for (int k = 0; k < rays; ++k) {
+        const Vec2f d = glint_ray_direction(params, k);
+        HdrImage cur = bright;
+        int step = 1;
+        for (int p = 0; p < kGlintPasses; ++p) {
+            const float sc = p == kGlintPasses - 1 ? (1.0f - a) : 1.0f;
+            cur = glint_streak_pass(cur, d, step, a, sc);
+            step *= 4;
+        }
+        for (std::size_t i = 0; i < sum.pixels.size(); ++i) sum.pixels[i] = add(sum.pixels[i], cur.pixels[i]);
+    }
+    return sum;
+}
+
+void apply_glow(HdrImage& hdr, const BloomParams& bloom, const GlintParams& glint) {
+    const HdrImage b = compute_bloom(hdr, bloom);
+    const HdrImage g = compute_glint(hdr, glint);
+    if (b.pixels.empty() && g.pixels.empty()) return;
     for (int y = 0; y < hdr.height; ++y) {
         for (int x = 0; x < hdr.width; ++x) {
             const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(hdr.width);
             const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(hdr.height);
-            const Vec4 s = sample_bilinear(b, u, v);
-            hdr.at(x, y) = bloom_composite(hdr.at(x, y), Vec3{s.x, s.y, s.z} * params.intensity);
+            Vec3 light{};
+            if (!b.pixels.empty()) {
+                const Vec4 s = sample_bilinear(b, u, v);
+                light = light + Vec3{s.x, s.y, s.z} * bloom.intensity;
+            }
+            if (!g.pixels.empty()) {
+                const Vec4 s = sample_bilinear(g, u, v);
+                light = light + Vec3{s.x, s.y, s.z} * glint.intensity;
+            }
+            hdr.at(x, y) = bloom_composite(hdr.at(x, y), light);
         }
     }
 }
+
+void apply_bloom(HdrImage& hdr, const BloomParams& params) { apply_glow(hdr, params, GlintParams{}); }
 
 }  // namespace text3d

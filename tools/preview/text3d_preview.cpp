@@ -164,6 +164,7 @@ struct Options {
     float anim_opacity = 1.0f;                       // 動き始めの不透明度 (0〜1)
     float anim_pivot[3] = {0, 0, 0};                 // 回転・拡大の中心のずれ
     BloomParams bloom;  // --bloom 強さ[,しきい値[,広がり 0〜1]]
+    GlintParams glint;  // --glint 強さ[,しきい値[,本数[,角度[,長さ (高さに対する割合)]]]]
     ShineParams shine;  // --shine 強さ,位置(0〜1)[,角度[,幅[,ぼかし(0〜1)[,色 RRGGBB]]]]、--shine-target text|all|every
     std::string out = "preview.ppm";
 };
@@ -291,6 +292,22 @@ bool parse(int argc, char** argv, Options& o) {
             o.shine.width = num(3, o.shine.width);
             o.shine.softness = num(4, o.shine.softness);
             if (fs.size() > 5 && !fs[5].empty()) o.shine.color = hex_to_linear(fs[5]);
+        }
+        else if (k == "--glint") {
+            std::string v = next();
+            float vals[5] = {1.0f, o.glint.threshold, static_cast<float>(o.glint.rays), o.glint.angle_deg, o.glint.length};
+            size_t start = 0;
+            for (int n = 0; n < 5; ++n) {
+                const size_t comma = v.find(',', start);
+                vals[n] = static_cast<float>(std::atof(v.substr(start, comma - start).c_str()));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+            o.glint.intensity = vals[0];
+            o.glint.threshold = vals[1];
+            o.glint.rays = static_cast<int>(vals[2]);
+            o.glint.angle_deg = vals[3];
+            o.glint.length = vals[4];
         }
         else if (k == "--shine-target") {
             const std::string t = next();
@@ -530,10 +547,10 @@ int main(int argc, char** argv) {
         raster(g->first, g->first + g->count, 2, g->opacity);
     }
     // ブルーム (GPU と同じく、トーンマップの前の HDR・乗算済みαで)
-    if (o.bloom.intensity > 0.0f) {
+    if (o.bloom.intensity > 0.0f || o.glint.intensity > 0.0f) {
         HdrImage hdr(W, H);
         for (size_t i = 0; i < fb.size(); ++i) hdr.pixels[i] = {fb[i].color.x, fb[i].color.y, fb[i].color.z, fb[i].alpha};
-        apply_bloom(hdr, o.bloom);
+        apply_glow(hdr, o.bloom, o.glint);
         for (size_t i = 0; i < fb.size(); ++i) {
             fb[i].color = {hdr.pixels[i].x, hdr.pixels[i].y, hdr.pixels[i].z};
             fb[i].alpha = hdr.pixels[i].w;
