@@ -47,4 +47,30 @@ float shine_profile(Vec3 p, Vec2 dir, float center, float width, float softness)
 // time はオブジェクトの始まりからの秒、delay 秒たってから始める。interval <= 0 なら 1 回だけ
 float shine_auto_position(double time, double delay, double interval, double duration);
 
+// ---- 光走査 (ベベルの断面に沿って走る光の線) ----
+//
+// ベベルの頂点が持つ断面に沿った位置 arc (MeshVertex::bevel_arc、外周 0 → 内側 1) で測る。
+// 線は輪郭に沿ってベベル全体に一度に現れ、断面の上を外周から内側へ (逆向きも可) 動く。
+// 明るさは HDR の光として足す (シャインと同じ)。scene.hlsl の bevel_scan_light はここの式を写したもの
+struct BevelScanParams {
+    float strength = 0.0f;  // 線の明るさ (HDR)。0 ならなし
+    float position = 0.5f;  // 0 = 線が外周の外、1 = 内側の縁の外。0〜1 でベベルの上を通り過ぎる
+    float width = 0.3f;     // 線の幅 (断面の長さに対する割合 0〜1)
+    float softness = 0.6f;  // 0 = くっきり、1 = 全体がぼける
+    bool inward = true;     // true = 外周 → 内側、false = 内側 → 外周
+    Vec3 color{1.0f, 1.0f, 1.0f};
+    // 当てる面: mesh_material_slot() の番号ごとのビット。ベベル (面 1) のビットだけが意味を持つ
+    std::uint32_t slot_mask = 0x2;
+};
+
+// 当てるベベル: include_borders = false なら文字のベベルだけ、true なら縁取りのベベルにも
+std::uint32_t bevel_scan_slot_mask(bool include_borders);
+
+// 線の中心の arc の値。position 0 / 1 で線がベベルの外に出きるように幅の半分だけ外から外まで動かす。
+// 内側 → 外周 のときは 1 - (外周 → 内側 の値)
+float bevel_scan_center(const BevelScanParams& params);
+
+// arc (負ならベベル以外 → 0) での線の強さ 0〜1。shine_profile と同じ形 (中は一定、ぼかしで滑らかに 0)
+float bevel_scan_profile(float arc, float center, float width, float softness);
+
 }  // namespace text3d

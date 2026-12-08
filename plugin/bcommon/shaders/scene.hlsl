@@ -23,6 +23,9 @@ cbuffer Scene : register(b0) {
     float2 shine_dir;     float shine_center;   float shine_width;
     float3 shine_color;   float shine_softness;
     float shine_strength; uint shine_mask;      float2 shine_pad;
+    // 光走査 (core の bevel_scan_profile)。scan_strength 0 ならなし。scan_center は向きを反映済み
+    float3 scan_color;    float scan_strength;
+    float scan_center;    float scan_width;     float scan_softness;  uint scan_mask;
 };
 
 Texture2D<float4> env_map : register(t0);
@@ -32,6 +35,7 @@ struct VSIn {
     float3 pos  : POSITION;
     float3 nrm  : NORMAL;
     uint   face : FACEID;
+    float  arc  : BEVELARC;  // ベベルの断面に沿った位置 (外周 0 → 内側 1)。ベベル以外は負
 };
 
 struct VSOut {
@@ -40,6 +44,7 @@ struct VSOut {
     float3 opos : OBJPOS;  // 文字の座標 (回転前)。シャインの帯を測る
     float3 nrm  : NORMAL;
     nointerpolation uint face : FACEID;
+    float  arc  : BEVELARC;
 };
 
 VSOut vsmain(VSIn i) {
@@ -49,6 +54,7 @@ VSOut vsmain(VSIn i) {
     o.opos = i.pos;
     o.nrm  = mul((float3x3)world, i.nrm);
     o.face = i.face;
+    o.arc  = i.arc;
     return o;
 }
 
@@ -128,6 +134,17 @@ float3 shine_light(float3 p, uint slot) {
     return shine_color * (shine_strength * (1.0 - t * t * (3.0 - 2.0 * t)));
 }
 
+// 光走査の線の明るさ (core の bevel_scan_profile と同じ)
+float3 bevel_scan_light(float arc, uint slot) {
+    if (scan_strength <= 0.0 || arc < 0.0 || ((scan_mask >> slot) & 1u) == 0u) return float3(0, 0, 0);
+    float half_w = saturate(scan_width) * 0.5;
+    if (half_w <= 0.0) return float3(0, 0, 0);
+    float d = abs(arc - scan_center);
+    float inner = half_w * (1.0 - saturate(scan_softness));
+    float t = saturate((d - inner) / max(half_w - inner, 1e-4));
+    return scan_color * (scan_strength * (1.0 - t * t * (3.0 - 2.0 * t)));
+}
+
 // 乗算済みαで出す (半透明の文字は ONE, INV_SRC_ALPHA で重ねる。post.hlsl で割り戻す)
 float4 psmain(VSOut i) : SV_Target {
     float3 N = normalize(i.nrm);
@@ -169,5 +186,6 @@ float4 psmain(VSOut i) : SV_Target {
     color += diff * (sample_env(N, 1.0) + n_dot_l * key_light);
     color += m.emission;  // 発光
     color += shine_light(i.opos, slot);  // シャイン
+    color += bevel_scan_light(i.arc, slot);  // 光走査
     return float4(color * exposure, 1.0) * alpha;
 }

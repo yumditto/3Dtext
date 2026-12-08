@@ -110,7 +110,8 @@ void add_bevel(TriangleList& out, const BevelShape& bevel, const std::vector<Bev
             v[k] = {to_vec3(p, z_side + sign * pp.rise),
                     {c.outward.x * pp.normal_out, c.outward.y * pp.normal_out, sign * pp.normal_up},
                     {},
-                    face};
+                    face,
+                    pp.arc};
         }
         // 帯の三角形は前面側から見て時計回り。背面側は左右が反転するので逆にする
         if (front) {
@@ -155,7 +156,7 @@ ExtrudeZ extrude_z_range(const ExtrudeParams& params, bool has_bevel) {
 
 bool bevel_usable(const BevelShape& bevel, const ExtrudeParams& params) {
     return params.bevel.sides != BevelSides::None && !bevel.empty() &&
-           bevel.levels == clamped_segments(params.bevel) + 1;
+           bevel.levels == bevel_profile_point_count(params.bevel.profile, clamped_segments(params.bevel));
 }
 
 ExtrudedGlyph extrude(const FlatShape& shape, const BevelShape& bevel, const ExtrudeParams& params, Vec2 offset) {

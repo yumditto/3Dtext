@@ -122,6 +122,59 @@ TEST_CASE("sample_bevel_profile: 端点・単調性・法線") {
     CHECK(zero.back().normal_up == 1.0f);
 }
 
+TEST_CASE("sample_bevel_profile: B4d の形 (階段・二段面取り・S字・溝・玉縁)") {
+    const BevelProfile shapes[] = {BevelProfile::Step, BevelProfile::Double, BevelProfile::Ogee, BevelProfile::Groove,
+                                   BevelProfile::Bead};
+    for (const auto profile : shapes) {
+        for (const int segments : {1, 3, 8, 40}) {
+            CAPTURE(static_cast<int>(profile));
+            CAPTURE(segments);
+            const auto pts = sample_bevel_profile(profile, segments, 6.0f, 3.0f);
+            // 点の数は形と段数だけで決まり、幅・深さを変えても同じ (prepare_bevel は深さ 1 で作る)
+            REQUIRE(static_cast<int>(pts.size()) == bevel_profile_point_count(profile, segments));
+            CHECK(sample_bevel_profile(profile, segments, 6.0f, 1.0f).size() == pts.size());
+            CHECK(pts.size() <= static_cast<size_t>(kMaxBevelSegments) + 1);
+            CHECK(pts.front().inset == 0.0f);
+            CHECK(pts.front().rise == 0.0f);
+            CHECK(pts.back().inset == 6.0f);
+            CHECK(pts.back().rise == 3.0f);
+            CHECK(pts.front().arc == 0.0f);
+            CHECK(pts.back().arc == doctest::Approx(1.0f));
+            for (size_t i = 1; i < pts.size(); ++i) {
+                CHECK(pts[i].inset > pts[i - 1].inset);  // build_bevel_shape の約束
+                CHECK(pts[i].arc >= pts[i - 1].arc);
+            }
+            for (const auto& p : pts) {
+                CHECK(p.normal_out * p.normal_out + p.normal_up * p.normal_up == doctest::Approx(1.0f));
+                CHECK(p.normal_up >= 0.0f);
+            }
+        }
+    }
+    // 階段: 段数は 8 まで。蹴上げ (急) は外向き、踏み面 (ゆるい) は前向きに近い
+    CHECK(bevel_profile_point_count(BevelProfile::Step, 3) == 12);
+    CHECK(bevel_profile_point_count(BevelProfile::Step, 20) == 2 * 2 * kMaxBevelSteps);
+    const auto step = sample_bevel_profile(BevelProfile::Step, 2, 10.0f, 10.0f);
+    CHECK(step[0].normal_out > 0.9f);
+    CHECK(step[2].normal_up > 0.9f);
+    CHECK(step[3].rise == doctest::Approx(5.0f).epsilon(0.02));  // 角の手前の細い帯の分だけ低い
+    // 二段面取り: 面ごとの 2 点は同じ法線、外側の面のほうが急 (外向きの成分が大きい)
+    const auto dbl = sample_bevel_profile(BevelProfile::Double, 1, 10.0f, 10.0f);
+    REQUIRE(dbl.size() == 4);
+    CHECK(dbl[0].normal_out == dbl[1].normal_out);
+    CHECK(dbl[2].normal_out == dbl[3].normal_out);
+    CHECK(dbl[0].normal_out > dbl[2].normal_out);
+    // 溝: 溝の外側の壁は内向き (外向きの成分が負)
+    const auto groove = sample_bevel_profile(BevelProfile::Groove, 1, 10.0f, 10.0f);
+    bool inward = false;
+    for (const auto& p : groove) inward = inward || p.normal_out < -0.1f;
+    CHECK(inward);
+    // S字: 両端はゆるく (前向き)、真ん中は急
+    const auto ogee = sample_bevel_profile(BevelProfile::Ogee, 8, 4.0f, 4.0f);
+    CHECK(ogee.front().normal_up == doctest::Approx(1.0f));
+    CHECK(ogee.back().normal_up == doctest::Approx(1.0f));
+    CHECK(ogee[4].normal_out > 0.8f);
+}
+
 TEST_CASE("build_bevel_shape: 正方形を内側へずらした帯と面") {
     const BevelShape b = build_bevel_shape(square_shape(30), {0.0f, 5.0f}, 30.0f);
     REQUIRE_FALSE(b.empty());
@@ -234,6 +287,37 @@ TEST_CASE("extrude + ベベル: 丸み・くぼみ・多段・穴あき") {
             const Vec2 to_center{15.0f - v.pos.x, 15.0f - v.pos.y};
             CHECK(v.normal.x * to_center.x + v.normal.y * to_center.y >= -1e-4f);
         }
+    }
+}
+
+TEST_CASE("extrude + ベベル: B4d の形も閉じた立体で、断面に沿った位置を頂点に持つ") {
+    for (int pi = static_cast<int>(BevelProfile::Step); pi < kBevelProfileCount; ++pi) {
+        const auto profile = static_cast<BevelProfile>(pi);
+        CAPTURE(pi);
+        const ExtrudeParams p = bevel_params(12, BevelSides::Both, profile, 3, 4, 3);
+        const ExtrudedGlyph g = extrude(ring_shape(), p);
+        check_solid(g);
+        bool has_bevel = false;
+        for (const auto& v : g.walls) {
+            if (v.face.group == FaceGroup::FrontBevel || v.face.group == FaceGroup::BackBevel) {
+                has_bevel = true;
+                CHECK(v.bevel_arc >= 0.0f);
+                CHECK(v.bevel_arc <= 1.0f);
+            } else {
+                CHECK(v.bevel_arc < 0.0f);
+            }
+        }
+        CHECK(has_bevel);
+        for (const auto& v : g.caps) CHECK(v.bevel_arc < 0.0f);
+    }
+    // 平らな面取り: 外周 (側面とつながる所) は 0、前面とつながる所は 1
+    const ExtrudedGlyph flat = extrude(square_shape(20), bevel_params(10, BevelSides::Front, BevelProfile::Flat, 2, 2, 2));
+    for (const auto& v : flat.walls) {
+        if (v.face.group != FaceGroup::FrontBevel) continue;
+        const bool on_edge = v.pos.x < 1e-3f || v.pos.x > 20.0f - 1e-3f || v.pos.y < 1e-3f || v.pos.y > 20.0f - 1e-3f;
+        const bool on_cap = v.pos.z == doctest::Approx(-5.0f);
+        if (on_edge) CHECK(v.bevel_arc == doctest::Approx(0.0f));
+        if (on_cap) CHECK(v.bevel_arc == doctest::Approx(1.0f));
     }
 }
 

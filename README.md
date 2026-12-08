@@ -146,6 +146,7 @@ B方式の明るさの式は core の `lighting` (`shade_surface`) が基準で�
 - フェーズB4a (発光する縁取り・ブルーム): [docs/phaseB4a-glow-bloom.md](docs/phaseB4a-glow-bloom.md)
 - フェーズB4b (シャイン): [docs/phaseB4b-shine.md](docs/phaseB4b-shine.md)
 - フェーズB4c (グリント): [docs/phaseB4c-glint.md](docs/phaseB4c-glint.md)
+- フェーズB4d (ベベルの種類・光走査): [docs/phaseB4d-bevel-profiles-scan.md](docs/phaseB4d-bevel-profiles-scan.md)
 
 ## フェーズ0 の検証
 

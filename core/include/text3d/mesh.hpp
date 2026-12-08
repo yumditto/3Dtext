@@ -40,6 +40,10 @@ struct MeshVertex {
     Vec3 normal;
     ColorRGBA color;
     FaceId face;
+    // ベベルの断面に沿った位置 (側面とつながる外周 0 → 前面・背面とつながる内側 1)。ベベル以外は負。
+    // 光走査 (bevel_scan.hpp) がベベルの上を走る光の線の位置に使う
+    float bevel_arc = kNoBevelArc;
+    static constexpr float kNoBevelArc = -1.0f;
 };
 
 // 四角形リスト: 4頂点ずつで1枚 (SDK の QUAD_* 頂点リストと同じ並び)
