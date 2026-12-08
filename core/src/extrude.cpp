@@ -27,6 +27,13 @@ Vec2 normalize2(Vec2 v) {
     return len > 0.0f ? v * (1.0f / len) : v;
 }
 
+// out に extra 個足す前の領域確保。ちょうどの大きさで reserve すると、輪郭ごとに何度も呼ばれたとき毎回
+// 全体を作り直して写す (頂点数の 2 乗の時間になる) ので、足りないときだけ倍々に広げる
+void reserve_more(TriangleList& out, size_t extra) {
+    const size_t need = out.size() + extra;
+    if (need > out.capacity()) out.reserve(std::max(need, out.capacity() * 2));
+}
+
 }  // namespace
 
 void append_side_walls(TriangleList& out, const Contour& raw, float smooth_angle_deg, float zf, float zb, Vec2 offset) {
@@ -53,7 +60,7 @@ void append_side_walls(TriangleList& out, const Contour& raw, float smooth_angle
     const FaceId face{FaceGroup::Side, 0};
     const ColorRGBA col{};
     const std::vector<float> loop = contour_loop_positions(c);
-    out.reserve(out.size() + n * 6);
+    reserve_more(out, n * 6);
     for (size_t i = 0; i < n; ++i) {
         const size_t j = (i + 1) % n;
         const Vec2 en = edge_normal[i];
@@ -79,7 +86,7 @@ void append_cap(TriangleList& out, const FlatShape& shape, float z, bool front, 
     const Vec3 normal{0.0f, 0.0f, front ? -1.0f : 1.0f};
     const FaceId face{front ? FaceGroup::Front : FaceGroup::Back, 0};
     const size_t tri_count = shape.cap_indices.size() / 3;
-    out.reserve(out.size() + tri_count * 3);
+    reserve_more(out, tri_count * 3);
     for (size_t t = 0; t < tri_count; ++t) {
         const Vec2 a = shape.cap_vertices[shape.cap_indices[t * 3 + 0]] + offset;
         const Vec2 b = shape.cap_vertices[shape.cap_indices[t * 3 + 1]] + offset;
@@ -105,7 +112,7 @@ void add_bevel(TriangleList& out, const BevelShape& bevel, const std::vector<Bev
     const float sign = front ? -1.0f : 1.0f;  // 前面へ向かう z の向き
     const FaceGroup group = front ? FaceGroup::FrontBevel : FaceGroup::BackBevel;
     const size_t tri_count = bevel.band.size() / 3;
-    out.reserve(out.size() + tri_count * 3);
+    reserve_more(out, tri_count * 3);
     for (size_t t = 0; t < tri_count; ++t) {
         const FaceId face{group, bevel.band_segment[t]};
         MeshVertex v[3];

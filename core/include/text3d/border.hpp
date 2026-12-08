@@ -4,6 +4,8 @@
 // 作り方:
 //   1. 並べた全文字の境界輪郭を合わせ (Clipper2 の Union)、縁ごとに太さぶん外へ広げる (InflatePaths)。
 //      k 番目の縁の外形は、1 つ内側 (k-1 番目。0 番目 = 文字) の外形をさらに広げたもの。
+//      角が丸い縁 (内側もすべて丸い) は、文字の外形から太さの合計だけ一度に広げる (円で広げるのは足し算できるので
+//      形は同じ。広げ直すたびに丸い角の点が増えて重くなるのを防ぐ)。内側の外形と合わせて、はみ出さないようにする
 //      隣の文字の縁は 1 つにつながる (遊技文字の縁取りと同じ)
 //   2. 広げた外形を三角形分割して押し出す。縁ごとにベベルも付けられる
 //   3. 縁の前面は 1 つ内側の前面から「奥ずらし」だけ奥に置く。
@@ -75,11 +77,15 @@ struct BorderBuildCache {
     struct Layer {
         bool has_2d = false;
         std::vector<Contour> inner;  // この縁の土台にした外形
+        float from_base = -1.0f;     // 文字の外形から直接広げた量 (丸い角の縁)。内側の外形から広げたなら負
         BorderLayerParams params;
         float smooth_angle_deg = 0.0f;
         std::vector<Contour> footprint;
         FlatShape shape;
         BevelShape bevel;
+        // 見える輪 (外形 - 内側の外形) の三角形分割 (0 = 外形、1 = ベベルの内側の面)。z によらない
+        bool has_ring[2] = {false, false};
+        FlatShape ring[2];
         bool has_3d = false;
         float base_depth = 0.0f;
         ExtrudeZ inner_z;

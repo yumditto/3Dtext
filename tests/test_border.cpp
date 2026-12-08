@@ -219,6 +219,43 @@ TEST_CASE("build_borders: 複数の縁は内側から順に広がり、奥へず
     CHECK(prev_area == doctest::Approx(22.0 * 22.0).epsilon(0.001));
 }
 
+TEST_CASE("build_borders: 丸い角の縁は文字から太さの合計で広げ、内側をはみ出さず、点が増えすぎない") {
+    // 横長 (x と y を入れ替えて処理される) の土台: 離れた 3 つの正方形
+    BorderBase base;
+    for (int k = 0; k < 3; ++k) base.boundaries.push_back(square(static_cast<float>(k) * 40.0f, 0, 20));
+    base.z = {-5.0f, 5.0f, -5.0f, 5.0f, 0.0f, false, false};
+    BorderParams p;
+    for (const float w : {6.0f, 0.05f, 5.0f, 4.0f}) {  // 2 本目は細い (内側と合わせる)
+        BorderLayerParams lp;
+        lp.width = w;
+        lp.join = BorderJoin::Round;
+        lp.bevel = {BevelSides::Front, BevelProfile::Round, 1.0f, 1.0f, 3};
+        p.layers.push_back(lp);
+    }
+    const auto layers = build_borders(base, p);
+    REQUIRE(layers.size() == 4);
+    const std::vector<Contour> merged = offset_region(base.boundaries, 0.0f, BorderJoin::Round);
+    std::vector<Contour> inner = merged;
+    float total = 0.0f;
+    const float widths[] = {6.0f, 0.05f, 5.0f, 4.0f};
+    for (size_t i = 0; i < layers.size(); ++i) {
+        total += widths[i];
+        const auto& fp = layers[i].footprint;
+        // 内側の外形はこの縁の外形からはみ出さない
+        CHECK(region_area(subtract_region(inner, fp)) < 1e-3);
+        // 外形は文字から太さの合計だけ広げたもの (面積は 正方形 + 周 × 太さ + π 太さ² に近い)
+        const double expected = 3.0 * (400.0 + 80.0 * total + std::numbers::pi * total * total);
+        if (total < 10.0f) CHECK(region_area(fp) == doctest::Approx(expected).epsilon(0.002));
+        // 点の数は 1 本目とほぼ同じ (広げ直すたびに丸い角の点が増えない)
+        size_t points = 0;
+        for (const auto& c : fp) points += c.size();
+        size_t first = 0;
+        for (const auto& c : layers[0].footprint) first += c.size();
+        CHECK(points < first * 2);
+        inner = fp;
+    }
+}
+
 TEST_CASE("build_borders: 縁なし・空の土台・不正な値") {
     CHECK(build_borders(square_base(false), {}).empty());
     BorderParams p;

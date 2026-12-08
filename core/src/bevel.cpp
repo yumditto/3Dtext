@@ -12,6 +12,8 @@
 #endif
 #include <tesselator.h>
 
+#include "clipper_transpose.hpp"
+
 #include "text3d/contour_loop.hpp"
 #include "text3d/parallel.hpp"
 
@@ -130,10 +132,12 @@ std::vector<Contour> clean(const std::vector<Contour>& contours, float min_edge)
     return out;
 }
 
-std::vector<Contour> inset_ring(const Clipper2Lib::PathsD& base, float inset) {
-    const Clipper2Lib::PathsD result =
+// base: 段 0 の輪郭。transposed なら x と y を入れ替えたもの (横長の形を速く処理するため。clipper_transpose.hpp)
+std::vector<Contour> inset_ring(const Clipper2Lib::PathsD& base, bool transposed, float inset) {
+    Clipper2Lib::PathsD result =
         Clipper2Lib::InflatePaths(base, -static_cast<double>(inset), Clipper2Lib::JoinType::Miter,
                                   Clipper2Lib::EndType::Polygon, kMiterLimit, kClipperPrecision);
+    if (transposed) detail::clipper_transpose(result, true);
     std::vector<Contour> ring;
     ring.reserve(result.size());
     for (const auto& path : result) {
@@ -493,6 +497,9 @@ BevelShape build_bevel_shape(const FlatShape& shape, const std::vector<float>& i
         for (const auto& p : c) path.emplace_back(static_cast<double>(p.x), static_cast<double>(p.y));
         base.push_back(std::move(path));
     }
+    // 横長なら x と y を入れ替えて渡す (Clipper2 の走査線が横切る辺が減って速い。形は同じ)
+    const bool transposed = detail::clipper_wide(base);
+    if (transposed) detail::clipper_transpose(base, false);
 
     // 使う段 (近すぎる段は飛ばす。最後の段との間も空ける)。どの段を使うかは insets だけで決まる
     std::vector<std::uint16_t> used_levels;
@@ -510,7 +517,7 @@ BevelShape build_bevel_shape(const FlatShape& shape, const std::vector<float>& i
     // 段ごとの輪郭は元の輪郭から直接ずらすので、互いに独立。コアに分けて作る
     const size_t n = used_levels.size();
     std::vector<std::vector<Contour>> rings(n);
-    parallel_for(n, [&](size_t i) { rings[i] = inset_ring(base, insets[used_levels[i]]); });
+    parallel_for(n, [&](size_t i) { rings[i] = inset_ring(base, transposed, insets[used_levels[i]]); });
     // 線が細くて消えた段まで使う (そこで帯は平らな山として閉じている)
     size_t band_count = n;
     for (size_t i = 0; i < n; ++i) {
