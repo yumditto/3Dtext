@@ -71,7 +71,6 @@ struct BevelProfilePoint {
     float rise = 0.0f;        // 側面の端から前面へ向かう高さ (px)
     float normal_out = 0.0f;  // 法線の「輪郭の外向き」成分 (溝の内側の壁などは負)
     float normal_up = 1.0f;   // 法線の「前面の向き」成分 (normal_out^2 + normal_up^2 = 1)
-    float arc = 0.0f;         // 断面に沿った位置 (外周 0 → 内側 1、断面の長さで割った値)。光走査に使う
 };
 
 // width・depth が負なら 0 として扱う。点の数は形と segments だけで決まる (幅・深さによらない):
@@ -87,7 +86,6 @@ struct BevelCorner {
     Vec2 pos;
     std::uint16_t level = 0;  // 断面の何番目の点に乗るか (0 = 外周)
     Vec2 outward;             // 輪郭の外向き単位法線 (角では、その三角形が接する辺のもの)
-    float loop = 0.0f;        // 輪郭に沿った位置 (contour_loop.hpp)。三角形の中で継ぎ目をまたがないようそろえた値
 };
 
 struct BevelShape {

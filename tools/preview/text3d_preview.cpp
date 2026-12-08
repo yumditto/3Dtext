@@ -179,9 +179,6 @@ struct Options {
     BloomParams bloom;  // --bloom 強さ[,しきい値[,広がり 0〜1]]
     GlintParams glint;  // --glint 強さ[,しきい値[,本数[,角度[,長さ (高さに対する割合)]]]]
     ShineParams shine;  // --shine 強さ,位置(0〜1)[,角度[,幅[,ぼかし(0〜1)[,色 RRGGBB]]]]、--shine-target text|all|every
-    // 光走査: --bevel-scan 強さ,位置(0〜1)[,幅(0〜1)[,ぼかし(0〜1)[,向き in|out[,色 RRGGBB[,縁取りにも 0|1]]]]]
-    // 光走査 (一周): --bevel-scan-loop 強さ,位置(0〜1)[,幅(周の割合)[,ぼかし[,数[,向き cw|ccw[,色 RRGGBB[,縁取りにも 0|1]]]]]]
-    BevelScanParams scan;
     // 傷や模様: --pattern 種類,当てる所[,強さ(0〜1)[,大きさ(px)[,角度[,色 RRGGBB]]]] (最大2つ)
     //   種類 hairline|scratch|satin|stripe|checker|dot|hex、当てる所 front|bevel|side|text|b1..b4|borders|all
     SurfacePatterns patterns{};
@@ -333,27 +330,6 @@ bool parse(int argc, char** argv, Options& o) {
             o.shine.width = num(3, o.shine.width);
             o.shine.softness = num(4, o.shine.softness);
             if (fs.size() > 5 && !fs[5].empty()) o.shine.color = hex_to_linear(fs[5]);
-        }
-        else if (k == "--bevel-scan") {
-            std::string v = next();
-            std::vector<std::string> fs;
-            size_t start = 0;
-            while (true) {
-                const size_t comma = v.find(',', start);
-                fs.push_back(v.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
-                if (comma == std::string::npos) break;
-                start = comma + 1;
-            }
-            auto num = [&](size_t idx, float def) {
-                return idx < fs.size() && !fs[idx].empty() ? static_cast<float>(std::atof(fs[idx].c_str())) : def;
-            };
-            o.scan.strength = num(0, 1.0f);
-            o.scan.position = num(1, 0.5f);
-            o.scan.width = num(2, o.scan.width);
-            o.scan.softness = num(3, o.scan.softness);
-            if (fs.size() > 4 && !fs[4].empty()) o.scan.inward = fs[4] != "out";
-            if (fs.size() > 5 && !fs[5].empty()) o.scan.color = hex_to_linear(fs[5]);
-            o.scan.slot_mask = bevel_scan_slot_mask(fs.size() > 6 && fs[6] == "1");
         }
         else if (k == "--ao") {
             std::string v = next();
@@ -522,29 +498,6 @@ bool parse(int argc, char** argv, Options& o) {
             pat.scale = num(3, pat.scale);
             pat.angle_deg = num(4, pat.angle_deg);
             if (fs.size() > 5 && !fs[5].empty()) pat.color = hex_to_linear(fs[5]);
-        }
-        else if (k == "--bevel-scan-loop") {
-            std::string v = next();
-            std::vector<std::string> fs;
-            size_t start = 0;
-            while (true) {
-                const size_t comma = v.find(',', start);
-                fs.push_back(v.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
-                if (comma == std::string::npos) break;
-                start = comma + 1;
-            }
-            auto num = [&](size_t idx, float def) {
-                return idx < fs.size() && !fs[idx].empty() ? static_cast<float>(std::atof(fs[idx].c_str())) : def;
-            };
-            o.scan.mode = BevelScanMode::Loop;
-            o.scan.strength = num(0, 1.0f);
-            o.scan.position = num(1, 0.0f);
-            o.scan.width = num(2, 0.1f);
-            o.scan.softness = num(3, o.scan.softness);
-            o.scan.count = static_cast<int>(num(4, 1.0f));
-            if (fs.size() > 5 && !fs[5].empty()) o.scan.inward = fs[5] != "ccw";
-            if (fs.size() > 6 && !fs[6].empty()) o.scan.color = hex_to_linear(fs[6]);
-            o.scan.slot_mask = bevel_scan_slot_mask(fs.size() > 7 && fs[7] == "1", true);
         }
         else if (k == "--glint") {
             std::string v = next();
@@ -804,16 +757,11 @@ int main(int argc, char** argv) {
         float sx, sy, z, inv_w;
         Vec3 wpos, n, opos, onrm, rest;
         FaceId face;
-        float arc, loop;
     };
     // シャイン (GPU の scene.hlsl の shine_light と同じ)
     const bool shine_on = o.shine.strength > 0.0f;
     const Vec2 shine_dir = shine_direction(o.shine.angle_deg);
     const float shine_c = shine_center(mesh.bounds, o.shine);
-    // 光走査 (GPU の scene.hlsl の bevel_scan_light と同じ)
-    const bool scan_on = o.scan.strength > 0.0f;
-    const bool scan_loop = o.scan.mode == BevelScanMode::Loop;
-    const float scan_c = scan_loop ? bevel_scan_loop_center(o.scan) : bevel_scan_center(o.scan);
     // mode: 0 不透明 (深度 LESS で色と深度) / 1 深度だけ / 2 深度が同じ所だけ色を重ねる (GPU の半透明の描き方と同じ)
     auto raster = [&](std::size_t begin, std::size_t end, int mode, float opacity) {
         for (size_t i = begin; i + 2 < end; i += 3) {
@@ -834,8 +782,6 @@ int main(int argc, char** argv) {
                 v[k].onrm = mv.normal;
                 v[k].rest = mv.rest;
                 v[k].face = mv.face;
-                v[k].arc = mv.bevel_arc;
-                v[k].loop = mv.contour_loop;
             }
             if (clip) continue;
             // 裏面カリング: 規約は「表面を見て画面上で時計回り」= y下の画面で符号付き面積が正
@@ -903,13 +849,6 @@ int main(int argc, char** argv) {
                         const Vec3 opos = (v[0].opos * a + v[1].opos * b + v[2].opos * c) * s;
                         const float sp = shine_profile(opos, shine_dir, shine_c, o.shine.width, o.shine.softness);
                         col = col + o.shine.color * (o.shine.strength * sp * lp.exposure);
-                    }
-                    if (scan_on && ((o.scan.slot_mask >> mesh_material_slot(v[0].face)) & 1u)) {
-                        const float arc = (v[0].arc * a + v[1].arc * b + v[2].arc * c) * s;
-                        const float loop = (v[0].loop * a + v[1].loop * b + v[2].loop * c) * s;
-                        const float sp = scan_loop ? bevel_scan_loop_profile(loop, scan_c, o.scan.width, o.scan.softness, o.scan.count)
-                                                   : bevel_scan_profile(arc, scan_c, o.scan.width, o.scan.softness);
-                        col = col + o.scan.color * (o.scan.strength * sp * lp.exposure);
                     }
                     if (mode == 0) {
                         p.depth = z;

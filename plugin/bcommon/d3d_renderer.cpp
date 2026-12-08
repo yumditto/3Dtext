@@ -73,15 +73,6 @@ struct SceneConstants {
     float shine_strength;
     std::uint32_t shine_mask;
     float shine_pad[2];
-    float scan_color[3];
-    float scan_strength;
-    float scan_center;
-    float scan_width;
-    float scan_softness;
-    std::uint32_t scan_mask;
-    std::uint32_t scan_mode;  // 0 断面, 1 一周
-    std::uint32_t scan_count;
-    float scan_pad[2];
     GpuPattern patterns[kMaxSurfacePatterns];  // 傷や模様
     float grad_stops[kMaxGradientStops][4];    // 多色グラデーション: 色 (リニア) と位置 (0〜1)、位置の小さい順
     float grad_dir[2];
@@ -106,7 +97,7 @@ struct SceneConstants {
 static_assert(kMeshMaterialSlots == 20, "scene.hlsl の materials[] の数と合わせる");
 static_assert(kMaxSurfacePatterns == 2, "scene.hlsl の patterns[] の数と合わせる");
 static_assert(kMaxGradientStops == 8, "scene.hlsl の grad_stops[] の数と合わせる");
-static_assert(sizeof(SceneConstants) == 176 + 48 * kMeshMaterialSlots + 48 + 48 + 32 * kMaxSurfacePatterns + 16 * kMaxGradientStops + 48 + 32 + 32);
+static_assert(sizeof(SceneConstants) == 176 + 48 * kMeshMaterialSlots + 48 + 32 * kMaxSurfacePatterns + 16 * kMaxGradientStops + 48 + 32 + 32);
 
 GpuMaterial to_gpu(const PbrMaterial& m) {
     return {{m.base_color.x, m.base_color.y, m.base_color.z}, m.metallic, m.roughness,
@@ -320,7 +311,7 @@ std::uint32_t pack_face(FaceId f) {
 
 GpuVertex to_gpu(const MeshVertex& v) {
     return {v.pos.x,     v.pos.y,     v.pos.z,      v.normal.x,   v.normal.y,   v.normal.z,
-            pack_face(v.face), v.bevel_arc, v.contour_loop, v.rest.x, v.rest.y, v.rest.z,
+            pack_face(v.face), v.rest.x, v.rest.y, v.rest.z,
             {v.glyph_lo_x, v.glyph_lo_y, v.glyph_hi_x, v.glyph_hi_y}};
 }
 
@@ -486,12 +477,10 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
         {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"FACEID", 0, DXGI_FORMAT_R32_UINT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"BEVELARC", 0, DXGI_FORMAT_R32_FLOAT, 0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"CONTOURLOOP", 0, DXGI_FORMAT_R32_FLOAT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"RESTPOS", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 36, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        {"GLYPHBOX", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 48, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"RESTPOS", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"GLYPHBOX", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 40, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
-    static_assert(sizeof(GpuVertex) == 64);
+    static_assert(sizeof(GpuVertex) == 56);
     hr = device->CreateInputLayout(elements, static_cast<UINT>(std::size(elements)), vs->GetBufferPointer(),
                                    vs->GetBufferSize(), &layout_);
     if (FAILED(hr)) {
@@ -795,20 +784,8 @@ bool Renderer::ensure_bloom(int levels, RenderReport& report) {
     const auto make = [&](std::vector<BloomLevel>& v, int count) {
         for (int i = 0; i < count; ++i) {
             BloomLevel lv;
-            lv.width = static_cast<UINT>(bloom_level_size(static_cast<int>(width_), i));
-            lv.height = static_cast<UINT>(bloom_level_size(static_cast<int>(height_), i));
-            D3D11_TEXTURE2D_DESC td{};
-            td.Width = lv.width;
-            td.Height = lv.height;
-            td.MipLevels = 1;
-            td.ArraySize = 1;
-            td.Format = kColorFormat;
-            td.SampleDesc.Count = 1;
-            td.Usage = D3D11_USAGE_DEFAULT;
-            td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-            HRESULT hr = device_->CreateTexture2D(&td, nullptr, &lv.tex);
-            if (SUCCEEDED(hr)) hr = device_->CreateRenderTargetView(lv.tex.Get(), nullptr, &lv.rtv);
-            if (SUCCEEDED(hr)) hr = device_->CreateShaderResourceView(lv.tex.Get(), nullptr, &lv.srv);
+            const HRESULT hr = create_level(static_cast<UINT>(bloom_level_size(static_cast<int>(width_), i)),
+                                            static_cast<UINT>(bloom_level_size(static_cast<int>(height_), i)), kColorFormat, lv);
             if (FAILED(hr)) {
                 report.error = hr_text(L"ブルーム用テクスチャの作成に失敗", hr);
                 return false;
@@ -911,24 +888,6 @@ static_assert(sizeof(Renderer::DofConstants) == 64, "dof.hlsl の cbuffer Dof �
 
 bool Renderer::ensure_dof(UINT small_w, UINT small_h, RenderReport& report) {
     constexpr std::size_t kCount = 6;
-    // 描き込み・読み取りできる 1 枚のテクスチャ
-    auto create_level = [this](UINT w, UINT h, DXGI_FORMAT format, BloomLevel& lv) -> HRESULT {
-        lv.width = w;
-        lv.height = h;
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = w;
-        td.Height = h;
-        td.MipLevels = 1;
-        td.ArraySize = 1;
-        td.Format = format;
-        td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        HRESULT hr = device_->CreateTexture2D(&td, nullptr, &lv.tex);
-        if (SUCCEEDED(hr)) hr = device_->CreateRenderTargetView(lv.tex.Get(), nullptr, &lv.rtv);
-        if (SUCCEEDED(hr)) hr = device_->CreateShaderResourceView(lv.tex.Get(), nullptr, &lv.srv);
-        return hr;
-    };
     if (dof_.size() == kCount && dof_[0].width == small_w && dof_[0].height == small_h && dof_sharp_.width == width_ &&
         dof_sharp_.height == height_) {
         return true;
@@ -1024,25 +983,32 @@ void Renderer::run_dof(ID3D11DeviceContext* ctx, const FrameParams& params, Rend
     end_glow_passes(ctx);
 }
 
+// 描き込み・読み取りできる 1 枚のテクスチャ (縮小・ぼかしなどの作業用)
+HRESULT Renderer::create_level(UINT w, UINT h, DXGI_FORMAT format, BloomLevel& lv) {
+    lv = BloomLevel{};
+    lv.width = w;
+    lv.height = h;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = w;
+    td.Height = h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = format;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    HRESULT hr = device_->CreateTexture2D(&td, nullptr, &lv.tex);
+    if (SUCCEEDED(hr)) hr = device_->CreateRenderTargetView(lv.tex.Get(), nullptr, &lv.rtv);
+    if (SUCCEEDED(hr)) hr = device_->CreateShaderResourceView(lv.tex.Get(), nullptr, &lv.srv);
+    return hr;
+}
+
 bool Renderer::ensure_ao(RenderReport& report) {
     if (ao_.size() == 2 && ao_[0].width == width_ && ao_[0].height == height_) return true;
     ao_.clear();
     for (int i = 0; i < 2; ++i) {
         BloomLevel lv;
-        lv.width = width_;
-        lv.height = height_;
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = width_;
-        td.Height = height_;
-        td.MipLevels = 1;
-        td.ArraySize = 1;
-        td.Format = kColorFormat;
-        td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        HRESULT hr = device_->CreateTexture2D(&td, nullptr, &lv.tex);
-        if (SUCCEEDED(hr)) hr = device_->CreateRenderTargetView(lv.tex.Get(), nullptr, &lv.rtv);
-        if (SUCCEEDED(hr)) hr = device_->CreateShaderResourceView(lv.tex.Get(), nullptr, &lv.srv);
+        const HRESULT hr = create_level(width_, height_, kColorFormat, lv);
         if (FAILED(hr)) {
             report.error = hr_text(L"AO 用テクスチャの作成に失敗", hr);
             ao_.clear();
@@ -1102,20 +1068,7 @@ bool Renderer::ensure_shadow(RenderReport& report) {
     shadow_.clear();
     for (int i = 0; i < 2; ++i) {
         BloomLevel lv;
-        lv.width = w;
-        lv.height = h;
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = w;
-        td.Height = h;
-        td.MipLevels = 1;
-        td.ArraySize = 1;
-        td.Format = kColorFormat;
-        td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        HRESULT hr = device_->CreateTexture2D(&td, nullptr, &lv.tex);
-        if (SUCCEEDED(hr)) hr = device_->CreateRenderTargetView(lv.tex.Get(), nullptr, &lv.rtv);
-        if (SUCCEEDED(hr)) hr = device_->CreateShaderResourceView(lv.tex.Get(), nullptr, &lv.srv);
+        const HRESULT hr = create_level(w, h, kColorFormat, lv);
         if (FAILED(hr)) {
             report.error = hr_text(L"影用テクスチャの作成に失敗", hr);
             shadow_.clear();
@@ -1153,20 +1106,7 @@ bool Renderer::ensure_glint(RenderReport& report) {
     glint_.clear();
     for (size_t i = 0; i < kGlintTextures; ++i) {
         BloomLevel lv;
-        lv.width = w;
-        lv.height = h;
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = w;
-        td.Height = h;
-        td.MipLevels = 1;
-        td.ArraySize = 1;
-        td.Format = kColorFormat;
-        td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        HRESULT hr = device_->CreateTexture2D(&td, nullptr, &lv.tex);
-        if (SUCCEEDED(hr)) hr = device_->CreateRenderTargetView(lv.tex.Get(), nullptr, &lv.rtv);
-        if (SUCCEEDED(hr)) hr = device_->CreateShaderResourceView(lv.tex.Get(), nullptr, &lv.srv);
+        const HRESULT hr = create_level(w, h, kColorFormat, lv);
         if (FAILED(hr)) {
             report.error = hr_text(L"グリント用テクスチャの作成に失敗", hr);
             glint_.clear();
@@ -1351,17 +1291,6 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
         c.shine_softness = params.shine.softness;
         c.shine_strength = params.shine.strength;
         c.shine_mask = params.shine.slot_mask;
-        c.scan_color[0] = params.bevel_scan.color.x;
-        c.scan_color[1] = params.bevel_scan.color.y;
-        c.scan_color[2] = params.bevel_scan.color.z;
-        c.scan_strength = params.bevel_scan.strength;
-        const bool scan_loop = params.bevel_scan.mode == BevelScanMode::Loop;
-        c.scan_center = scan_loop ? bevel_scan_loop_center(params.bevel_scan) : bevel_scan_center(params.bevel_scan);
-        c.scan_mode = scan_loop ? 1u : 0u;
-        c.scan_count = static_cast<std::uint32_t>(std::clamp(params.bevel_scan.count, 1, kMaxBevelScanCount));
-        c.scan_width = params.bevel_scan.width;
-        c.scan_softness = params.bevel_scan.softness;
-        c.scan_mask = params.bevel_scan.slot_mask;
         for (size_t k = 0; k < params.patterns.size(); ++k) {
             const SurfacePattern& pat = params.patterns[k];
             GpuPattern& g = c.patterns[k];

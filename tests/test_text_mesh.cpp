@@ -210,7 +210,7 @@ bool same_vertices(const TriangleList& a, const TriangleList& b) {
         const bool same = x.pos.x == y.pos.x && x.pos.y == y.pos.y && x.pos.z == y.pos.z && x.normal.x == y.normal.x &&
                           x.normal.y == y.normal.y && x.normal.z == y.normal.z && x.face.group == y.face.group &&
                           x.face.segment == y.face.segment && x.face.layer == y.face.layer &&
-                          x.bevel_arc == y.bevel_arc && x.contour_loop == y.contour_loop && x.rest.x == y.rest.x &&
+                          x.rest.x == y.rest.x &&
                           x.rest.y == y.rest.y && x.rest.z == y.rest.z && x.glyph_lo_x == y.glyph_lo_x &&
                           x.glyph_hi_y == y.glyph_hi_y;
         if (!same) return false;
