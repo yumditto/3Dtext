@@ -25,7 +25,20 @@ struct PbrMaterial {
     // 透けて見える割合 (0〜1)。中を通る光のうちこの割合は、環境の代わりに後ろの映像 (出力の透明部分) を見せる。
     // 出力のαが 1 - transmission × (1 - フレネル) × see_through になる (surface_coverage)
     float see_through = 0.0f;
+    // ---- 虹色の映り込み (薄膜干渉。表面に薄い透明な膜があるときの、見る角度で変わる色) ----
+    float iridescence = 0.0f;       // 0 = なし, 1 = 映り込みの色を膜の色にする
+    float film_thickness = 400.0f;  // 膜の厚さ (nm)。厚さと見る角度で色が決まる
 };
+
+// 薄膜干渉の反射の色 (cos_i = 法線と視線の cos)。膜 (屈折率 kFilmIor) の表と、下の面 (振幅反射率 kFilmBaseAmplitude) で
+// 反射した光が、厚さと角度で決まる波長ごとに強め合う・弱め合う。赤 650nm・緑 532nm・青 450nm の 3 波長で計算し、
+// 明るさの平均が base_f0 の明るさになるよう合わせ、彩度を kFilmSaturation 倍にする (材質の明るさは変えない)
+inline constexpr float kFilmIor = 1.8f;
+inline constexpr float kFilmBaseAmplitude = 0.7f;
+inline constexpr float kFilmSaturation = 1.4f;
+Vec3 thin_film_reflectance(float cos_i, float thickness_nm, Vec3 base_f0);
+// m.iridescence に応じて F0 を膜の色へ近づける (shade_surface が使う)
+Vec3 iridescent_f0(const PbrMaterial& m, float n_dot_v);
 
 // 正面から見たときの反射率 F0。非金属は屈折率から (1.5 で 4%)、金属は base_color
 Vec3 specular_f0(const PbrMaterial& m);

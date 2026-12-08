@@ -151,6 +151,7 @@ B方式の明るさの式は core の `lighting` (`shade_surface`) が基準で�
 - フェーズB4f (クリスタルの質感): [docs/phaseB4f-crystal.md](docs/phaseB4f-crystal.md)
 - フェーズB4h (傷や模様): [docs/phaseB4h-surface-patterns.md](docs/phaseB4h-surface-patterns.md)
 - フェーズB4i (ベベルの精度・質感の統合・多色グラデーション): [docs/phaseB4i-bevel-quality-gradient.md](docs/phaseB4i-bevel-quality-gradient.md)
+- フェーズB4j (虹色の映り込み): [docs/phaseB4j-iridescence.md](docs/phaseB4j-iridescence.md)
 
 ## フェーズ0 の検証
 
