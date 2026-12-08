@@ -9,6 +9,8 @@
 struct Material {
     float3 base_color;  float metallic;
     float roughness;    float3 emission;  // 発光 (リニア HDR。core の PbrMaterial::emission)
+    // クリスタル (core の PbrMaterial::transmission / ior / dispersion / see_through)
+    float transmission; float ior;     float dispersion; float see_through;
 };
 
 cbuffer Scene : register(b0) {
@@ -161,6 +163,45 @@ float3 bevel_scan_light(float arc, float loop, uint slot) {
     return scan_color * (scan_strength * (1.0 - t * t * (3.0 - 2.0 * t)));
 }
 
+// ---- クリスタル (core の dielectric_f0 / transmission_terms / shade_surface と同じ) ----
+static const float REFRACTION_BOOST = 3.0;   // core の kRefractionBoost
+static const float CRYSTAL_BEND_START = 0.12;  // core の kCrystalBendStart
+static const float CRYSTAL_BEND_FULL = 0.35;   // core の kCrystalBendFull
+
+float dielectric_f0(float ior) {
+    float i = clamp(ior, 1.0, 4.0);
+    float r = (i - 1.0) / (i + 1.0);
+    return r * r;
+}
+
+// 表面から中へ屈折する向き (core の refract_into)。V は表面から視点へ
+float3 refract_into(float3 V, float3 N, float eta) {
+    float cos_i = dot(N, V);
+    float k = 1.0 - eta * eta * (1.0 - cos_i * cos_i);
+    if (k < 0.0) return -V;
+    return normalize(-V * eta + N * (eta * cos_i - sqrt(k)));
+}
+
+// x = 屈折した環境を足す重み、y = 出力のα (覆う割合)
+float2 transmission_terms(Material m, float3 N, float3 V) {
+    float trans = saturate(m.transmission) * (1.0 - saturate(m.metallic));
+    if (trans <= 0.0) return float2(0.0, 1.0);
+    float ior = clamp(m.ior, 1.0, 4.0);
+    float f0 = dielectric_f0(ior);
+    float fresnel = f0 + (1.0 - f0) * pow(1.0 - saturate(dot(N, V)), 5.0);
+    float bend = length(refract_into(V, N, 1.0 / ior) + V);
+    float b = saturate((bend - CRYSTAL_BEND_START) / (CRYSTAL_BEND_FULL - CRYSTAL_BEND_START));
+    float see = saturate(m.see_through) * (1.0 - b * b * (3.0 - 2.0 * b));
+    float pass = trans * (1.0 - fresnel);
+    return float2(pass * (1.0 - see), 1.0 - pass * see);
+}
+
+float3 crystal_through(float3 V, float3 N, float ior, float rough) {
+    float3 t0 = refract_into(V, N, 1.0 / max(ior, 1.0));
+    float3 t = normalize(-V + (t0 + V) * REFRACTION_BOOST);
+    return sample_env(t, rough);
+}
+
 // 乗算済みαで出す (半透明の文字は ONE, INV_SRC_ALPHA で重ねる。post.hlsl で割り戻す)
 float4 psmain(VSOut i) : SV_Target {
     float3 N = normalize(i.nrm);
@@ -177,7 +218,8 @@ float4 psmain(VSOut i) : SV_Target {
     float metal = saturate(m.metallic);
     float n_dot_v = max(dot(N, V), 1e-4);
     float3 R = reflect(-V, N);
-    float3 f0 = lerp(float3(0.04, 0.04, 0.04), m.base_color, metal);
+    float d0 = dielectric_f0(m.ior);
+    float3 f0 = lerp(float3(d0, d0, d0), m.base_color, metal);
 
     // 映り込み (split-sum) + 多重散乱の補正
     float3 brdf = env_brdf_approx(f0, rough, n_dot_v);
@@ -198,10 +240,20 @@ float4 psmain(VSOut i) : SV_Target {
     }
 
     // 拡散 (非金属のみ)。周囲の光は一番ぼかしたレベルで近似する
-    float3 diff = m.base_color * (1.0 - metal);
+    float3 diff = m.base_color * ((1.0 - metal) * (1.0 - saturate(m.transmission)));
     color += diff * (sample_env(N, 1.0) + n_dot_l * key_light);
+    // クリスタル: 屈折した向きの環境 (赤・緑・青で屈折率をずらす)。透けて見える分はαを下げる
+    float2 tt = transmission_terms(m, N, V);
+    if (tt.x > 0.0) {
+        float ior = clamp(m.ior, 1.0, 4.0);
+        float disp = clamp(m.dispersion, 0.0, 0.5);
+        float3 seen = float3(crystal_through(V, N, ior - disp, rough).r, crystal_through(V, N, ior, rough).g,
+                             crystal_through(V, N, ior + disp, rough).b);
+        color += seen * m.base_color * tt.x;
+    }
     color += m.emission;  // 発光
     color += shine_light(i.opos, slot);  // シャイン
     color += bevel_scan_light(i.arc, i.loop, slot);  // 光走査
-    return float4(color * exposure, 1.0) * alpha;
+    // 乗算済み: 透けて見える分は色を足していないので、αだけ下げる
+    return float4(color * exposure, tt.y) * alpha;
 }

@@ -179,6 +179,7 @@ bool preset_by_name(const std::string& name, MaterialPreset& out) {
         {"red", MaterialPreset::RedMetal},        {"blue", MaterialPreset::BlueMetal},
         {"green", MaterialPreset::GreenMetal},    {"pinkgold", MaterialPreset::PinkGold},
         {"white", MaterialPreset::WhitePlastic},  {"black", MaterialPreset::BlackPlastic},
+        {"crystal", MaterialPreset::Crystal},     {"diamond", MaterialPreset::Diamond},
     };
     for (const auto& [n, p] : table) {
         if (name == n) {
@@ -586,6 +587,10 @@ int main(int argc, char** argv) {
                     const Vec3 wpos = (v[0].wpos * a + v[1].wpos * b + v[2].wpos * c) * s;
                     const Vec3 n = (v[0].n * a + v[1].n * b + v[2].n * c) * s;
                     Vec3 col = shade_surface(mat, n, cam.eye - wpos, env, lp);
+                    Vec3 nn = normalize(n);
+                    const Vec3 vv = normalize(cam.eye - wpos);
+                    if (dot(nn, vv) < 0.0f) nn = -nn;
+                    const float coverage = surface_coverage(mat, nn, vv);
                     if (shine_on && ((o.shine.slot_mask >> mesh_material_slot(v[0].face)) & 1u)) {
                         const Vec3 opos = (v[0].opos * a + v[1].opos * b + v[2].opos * c) * s;
                         const float sp = shine_profile(opos, shine_dir, shine_c, o.shine.width, o.shine.softness);
@@ -601,10 +606,11 @@ int main(int argc, char** argv) {
                     if (mode == 0) {
                         p.depth = z;
                         p.color = col;
-                        p.alpha = 1.0f;
+                        p.alpha = coverage;
                     } else {
-                        p.color = col * opacity + p.color * (1.0f - opacity);
-                        p.alpha = opacity + p.alpha * (1.0f - opacity);
+                        const float cover_a = opacity * coverage;
+                        p.color = col * opacity + p.color * (1.0f - cover_a);
+                        p.alpha = cover_a + p.alpha * (1.0f - cover_a);
                     }
                 }
             }
