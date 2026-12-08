@@ -17,6 +17,7 @@ add_library(text3d_core STATIC
   src/mesh.cpp
   src/outline.cpp
   src/pbr.cpp
+  src/preset_file.cpp
   src/render_order.cpp
   src/shading.cpp
   src/shine.cpp

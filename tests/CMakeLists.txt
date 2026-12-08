@@ -18,6 +18,7 @@ add_executable(text3d_core_tests
   test_math.cpp
   test_mesh.cpp
   test_outline.cpp
+  test_preset_file.cpp
   test_pbr.cpp
   test_render_order_raster.cpp
   test_shine.cpp

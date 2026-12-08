@@ -39,10 +39,12 @@
 #include "env_loader.hpp"
 #include "gpu_text_mesh.hpp"
 #include "material_items.hpp"
+#include "preset_io.hpp"
 #include "text3d/alias.hpp"
 #include "text3d/bevel.hpp"
 #include "text3d/camera.hpp"
 #include "text3d/gradient.hpp"
+#include "text3d/preset_file.hpp"
 #include "text3d/iridescence.hpp"
 #include "text3d/surface_pattern.hpp"
 #include "text3d/text_animator.hpp"
@@ -578,6 +580,13 @@ auto glow_color_item = FILTER_ITEM_COLOR(L"発光::色", 0xffa040);
 auto glow_target_item = FILTER_ITEM_SELECT(L"発光::当てる所", 0, iridescence_target_list);
 auto glow_pulse_speed_item = FILTER_ITEM_TRACK(L"発光::点滅の速さ(回/秒)", 0.0, 0.0, 30.0, 0.01, L"点滅しない");
 auto glow_pulse_depth_item = FILTER_ITEM_TRACK(L"発光::点滅の深さ(%)", 60.0, 0.0, 100.0, 0.1);
+// 質感プリセット: 質感・ライティング・演出の設定をファイルに保存し、別のオブジェクトで読み込む
+void save_preset_clicked(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR item);
+void load_preset_clicked(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR item);
+auto group_preset = FILTER_ITEM_GROUP(L"質感プリセット", false);
+auto preset_with_shape_item = FILTER_ITEM_CHECK(L"プリセット::形と縁取りの太さも", false);
+auto preset_save_item = FILTER_ITEM_BUTTON(L"プリセットを保存", save_preset_clicked);
+auto preset_load_item = FILTER_ITEM_BUTTON(L"プリセットを読み込む", load_preset_clicked);
 auto glow_color_hide = FILTER_ITEM_HIDE_RULE(L"発光::色", L"発光::色の取り方", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL,
                                              static_cast<int>(TextGlowColor::Surface));
 
@@ -692,6 +701,7 @@ void* items[] = {
     &group_iridescence, &iri_strength_item, &iri_thickness_item, &iri_variation_item, &iri_scale_item, &iri_target_item,
     &group_text_glow, &glow_strength_item, &glow_mode_item, &glow_color_item, &glow_target_item, &glow_pulse_speed_item,
     &glow_pulse_depth_item,
+    &group_preset, &preset_with_shape_item, &preset_save_item, &preset_load_item,
     &group_anim, &anim_enable_item, &anim_duration_item, &anim_start_item, &anim_unit_item,
     &anim_order_item, &anim_overlap_item, &anim_easing_item, &anim_curve_item, &anim_seed_item, &anim_x_item, &anim_y_item, &anim_z_item,
     &anim_rx_item, &anim_ry_item, &anim_rz_item, &anim_scale_item, &anim_opacity_item,
@@ -761,6 +771,112 @@ std::shared_ptr<const EnvMips> resolve_environment(Instance* inst) {
         }
     }
     return er.env;
+}
+
+// ---- 質感プリセット ----
+
+// プリセットに入れる項目の名前。with_shape なら文字のベベル・縁取りの数と太さなどの形も
+std::vector<LPCWSTR> preset_item_names(bool with_shape) {
+    std::vector<LPCWSTR> n;
+    if (with_shape) {
+        for (LPCWSTR x : {depth_item.name, bevel_profile_item.name, bevel_sides_item.name, bevel_width_item.name,
+                          bevel_depth_item.name, bevel_segments_item.name, bevel_quality_item.name, border_count_item.name,
+                          border_join_item.name}) {
+            n.push_back(x);
+        }
+    }
+    for (LPCWSTR x : {face_material_item.name, side_material_item.name, roughness_item.name, gradient_enable_item.name,
+                      gradient_colors_item.name, gradient_blend_item.name, gradient_range_item.name, gradient_angle_item.name}) {
+        n.push_back(x);
+    }
+    for (const BorderItems& b : border_items) {
+        if (with_shape) {
+            for (LPCWSTR x : {b.width.name, b.step_back.name, b.thickness.name, b.bevel.name, b.bevel_profile.name}) n.push_back(x);
+        }
+        for (LPCWSTR x : {b.material.name, b.color.name, b.glow.name}) n.push_back(x);
+    }
+    for (LPCWSTR x : {exposure_item.name, env_kind_item.name, env_file_item.name, env_intensity_item.name, env_rotation_item.name,
+                      key_light_item.name, bloom_intensity_item.name, bloom_threshold_item.name, bloom_scatter_item.name,
+                      glint_intensity_item.name, glint_threshold_item.name, glint_rays_item.name, glint_angle_item.name,
+                      glint_length_item.name, glint_spacing_item.name, shine_strength_item.name, shine_position_item.name,
+                      shine_duration_item.name, shine_delay_item.name, shine_interval_item.name, shine_angle_item.name,
+                      shine_width_item.name, shine_softness_item.name, shine_color_item.name, shine_target_item.name,
+                      scan_strength_item.name, scan_mode_item.name, scan_position_item.name, scan_duration_item.name,
+                      scan_delay_item.name, scan_interval_item.name, scan_width_item.name, scan_softness_item.name,
+                      scan_count_item.name, scan_direction_item.name, scan_color_item.name, scan_target_item.name,
+                      iri_strength_item.name, iri_thickness_item.name, iri_variation_item.name, iri_scale_item.name,
+                      iri_target_item.name, glow_strength_item.name, glow_mode_item.name, glow_color_item.name,
+                      glow_target_item.name, glow_pulse_speed_item.name, glow_pulse_depth_item.name}) {
+        n.push_back(x);
+    }
+    for (const PatternItems& p : pattern_items) {
+        for (LPCWSTR x : {p.type.name, p.target.name, p.strength.name, p.scale.name, p.angle.name, p.color.name}) n.push_back(x);
+    }
+    return n;
+}
+
+void save_preset_clicked(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR) {
+    try {
+        if (!edit || !object || !edit->get_object_item_value) return;
+        PresetFile preset;
+        const bool with_shape = preset_with_shape_item.value;
+        preset.kind = with_shape ? "material+shape" : "material";
+        int missing = 0;
+        for (LPCWSTR name : preset_item_names(with_shape)) {
+            const LPCSTR v = edit->get_object_item_value(object, effect, name);  // 次の呼び出しまで有効なので、すぐ写す
+            if (v) {
+                preset.entries.push_back({win::to_utf8(name), v});
+            } else {
+                ++missing;
+            }
+        }
+        std::wstring path;
+        if (!win::choose_preset_to_save(GetActiveWindow(), path)) return;
+        if (!win::write_file_bytes(path, write_preset_file(preset))) {
+            log_warn(L"[text3d_b] プリセットを保存できません: " + path);
+            return;
+        }
+        log_info(format(L"[text3d_b] プリセットを保存しました (%zu 項目、読めなかった項目 %d): ", preset.entries.size(), missing) + path);
+    } catch (...) {
+        log_warn(L"[text3d_b] プリセットの保存で例外が発生しました");
+    }
+}
+
+void load_preset_clicked(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR) {
+    try {
+        if (!edit || !object || !edit->set_object_item_value) return;
+        std::wstring path;
+        if (!win::choose_preset_to_open(GetActiveWindow(), path)) return;
+        std::string bytes;
+        PresetFile preset;
+        std::string err;
+        if (!win::read_file_bytes(path, bytes)) {
+            log_warn(L"[text3d_b] プリセットを読めません: " + path);
+            return;
+        }
+        if (!parse_preset_file(bytes, preset, &err)) {
+            log_warn(L"[text3d_b] プリセットを読めません (" + win::from_utf8(err) + L"): " + path);
+            return;
+        }
+        // 質感・形の項目だけを入れる (文字列・フォント・文字アニメなどは、ファイルに書いてあっても変えない)
+        const std::vector<LPCWSTR> allowed = preset_item_names(true);
+        int applied = 0, skipped = 0, failed = 0;
+        for (const PresetEntry& e : preset.entries) {
+            const std::wstring key = win::from_utf8(e.key);
+            const bool ok_key = std::any_of(allowed.begin(), allowed.end(), [&](LPCWSTR a) { return key == a; });
+            if (!ok_key) {
+                ++skipped;
+            } else if (edit->set_object_item_value(object, effect, key.c_str(), e.value.c_str())) {
+                ++applied;
+            } else {
+                ++failed;
+            }
+        }
+        log_info(format(L"[text3d_b] プリセットを読み込みました (入れた %d、対象外 %d、入れられなかった %d): ", applied, skipped, failed) +
+                 path);
+    } catch (...) {
+        log_warn(L"[text3d_b] プリセットの読み込みで例外が発生しました");
+    }
 }
 
 void* func_create(int64_t) {
@@ -1148,7 +1264,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.15.0 (text glow)",
+    L"text3d_b v0.16.0 (presets)",
     items,
     func_proc_video,
     nullptr,
@@ -1623,7 +1739,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.15.0 (text glow)",
+    L"text3d_b v0.16.0 (presets)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

@@ -154,6 +154,7 @@ B方式の明るさの式は core の `lighting` (`shade_surface`) が基準で�
 - フェーズB4j (虹色の映り込み): [docs/phaseB4j-iridescence.md](docs/phaseB4j-iridescence.md)
 - フェーズB4k (映り込みの環境の切り替え): [docs/phaseB4k-environment.md](docs/phaseB4k-environment.md)
 - フェーズB4l (文字本体の発光): [docs/phaseB4l-text-glow.md](docs/phaseB4l-text-glow.md)
+- フェーズB4m (質感プリセットの保存・読み込み): [docs/phaseB4m-presets.md](docs/phaseB4m-presets.md)
 
 ## フェーズ0 の検証
 
