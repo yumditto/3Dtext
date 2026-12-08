@@ -196,6 +196,8 @@ struct Options {
     // すき間の陰り: --ao 強さ(0〜1)[,範囲px]
     AoParams ao;
     std::string out = "preview.ppm";
+    // 項目を少しずつ動かしたときの形の作り直しの時間を測る (size / depth / bevel-width / bevel-depth / borderN)
+    std::string bench;
 };
 
 bool preset_by_name(const std::string& name, MaterialPreset& out) {
@@ -573,6 +575,7 @@ bool parse(int argc, char** argv, Options& o) {
             }
         }
         else if (k == "--out") o.out = next();
+        else if (k == "--bench") o.bench = next();
         else {
             std::fprintf(stderr, "unknown option %s\n", k.c_str());
             return false;
@@ -645,6 +648,38 @@ int main(int argc, char** argv) {
     const bool animated = o.progress >= 0.0f;
     mp.borders_per_glyph = animated && o.anim_unit != "whole";
     const std::u32string text32 = utf8_to_utf32(o.text);
+    if (!o.bench.empty()) {
+        // プラグインで項目をドラッグしたときと同じく、値を少しずつ変えて 20 回作り直す (作り置きあり/なし)
+        constexpr int kSteps = 20;
+        const auto measure = [&](bool use_cache) {
+            TextMeshCache cache;
+            build_text_mesh(text32, source, mp, &cache);
+            double total = 0.0;
+            for (int i = 1; i <= kSteps; ++i) {
+                TextMeshParams p = mp;
+                const float d = 0.1f * static_cast<float>(i);
+                float size = o.size;
+                if (o.bench == "size") size += d;
+                else if (o.bench == "depth") p.extrude.depth += d;
+                else if (o.bench == "bevel-width") p.extrude.bevel.width += d;
+                else if (o.bench == "bevel-depth") p.extrude.bevel.depth += d;
+                else if (o.bench.rfind("border", 0) == 0) {
+                    const auto n = static_cast<size_t>(std::max(1, std::atoi(o.bench.c_str() + 6)));
+                    if (n <= p.borders.layers.size()) p.borders.layers[n - 1].width += d;
+                }
+                FreeTypeGlyphSource src(o.font.c_str(), size, o.embolden, tolerance);
+                const auto t = std::chrono::steady_clock::now();
+                const TextMesh m = build_text_mesh(text32, src, p, use_cache ? &cache : nullptr);
+                total += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+                if (m.empty()) std::fprintf(stderr, "empty mesh\n");
+            }
+            return total / kSteps;
+        };
+        const double without = measure(false);
+        const double with = measure(true);
+        std::fprintf(stderr, "bench %s: 1回あたり 作り置きなし %.1fms / あり %.1fms\n", o.bench.c_str(), without, with);
+        return 0;
+    }
     const TextMesh mesh = build_text_mesh(text32, source, mp);
     TriangleList tris;
     std::size_t opaque_count = 0;  // 先頭から不透明な頂点の数 (後ろは半透明の文字)

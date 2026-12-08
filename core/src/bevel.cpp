@@ -13,6 +13,7 @@
 #include <tesselator.h>
 
 #include "text3d/contour_loop.hpp"
+#include "text3d/parallel.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -493,27 +494,52 @@ BevelShape build_bevel_shape(const FlatShape& shape, const std::vector<float>& i
         base.push_back(std::move(path));
     }
 
-    std::uint16_t outer_level = 0;
-    float outer_inset = 0.0f;
-    for (std::uint16_t level = 1; level < levels; ++level) {
-        const float inset = insets[level];
-        if (!std::isfinite(inset)) return {};
-        const bool is_last = level + 1 == levels;
-        // 近すぎる段は飛ばす (最後の段との間も空ける)
-        if (!is_last && (inset - outer_inset < kMinInsetStep || last_inset - inset < kMinInsetStep)) continue;
-        std::vector<Contour> inner = inset_ring(base, inset);
-        const auto segment = static_cast<std::uint8_t>(std::min<int>(outer_level, 255));
-        if (!add_band(bevel, insets, outer, outer_level, inner, level, segment, cos_limit, loops)) return {};
-        if (inner.empty()) break;  // 線が細くてここで消えた。帯は平らな山として閉じている
-        if (is_last) {
-            Outline o;
-            o.contours = inner;
-            o.fill_rule = FillRule::NonZero;
-            bevel.face = tessellate(o);
+    // 使う段 (近すぎる段は飛ばす。最後の段との間も空ける)。どの段を使うかは insets だけで決まる
+    std::vector<std::uint16_t> used_levels;
+    {
+        float outer_inset = 0.0f;
+        for (std::uint16_t level = 1; level < levels; ++level) {
+            const float inset = insets[level];
+            if (!std::isfinite(inset)) return {};
+            const bool is_last = level + 1 == levels;
+            if (!is_last && (inset - outer_inset < kMinInsetStep || last_inset - inset < kMinInsetStep)) continue;
+            used_levels.push_back(level);
+            outer_inset = inset;
         }
-        outer = std::move(inner);
-        outer_level = level;
-        outer_inset = inset;
+    }
+    // 段ごとの輪郭は元の輪郭から直接ずらすので、互いに独立。コアに分けて作る
+    const size_t n = used_levels.size();
+    std::vector<std::vector<Contour>> rings(n);
+    parallel_for(n, [&](size_t i) { rings[i] = inset_ring(base, insets[used_levels[i]]); });
+    // 線が細くて消えた段まで使う (そこで帯は平らな山として閉じている)
+    size_t band_count = n;
+    for (size_t i = 0; i < n; ++i) {
+        if (rings[i].empty()) {
+            band_count = i + 1;
+            break;
+        }
+    }
+    // 隣り合う段の間の帯も互いに独立。帯ごとに作ってから、外側から順につなぐ (1 つずつ作ったときと同じ並び)
+    std::vector<BevelShape> bands(band_count);
+    std::vector<char> band_ok(band_count, 0);
+    parallel_for(band_count, [&](size_t i) {
+        const std::vector<Contour>& outer_ring = i == 0 ? outer : rings[i - 1];
+        const std::uint16_t outer_level = i == 0 ? 0 : used_levels[i - 1];
+        const auto segment = static_cast<std::uint8_t>(std::min<int>(outer_level, 255));
+        band_ok[i] = static_cast<char>(
+            add_band(bands[i], insets, outer_ring, outer_level, rings[i], used_levels[i], segment, cos_limit, loops));
+    });
+    for (size_t i = 0; i < band_count; ++i) {
+        if (!band_ok[i]) return {};
+        bevel.band.insert(bevel.band.end(), bands[i].band.begin(), bands[i].band.end());
+        bevel.band_segment.insert(bevel.band_segment.end(), bands[i].band_segment.begin(), bands[i].band_segment.end());
+    }
+    // 最後の段まで残っていれば、その輪郭で前面を作る
+    if (band_count == n && n > 0 && !rings[n - 1].empty() && used_levels[n - 1] + 1 == levels) {
+        Outline o;
+        o.contours = rings[n - 1];
+        o.fill_rule = FillRule::NonZero;
+        bevel.face = tessellate(o);
     }
     if (bevel.band.empty()) return {};
     bevel.levels = levels;

@@ -1,9 +1,13 @@
 #include <doctest.h>
 
+#include <atomic>
 #include <map>
+#include <stdexcept>
+#include <vector>
 
 #include "test_helpers.hpp"
 #include "text3d/math.hpp"
+#include "text3d/parallel.hpp"
 #include "text3d/render_order.hpp"
 #include "text3d/shading.hpp"
 #include "text3d/text_mesh.hpp"
@@ -194,4 +198,123 @@ TEST_CASE("build_text_mesh: 動かす前の位置と文字の外接矩形を頂�
             CHECK(v.rest.z == v.pos.z);
         }
     }
+}
+
+namespace {
+
+bool same_vertices(const TriangleList& a, const TriangleList& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const MeshVertex& x = a[i];
+        const MeshVertex& y = b[i];
+        const bool same = x.pos.x == y.pos.x && x.pos.y == y.pos.y && x.pos.z == y.pos.z && x.normal.x == y.normal.x &&
+                          x.normal.y == y.normal.y && x.normal.z == y.normal.z && x.face.group == y.face.group &&
+                          x.face.segment == y.face.segment && x.face.layer == y.face.layer &&
+                          x.bevel_arc == y.bevel_arc && x.contour_loop == y.contour_loop && x.rest.x == y.rest.x &&
+                          x.rest.y == y.rest.y && x.rest.z == y.rest.z && x.glyph_lo_x == y.glyph_lo_x &&
+                          x.glyph_hi_y == y.glyph_hi_y;
+        if (!same) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+TEST_CASE("build_text_mesh: 作り置きを使っても結果は同じで、変わった部分だけ作り直す") {
+    FakeGlyphs src;
+    TextMeshParams base = params();
+    base.extrude.bevel = {BevelSides::Front, BevelProfile::Round, 3.0f, 3.0f, 4};
+    BorderLayerParams lp;
+    lp.width = 5.0f;
+    lp.bevel = {BevelSides::Front, BevelProfile::Round, 1.5f, 1.5f, 3};
+    base.borders.layers = {lp, lp, lp};
+
+    TextMeshCache cache;
+    const auto check_same = [&](const TextMeshParams& p, const std::u32string& text) {
+        FakeGlyphs fresh_src;
+        const TextMesh expected = build_text_mesh(text, fresh_src, p);
+        const TextMesh got = build_text_mesh(text, src, p, &cache);
+        CHECK(got.triangle_count == expected.triangle_count);
+        CHECK(same_vertices(concat_triangles(got), concat_triangles(expected)));
+        CHECK(got.borders.size() == expected.borders.size());
+    };
+
+    check_same(base, U"O#O?");
+    CHECK(cache.rebuilt_shapes == 3);
+    CHECK(cache.borders.rebuilt_2d == 3);
+
+    // ベベルの深さ・奥行き: 文字の 2D も縁取りの 2D も作り直さない
+    TextMeshParams p = base;
+    p.extrude.bevel.depth = 5.0f;
+    p.extrude.depth = 26.0f;
+    check_same(p, U"O#O?");
+    CHECK(cache.rebuilt_shapes == 0);
+    CHECK(cache.rebuilt_bevels == 0);
+    CHECK(cache.borders.rebuilt_2d == 0);
+    CHECK(cache.borders.rebuilt_3d == 3);
+
+    // 文字のベベルの幅: 文字のベベルだけ作り直し、縁取りはそのまま
+    p.extrude.bevel.width = 2.0f;
+    check_same(p, U"O#O?");
+    CHECK(cache.rebuilt_shapes == 0);
+    CHECK(cache.rebuilt_bevels == 3);
+    CHECK(cache.borders.rebuilt_2d == 0);
+    CHECK(cache.borders.rebuilt_3d == 0);
+
+    // 2 本目の縁の太さ: 2 本目と 3 本目だけ
+    p.borders.layers[1].width = 7.0f;
+    check_same(p, U"O#O?");
+    CHECK(cache.rebuilt_bevels == 0);
+    CHECK(cache.borders.rebuilt_2d == 2);
+
+    // 3 本目の奥ずらし: 3 本目の 3D だけ
+    p.borders.layers[2].step_back = 4.0f;
+    check_same(p, U"O#O?");
+    CHECK(cache.borders.rebuilt_2d == 0);
+    CHECK(cache.borders.rebuilt_3d == 1);
+
+    // 2 本目を無くす → 3 本目は土台が変わるので作り直す。
+    // 戻すと 2 本目は残っていた前回のもの、3 本目は土台がまた変わるので作り直す
+    p.borders.layers[1].width = 0.0f;
+    check_same(p, U"O#O?");
+    CHECK(cache.borders.rebuilt_2d == 1);
+    p.borders.layers[1].width = 7.0f;
+    check_same(p, U"O#O?");
+    CHECK(cache.borders.rebuilt_2d == 1);
+
+    // 字間・文字列: 文字の形は使い回し、つながった縁取りは作り直す
+    p.layout.letter_spacing = 3.0f;
+    check_same(p, U"O#O?");
+    CHECK(cache.rebuilt_shapes == 0);
+    CHECK(cache.borders.rebuilt_2d == 3);
+    check_same(p, U"?O");
+    CHECK(cache.rebuilt_shapes == 0);
+    CHECK(cache.glyphs.size() == 2);  // 使わなくなった '#' は捨てる
+
+    // 文字ごとの縁取り (文字アニメ用) も同じ
+    p.borders_per_glyph = true;
+    check_same(p, U"O#O?");
+    p.borders.layers[0].width = 3.0f;
+    check_same(p, U"O#O?");
+    p.extrude.bevel.width = 2.5f;
+    check_same(p, U"O#O?");
+    CHECK(cache.glyphs.at(U'O').borders.rebuilt_2d == 0);
+}
+
+TEST_CASE("parallel_for: すべての添字を 1 回ずつ行い、例外は投げ直す") {
+    std::vector<int> hits(1000, 0);
+    std::atomic<int> total{0};
+    parallel_for(hits.size(), [&](size_t i) {
+        hits[i] += 1;
+        total += 1;
+    });
+    CHECK(total.load() == 1000);
+    bool all_once = true;
+    for (int h : hits) all_once = all_once && h == 1;
+    CHECK(all_once);
+    parallel_for(0, [](size_t) { FAIL("呼ばれない"); });
+    CHECK_THROWS_AS(parallel_for(50, [](size_t i) {
+                        if (i == 17) throw std::runtime_error("x");
+                    }),
+                    std::runtime_error);
 }

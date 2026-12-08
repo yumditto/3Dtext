@@ -45,7 +45,8 @@ std::wstring GpuTextParams::key() const {
     return k + font + L'\x1f' + text;
 }
 
-GpuTextMesh build_gpu_text_mesh(EDIT_SECTION* edit, IDWriteFactory2* factory, const GpuTextParams& params) {
+GpuTextMesh build_gpu_text_mesh(EDIT_SECTION* edit, IDWriteFactory2* factory, const GpuTextParams& params,
+                                TextMeshCache* cache) {
     const auto t0 = std::chrono::steady_clock::now();
     GpuTextMesh out;
 
@@ -78,7 +79,12 @@ GpuTextMesh build_gpu_text_mesh(EDIT_SECTION* edit, IDWriteFactory2* factory, co
     mp.borders_per_glyph = params.borders_per_glyph;
 
     out.text = utf16_to_utf32(to_u16(params.text));
-    auto mesh = std::make_shared<TextMesh>(build_text_mesh(out.text, source, mp));
+    auto mesh = std::make_shared<TextMesh>(build_text_mesh(out.text, source, mp, cache));
+    if (cache) {
+        out.rebuilt_shapes = cache->rebuilt_shapes;
+        out.rebuilt_bevels = cache->rebuilt_bevels;
+        out.rebuilt_borders = cache->borders.rebuilt_2d;
+    }
     out.vertices = to_gpu_vertices(concat_triangles(*mesh));
     out.bounds = mesh->bounds;
     out.mesh = std::move(mesh);
