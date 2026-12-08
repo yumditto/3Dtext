@@ -66,7 +66,40 @@ std::vector<Contour> offset_region(const std::vector<Contour>& region, float dis
 // 領域 a から領域 b を引いた輪郭
 std::vector<Contour> subtract_region(const std::vector<Contour>& a, const std::vector<Contour>& b);
 
+// build_borders() の作り置き。パラメーターを少しずつ変えて何度も作るとき (プラグインの調整中) に渡すと、
+// 変わっていない縁は前回の結果を使い、変わった縁とその外側の縁だけ作り直す。
+//   - 2D (外形・三角形分割・ベベルの 2D): 内側の外形・太さ・角・ベベルの形/幅/段数が同じなら使い回す
+//   - 3D (押し出し・見える輪・溝の壁): 2D に加えて厚み・奥ずらし・ベベルの深さ・内側の z が同じなら使い回す
+// 比べるのは値そのもの (輪郭は全点) なので、結果は作り置きなしと同じ
+struct BorderBuildCache {
+    struct Layer {
+        bool has_2d = false;
+        std::vector<Contour> inner;  // この縁の土台にした外形
+        BorderLayerParams params;
+        float smooth_angle_deg = 0.0f;
+        std::vector<Contour> footprint;
+        FlatShape shape;
+        BevelShape bevel;
+        bool has_3d = false;
+        float base_depth = 0.0f;
+        ExtrudeZ inner_z;
+        BorderLayerMesh result;
+    };
+    bool has_base = false;
+    std::vector<Contour> base_boundaries;
+    std::vector<Contour> merged;  // base_boundaries を合わせた外形
+    std::vector<Layer> layers;    // 縁の番号 - 1 ごと
+    // 直近の build_borders() で作り直した数 (テスト・ログ用)
+    int rebuilt_2d = 0;
+    int rebuilt_3d = 0;
+};
+
 // 縁を内側から順に作る。太さが kMinBorderWidth 未満の縁は飛ばす (layer の番号は詰めない)
-std::vector<BorderLayerMesh> build_borders(const BorderBase& base, const BorderParams& params);
+// cache を渡すと、前回から変わっていない部分を使い回す (結果は渡さないときと同じ)
+std::vector<BorderLayerMesh> build_borders(const BorderBase& base, const BorderParams& params,
+                                           BorderBuildCache* cache = nullptr);
+
+// 輪郭の集まりが全点まで同じか
+bool same_contours(const std::vector<Contour>& a, const std::vector<Contour>& b);
 
 }  // namespace text3d

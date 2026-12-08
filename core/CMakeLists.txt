@@ -16,6 +16,7 @@ add_library(text3d_core STATIC
   src/math.cpp
   src/mesh.cpp
   src/outline.cpp
+  src/parallel.cpp
   src/pbr.cpp
   src/render_order.cpp
   src/shading.cpp
@@ -33,4 +34,7 @@ target_include_directories(text3d_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/includ
 target_compile_features(text3d_core PUBLIC cxx_std_20)
 # libtess2 / Clipper2 は実装の詳細なので公開しない
 target_link_libraries(text3d_core PRIVATE text3d_libtess2 text3d_clipper2)
+# 形の作成を複数のスレッドで行う (parallel.cpp)
+find_package(Threads REQUIRED)
+target_link_libraries(text3d_core PUBLIC Threads::Threads)
 text3d_configure_target(text3d_core)

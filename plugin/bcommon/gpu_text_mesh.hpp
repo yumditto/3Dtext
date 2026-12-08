@@ -49,9 +49,15 @@ struct GpuTextMesh {
     bool host_font = false;  // get_font() で見つかったか
     bool ok = false;
     double build_ms = 0.0;
+    // 作り置き (cache) を渡したとき、作り直した数 (ログ用)
+    int rebuilt_shapes = 0;   // 文字の三角形分割
+    int rebuilt_bevels = 0;   // 文字のベベルの 2D
+    int rebuilt_borders = 0;  // 縁取りの 2D (外形・ベベル)
 };
 
-// edit が nullptr ならシステムのフォントだけで探す
-GpuTextMesh build_gpu_text_mesh(EDIT_SECTION* edit, IDWriteFactory2* factory, const GpuTextParams& params);
+// edit が nullptr ならシステムのフォントだけで探す。
+// cache を渡すと、前回から変わっていない文字の形・ベベル・縁取りを使い回す (項目を動かしている間を軽くする)
+GpuTextMesh build_gpu_text_mesh(EDIT_SECTION* edit, IDWriteFactory2* factory, const GpuTextParams& params,
+                                TextMeshCache* cache = nullptr);
 
 }  // namespace text3d::win

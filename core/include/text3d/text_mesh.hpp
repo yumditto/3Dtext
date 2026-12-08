@@ -4,6 +4,7 @@
 // 字形の取得 (DirectWrite など) は GlyphSource として外から渡す。コアは Windows に依存しない
 #include <cstddef>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "text3d/border.hpp"
@@ -55,8 +56,33 @@ struct TextMesh {
     bool empty() const { return glyphs.empty() && borders.empty(); }
 };
 
+// build_text_mesh() の作り置き。プラグインで項目を動かすたびに作り直すとき、変わっていない部分を使い回す:
+//   - 文字ごとの三角形分割・ベベルの 2D: アウトライン (全点) とベベルの形/幅/段数/角の角度が同じなら前回のもの
+//     (ベベルの深さ・奥行きは押し出しだけなので、2D は作り直さない)
+//   - 縁取り: BorderBuildCache (変わった縁とその外側だけ作り直す)
+// 比べるのは値そのものなので、結果は作り置きなしと同じ。直近の文字列で使った文字だけ残す
+struct TextMeshCache {
+    struct Glyph {
+        Outline outline;
+        bool has_shape = false;
+        FlatShape shape;
+        bool has_bevel = false;
+        BevelParams bevel_params;  // bevel を作ったときの値 (深さは見ない)
+        float smooth_angle_deg = 0.0f;
+        BevelShape bevel;
+        BorderBuildCache borders;  // 文字ごとの縁取り (borders_per_glyph のとき)
+    };
+    std::unordered_map<char32_t, Glyph> glyphs;
+    BorderBuildCache borders;  // 全文字でつながった縁取り
+    // 直近の build_text_mesh() で作り直した文字の数 (三角形分割・ベベルの 2D。テスト・ログ用)
+    int rebuilt_shapes = 0;
+    int rebuilt_bevels = 0;
+};
+
 // 頂点に「動かす前の位置」(rest) と文字の外接矩形を付け、letters_bounds を求める (build_text_mesh() が最後に呼ぶ)
 void stamp_rest_positions(TextMesh& mesh);
-TextMesh build_text_mesh(std::u32string_view text, GlyphSource& source, const TextMeshParams& params);
+// cache を渡すと前回から変わっていない部分を使い回す (結果は渡さないときと同じ)
+TextMesh build_text_mesh(std::u32string_view text, GlyphSource& source, const TextMeshParams& params,
+                         TextMeshCache* cache = nullptr);
 
 }  // namespace text3d

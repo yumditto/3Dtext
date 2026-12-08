@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <vector>
 
 #include "test_helpers.hpp"
 #include "text3d/contour_loop.hpp"
@@ -63,6 +65,50 @@ TEST_CASE("loop_unwrap と ContourLoopMap") {
     CHECK(map.lookup({11, 5}) == doctest::Approx(0.375f));  // 右の辺の真ん中
     CHECK(map.lookup({1, 9}) == doctest::Approx(0.75f).epsilon(0.03));
     CHECK(map.lookup({-0.5f, 0.2f}) > 0.9f);  // 左の辺の上の端 (1 の手前)
+}
+
+TEST_CASE("ContourLoopMap: 格子で探しても全部の辺を調べたときと同じ結果") {
+    // 星形・穴・細かい円を混ぜた輪郭で、内外の点を比べる
+    std::vector<Contour> contours;
+    Contour star;
+    for (int i = 0; i < 400; ++i) {
+        const float a = static_cast<float>(i) * 6.2831853f / 400.0f;
+        const float r = (i % 2 == 0) ? 120.0f : 70.0f + static_cast<float>(i % 7);
+        star.push_back({200.0f + r * std::cos(a), 150.0f + r * std::sin(a)});
+    }
+    contours.push_back(star);
+    contours.push_back(reversed(square(180, 130, 40)));
+    Contour circle;
+    for (int i = 0; i < 900; ++i) {
+        const float a = static_cast<float>(i) * 6.2831853f / 900.0f;
+        circle.push_back({520.0f + 30.0f * std::cos(a), 60.0f + 30.0f * std::sin(a)});
+    }
+    contours.push_back(circle);
+    contours.push_back(square(0, 0, 0.5f));  // ごく小さい輪郭
+    const ContourLoopMap map(contours);
+    std::uint32_t seed = 12345;
+    const auto rnd = [&seed](float lo, float hi) {
+        seed = seed * 1664525u + 1013904223u;
+        return lo + (hi - lo) * static_cast<float>(seed >> 8) / static_cast<float>(1u << 24);
+    };
+    int checked = 0;
+    for (int i = 0; i < 4000; ++i) {
+        const Vec2 p{rnd(-100.0f, 700.0f), rnd(-100.0f, 400.0f)};
+        float pa = -1.0f, pb = -1.0f;
+        const float a = map.lookup(p, &pa);
+        const float b = map.lookup_exhaustive(p, &pb);
+        CHECK(a == b);
+        CHECK(pa == pb);
+        ++checked;
+    }
+    // 輪郭の頂点そのもの (距離 0 で辺 2 本が同点) も同じ辺を選ぶ
+    for (const auto& c : contours) {
+        for (const Vec2 v : c) {
+            CHECK(map.lookup(v) == map.lookup_exhaustive(v));
+        }
+    }
+    CHECK(checked == 4000);
+    CHECK(ContourLoopMap({}).lookup({1, 2}) == 0.0f);
 }
 
 TEST_CASE("extrude: 側面とベベルは輪郭に沿った位置を持ち、三角形の中で継ぎ目をまたがない") {

@@ -707,6 +707,8 @@ struct Instance {
     std::wstring text_key;
     std::shared_ptr<const MeshSource> source = std::make_shared<MeshSource>();
     std::uint64_t version = 0;
+    // 文字の形・ベベル・縁取りの作り置き。項目を動かしたとき、変わった部分だけ作り直す
+    TextMeshCache mesh_cache;
     AnimCache anim_cache;
     OBJECT_HANDLE handle = nullptr;
     std::wstring last_log;
@@ -961,10 +963,11 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         std::wstring key = tp.key();
         if (key != inst->text_key) {
             inst->text_key = std::move(key);
-            win::GpuTextMesh mesh = win::build_gpu_text_mesh(video->edit, g_dwrite.Get(), tp);
+            win::GpuTextMesh mesh = win::build_gpu_text_mesh(video->edit, g_dwrite.Get(), tp, &inst->mesh_cache);
             if (log_item.value) {
-                log_info(format(L"[text3d_b] メッシュ作成 triangles=%zu time=%.1fms host_font=%d", mesh.vertices.size() / 3,
-                                mesh.build_ms, mesh.host_font ? 1 : 0));
+                log_info(format(L"[text3d_b] メッシュ作成 triangles=%zu time=%.1fms host_font=%d 作り直し: 文字の形=%d ベベル=%d 縁取り=%d",
+                                mesh.vertices.size() / 3, mesh.build_ms, mesh.host_font ? 1 : 0, mesh.rebuilt_shapes,
+                                mesh.rebuilt_bevels, mesh.rebuilt_borders));
             }
             auto source = std::make_shared<MeshSource>();
             source->rest = std::move(mesh.vertices);
