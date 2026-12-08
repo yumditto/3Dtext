@@ -47,6 +47,7 @@ struct TextMesh {
     // painter_order() (カメラなしの A方式) は縁取りを扱わない
     std::vector<ExtrudedGlyph> borders;
     Bounds bounds;                      // 全頂点の外接直方体。空なら 0
+    Bounds letters_bounds;              // 文字だけ (縁取りを除く) の外接直方体。グラデーションの「文字列全体」に使う
     TextLayout layout;
     std::size_t triangle_count = 0;
     std::size_t failed_glyphs = 0;      // アウトラインはあるのに三角形分割できなかった文字の数
@@ -54,6 +55,8 @@ struct TextMesh {
     bool empty() const { return glyphs.empty() && borders.empty(); }
 };
 
+// 頂点に「動かす前の位置」(rest) と文字の外接矩形を付け、letters_bounds を求める (build_text_mesh() が最後に呼ぶ)
+void stamp_rest_positions(TextMesh& mesh);
 TextMesh build_text_mesh(std::u32string_view text, GlyphSource& source, const TextMeshParams& params);
 
 }  // namespace text3d

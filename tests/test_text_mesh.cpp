@@ -164,3 +164,34 @@ TEST_CASE("build_text_mesh: 縁取りは全文字でつながった形で、外�
     for (const auto& v : m.glyphs[0].caps) CHECK(v.face.layer == 0);
     CHECK(concat_triangles(m).size() / 3 == m.triangle_count);
 }
+
+TEST_CASE("build_text_mesh: 動かす前の位置と文字の外接矩形を頂点に付ける") {
+    FakeGlyphs src;
+    TextMeshParams p = params();
+    BorderLayerParams lp;
+    lp.width = 4.0f;
+    p.borders.layers = {lp};
+    const TextMesh m = build_text_mesh(U"OA", src, p);
+    REQUIRE(m.glyphs.size() == 2);
+    REQUIRE(!m.borders.empty());
+    // 文字ごとの矩形は互いに違い、文字だけの範囲 letters_bounds に収まる
+    const MeshVertex& a = m.glyphs[0].caps.front();
+    const MeshVertex& b = m.glyphs[1].caps.front();
+    CHECK(a.glyph_lo_x < b.glyph_lo_x);
+    CHECK(a.glyph_hi_x - a.glyph_lo_x == doctest::Approx(30.0f));  // 'O' は 30px 角
+    CHECK(b.glyph_hi_x - b.glyph_lo_x == doctest::Approx(10.0f));  // それ以外は 10px 角
+    CHECK(m.letters_bounds.min.x == doctest::Approx(a.glyph_lo_x));
+    CHECK(m.letters_bounds.max.x == doctest::Approx(b.glyph_hi_x));
+    // 縁取りは文字全体の矩形 (縁取りの外形より内側)
+    const MeshVertex& e = m.borders[0].caps.front();
+    CHECK(e.glyph_lo_x == doctest::Approx(m.letters_bounds.min.x));
+    CHECK(e.glyph_hi_y == doctest::Approx(m.letters_bounds.max.y));
+    CHECK(m.bounds.min.x < m.letters_bounds.min.x);
+    // rest は作ったときの位置
+    for (const auto& g : m.glyphs) {
+        for (const MeshVertex& v : g.walls) {
+            CHECK(v.rest.x == v.pos.x);
+            CHECK(v.rest.z == v.pos.z);
+        }
+    }
+}

@@ -42,6 +42,21 @@ inline constexpr int kMaxBevelSteps = 8;  // 階段の段数の上限 (角ごと
 
 inline constexpr int kMaxBevelSegments = 32;
 
+// ベベルの精度 (段数を「自動」にしたときの細かさと、文字の曲線を折れ線にする細かさ)
+enum class BevelQuality {
+    Standard = 0,  // 従来どおり (曲線の許容誤差 0.25px、丸みは 4 段程度)
+    High = 1,      // 曲線 0.1px、丸みの 1 段あたりの曲がりを 9 度まで
+    Highest = 2,   // 曲線 0.04px、1 段あたり 6 度まで
+    Count,
+};
+// 文字の曲線を折れ線にするときの最大のずれ (px)
+float bevel_quality_curve_tolerance(BevelQuality quality);
+// 段数を自動で決める。断面の曲がりを 1 段あたりの角度で割った数を、1 段の長さが kMinAutoSegmentLength px 以上に
+// なるよう (細い・浅いベベルで段を増やしすぎないよう) 抑え、1〜kMaxBevelSegments に丸める。
+// 平らは 1、角のある形 (階段・二段・溝) は形で決まるので fallback をそのまま返す
+inline constexpr float kMinAutoSegmentLength = 0.4f;
+int auto_bevel_segments(BevelProfile profile, float width, float depth, BevelQuality quality, int fallback);
+
 struct BevelParams {
     BevelSides sides = BevelSides::None;
     BevelProfile profile = BevelProfile::Flat;

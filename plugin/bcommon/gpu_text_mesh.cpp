@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <iterator>
 
@@ -39,6 +40,8 @@ std::wstring GpuTextParams::key() const {
         k += buf;
     }
     if (borders_per_glyph) k += L"G|";
+    std::swprintf(buf, std::size(buf), L"T%.4f|", static_cast<double>(curve_tolerance));
+    k += buf;
     return k + font + L'\x1f' + text;
 }
 
@@ -56,8 +59,9 @@ GpuTextMesh build_gpu_text_mesh(EDIT_SECTION* edit, IDWriteFactory2* factory, co
     out.host_font = host_font != nullptr;
     if (!font) return out;
 
-    // 曲線の許容誤差は text3d.auf2 の既定値と同じ 0.25px
-    DWriteGlyphSource source(factory, font, params.size, 0.25f);
+    // 曲線の許容誤差 (「ベベルの精度」で決まる。標準は text3d.auf2 の既定値と同じ 0.25px)
+    const float tolerance = std::isfinite(params.curve_tolerance) ? std::clamp(params.curve_tolerance, 0.01f, 10.0f) : 0.25f;
+    DWriteGlyphSource source(factory, font, params.size, tolerance);
     if (!source.valid()) return out;
 
     TextMeshParams mp;

@@ -78,10 +78,19 @@ struct SceneConstants {
     std::uint32_t scan_count;
     float scan_pad[2];
     GpuPattern patterns[kMaxSurfacePatterns];  // 傷や模様
+    float grad_stops[kMaxGradientStops][4];    // 多色グラデーション: 色 (リニア) と位置 (0〜1)、位置の小さい順
+    float grad_dir[2];
+    std::uint32_t grad_count;  // 0 ならなし
+    std::uint32_t grad_mask;
+    float grad_whole[4];  // 「文字列全体」の範囲 (lo.x, lo.y, hi.x, hi.y)
+    std::uint32_t grad_blend;  // 0 掛ける, 1 置き換える
+    std::uint32_t grad_range;  // 0 文字列全体, 1 文字ごと
+    float grad_pad[2];
 };
 static_assert(kMeshMaterialSlots == 20, "scene.hlsl の materials[] の数と合わせる");
 static_assert(kMaxSurfacePatterns == 2, "scene.hlsl の patterns[] の数と合わせる");
-static_assert(sizeof(SceneConstants) == 176 + 48 * kMeshMaterialSlots + 48 + 48 + 32 * kMaxSurfacePatterns);
+static_assert(kMaxGradientStops == 8, "scene.hlsl の grad_stops[] の数と合わせる");
+static_assert(sizeof(SceneConstants) == 176 + 48 * kMeshMaterialSlots + 48 + 48 + 32 * kMaxSurfacePatterns + 16 * kMaxGradientStops + 48);
 
 GpuMaterial to_gpu(const PbrMaterial& m) {
     return {{m.base_color.x, m.base_color.y, m.base_color.z}, m.metallic, m.roughness,
@@ -286,7 +295,9 @@ std::uint32_t pack_face(FaceId f) {
 }
 
 GpuVertex to_gpu(const MeshVertex& v) {
-    return {v.pos.x, v.pos.y, v.pos.z, v.normal.x, v.normal.y, v.normal.z, pack_face(v.face), v.bevel_arc, v.contour_loop};
+    return {v.pos.x,     v.pos.y,     v.pos.z,      v.normal.x,   v.normal.y,   v.normal.z,
+            pack_face(v.face), v.bevel_arc, v.contour_loop, v.rest.x, v.rest.y, v.rest.z,
+            {v.glyph_lo_x, v.glyph_lo_y, v.glyph_hi_x, v.glyph_hi_y}};
 }
 
 }  // namespace
@@ -401,8 +412,10 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
         {"FACEID", 0, DXGI_FORMAT_R32_UINT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"BEVELARC", 0, DXGI_FORMAT_R32_FLOAT, 0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"CONTOURLOOP", 0, DXGI_FORMAT_R32_FLOAT, 0, 32, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"RESTPOS", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 36, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"GLYPHBOX", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 48, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
-    static_assert(sizeof(GpuVertex) == 36);
+    static_assert(sizeof(GpuVertex) == 64);
     hr = device->CreateInputLayout(elements, static_cast<UINT>(std::size(elements)), vs->GetBufferPointer(),
                                    vs->GetBufferSize(), &layout_);
     if (FAILED(hr)) {
@@ -1017,6 +1030,28 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
             g.color[1] = pat.color.y;
             g.color[2] = pat.color.z;
             g.angle = std::isfinite(pat.angle_deg) ? pat.angle_deg : 0.0f;
+        }
+        {
+            ColorGradient grad = params.gradient;
+            sort_gradient_stops(grad);
+            c.grad_count = grad.enabled ? static_cast<std::uint32_t>(grad.count) : 0u;
+            for (int k = 0; k < grad.count; ++k) {
+                const GradientStop& st = grad.stops[static_cast<std::size_t>(k)];
+                c.grad_stops[k][0] = st.color.x;
+                c.grad_stops[k][1] = st.color.y;
+                c.grad_stops[k][2] = st.color.z;
+                c.grad_stops[k][3] = st.position;
+            }
+            const Vec2 dir = gradient_direction(grad.angle_deg);
+            c.grad_dir[0] = dir.x;
+            c.grad_dir[1] = dir.y;
+            c.grad_mask = grad.slot_mask;
+            c.grad_whole[0] = params.gradient_lo.x;
+            c.grad_whole[1] = params.gradient_lo.y;
+            c.grad_whole[2] = params.gradient_hi.x;
+            c.grad_whole[3] = params.gradient_hi.y;
+            c.grad_blend = grad.blend == GradientBlend::Replace ? 1u : 0u;
+            c.grad_range = grad.range == GradientRange::PerGlyph ? 1u : 0u;
         }
         std::memcpy(mapped.pData, &c, sizeof(c));
         ctx->Unmap(scene_cb_.Get(), 0);

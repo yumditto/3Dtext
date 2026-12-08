@@ -36,6 +36,11 @@ cbuffer Scene : register(b0) {
     float scan_center;    float scan_width;     float scan_softness;  uint scan_mask;
     uint scan_mode;       uint scan_count;      float2 scan_pad;  // 0 断面 / 1 一周、一周の光の数
     Pattern patterns[2];  // core の kMaxSurfacePatterns
+    // 多色グラデーション (core/include/text3d/gradient.hpp)。grad_count 0 ならなし
+    float4 grad_stops[8];   // rgb = 色 (リニア), a = 位置 (0〜1)。位置の小さい順
+    float2 grad_dir;      uint grad_count;  uint grad_mask;
+    float4 grad_whole;    // 「文字列全体」の範囲 (lo.xy, hi.xy)
+    uint grad_blend;      uint grad_range;  float2 grad_pad;  // 0 掛ける / 1 置き換える、0 全体 / 1 文字ごと
 };
 
 Texture2D<float4> env_map : register(t0);
@@ -47,6 +52,8 @@ struct VSIn {
     uint   face : FACEID;
     float  arc  : BEVELARC;  // ベベルの断面に沿った位置 (外周 0 → 内側 1)。ベベル以外は負
     float  loop : CONTOURLOOP;  // 輪郭に沿った位置 (一周 0 → 1)。側面・ベベル以外は -100
+    float3 rest : RESTPOS;      // 文字アニメで動かす前の位置
+    float4 gbox : GLYPHBOX;     // 文字の外接矩形 (lo.xy, hi.xy)
 };
 
 struct VSOut {
@@ -58,6 +65,8 @@ struct VSOut {
     nointerpolation uint face : FACEID;
     float  arc  : BEVELARC;
     float  loop : CONTOURLOOP;
+    float3 rest : RESTPOS;
+    nointerpolation float4 gbox : GLYPHBOX;
 };
 
 VSOut vsmain(VSIn i) {
@@ -70,6 +79,8 @@ VSOut vsmain(VSIn i) {
     o.face = i.face;
     o.arc  = i.arc;
     o.loop = i.loop;
+    o.rest = i.rest;
+    o.gbox = i.gbox;
     return o;
 }
 
@@ -335,15 +346,49 @@ void apply_patterns(uint slot, float3 p, inout float3 N, inout Material m) {
     }
 }
 
+// ---- 多色グラデーション (core/src/gradient.cpp と同じ式) ----
+float3 sample_gradient(float t) {
+    uint n = min(grad_count, 8u);
+    float3 c = grad_stops[0].rgb;
+    if (t > grad_stops[0].a) {
+        [unroll] for (uint k = 1; k < 8u; ++k) {
+            if (k < n) {
+                float4 a = grad_stops[k - 1];
+                float4 b = grad_stops[k];
+                if (t > a.a) {
+                    float span = b.a - a.a;
+                    float f = span > 1e-6 ? saturate((t - a.a) / span) : 1.0;
+                    c = lerp(a.rgb, b.rgb, f);
+                }
+            }
+        }
+    }
+    return c;
+}
+
+void apply_gradient(uint slot, float3 rest, float4 gbox, inout Material m) {
+    if (grad_count == 0 || ((grad_mask >> slot) & 1u) == 0u) return;
+    float4 box = grad_range == 1 ? gbox : grad_whole;
+    float2 xs = float2(box.x, box.z) * grad_dir.x;
+    float2 ys = float2(box.y, box.w) * grad_dir.y;
+    float lo = min(xs.x, xs.y) + min(ys.x, ys.y);
+    float hi = max(xs.x, xs.y) + max(ys.x, ys.y);
+    float span = hi - lo;
+    float t = span > 1e-6 ? saturate((dot(rest.xy, grad_dir) - lo) / span) : 0.5;
+    float3 c = sample_gradient(t);
+    m.base_color = grad_blend == 1 ? c : m.base_color * c;
+}
+
 // 乗算済みαで出す (半透明の文字は ONE, INV_SRC_ALPHA で重ねる。post.hlsl で割り戻す)
 float4 psmain(VSOut i) : SV_Target {
     uint slot = mesh_material_slot(i.face);
     Material m = materials[slot];
     float3 N = normalize(i.nrm);
+    apply_gradient(slot, i.rest, i.gbox, m);  // 多色グラデーション (動かす前の位置で決める)
     if (view_mode == 0 && (patterns[0].type != 0 || patterns[1].type != 0)) {
-        // 傷や模様: 文字の座標で法線・色・粗さを変え、法線を world で回す
+        // 傷や模様: 動かす前の位置で法線・色・粗さを変え、法線を world で回す
         float3 on = normalize(i.onrm);
-        apply_patterns(slot, i.opos, on, m);
+        apply_patterns(slot, i.rest, on, m);
         N = normalize(mul((float3x3)world, on));
     }
     float3 V = normalize(eye_pos - i.wpos);
