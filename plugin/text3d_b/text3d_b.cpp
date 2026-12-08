@@ -124,6 +124,7 @@ struct RenderedObject {
     GlintParams glint;
     ShineParams shine;
     float shine_center = 0.0f;
+    BevelScanParams bevel_scan;
     bool culling = true;
     int out_width = 1920, out_height = 1080;
 };
@@ -249,6 +250,11 @@ FILTER_ITEM_SELECT::ITEM bevel_profile_list[] = {
     {L"丸み", static_cast<int>(BevelProfile::Round)},
     {L"平ら", static_cast<int>(BevelProfile::Flat)},
     {L"くぼみ", static_cast<int>(BevelProfile::Concave)},
+    {L"階段", static_cast<int>(BevelProfile::Step)},
+    {L"二段面取り", static_cast<int>(BevelProfile::Double)},
+    {L"S字", static_cast<int>(BevelProfile::Ogee)},
+    {L"溝", static_cast<int>(BevelProfile::Groove)},
+    {L"玉縁", static_cast<int>(BevelProfile::Bead)},
     {nullptr, 0},
 };
 FILTER_ITEM_SELECT::ITEM bevel_sides_list[] = {
@@ -303,12 +309,13 @@ struct BorderItems {
     FILTER_ITEM_TRACK step_back;
     FILTER_ITEM_TRACK thickness;
     FILTER_ITEM_TRACK bevel;
+    FILTER_ITEM_SELECT bevel_profile;  // ベベルの形 (文字の「ベベルの形」と同じ一覧)
     FILTER_ITEM_SELECT material;
     FILTER_ITEM_COLOR color;
     FILTER_ITEM_TRACK glow;  // 発光 (%): 色 × この割合の明るさで光る (ネオンの縁)。ブルームでにじむ
     FILTER_ITEM_HIDE_RULE hide;  // まとまり (グループ) を隠す
     // 項目も 1 つずつ隠す (実機ではグループを隠しても中の項目が残ったため。12/07 ゆむさん報告)
-    FILTER_ITEM_HIDE_RULE hide_items[7];
+    FILTER_ITEM_HIDE_RULE hide_items[8];
 };
 #define TEXT3D_BORDER_ITEMS(N, WIDTH, MATERIAL, COLOR)                                                          \
     BorderItems {                                                                                               \
@@ -316,6 +323,7 @@ struct BorderItems {
             FILTER_ITEM_TRACK(L"縁取り" #N L"::奥ずらし", 2.0, 0.0, 500.0, 0.1),                                \
             FILTER_ITEM_TRACK(L"縁取り" #N L"::厚み", 0.0, 0.0, 2000.0, 0.1, L"文字と同じ"),                   \
             FILTER_ITEM_TRACK(L"縁取り" #N L"::ベベル", 2.0, 0.0, 100.0, 0.1, L"なし"),                          \
+            FILTER_ITEM_SELECT(L"縁取り" #N L"::ベベルの形", static_cast<int>(BevelProfile::Round), bevel_profile_list), \
             FILTER_ITEM_SELECT(L"縁取り" #N L"::質感", static_cast<int>(MATERIAL), win::kMaterialPresetItems), \
             FILTER_ITEM_COLOR(L"縁取り" #N L"::色", COLOR),                                                      \
             FILTER_ITEM_TRACK(L"縁取り" #N L"::発光(%)", 0.0, 0.0, 1000.0, 0.1),                                 \
@@ -324,6 +332,7 @@ struct BorderItems {
              FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::奥ずらし", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
              FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::厚み", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
              FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::ベベル", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::ベベルの形", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
              FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::質感", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
              FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::色", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
              FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::発光(%)", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N)} \
@@ -376,6 +385,29 @@ auto shine_width_item = FILTER_ITEM_TRACK(L"シャイン::幅", 60.0, 0.0, 2000.
 auto shine_softness_item = FILTER_ITEM_TRACK(L"シャイン::ぼかし(%)", 60.0, 0.0, 100.0, 0.1);
 auto shine_color_item = FILTER_ITEM_COLOR(L"シャイン::色", 0xffffff);
 auto shine_target_item = FILTER_ITEM_SELECT(L"シャイン::当てる所", static_cast<int>(ShineTarget::TextFrontBevel), shine_target_list);
+
+// 光走査: ベベルの断面に沿って、外周 → 内側 (または逆) へ走る光の線。輪郭に沿ってベベル全体に同時に現れる
+FILTER_ITEM_SELECT::ITEM scan_direction_list[] = {
+    {L"外側から内側へ", 0},
+    {L"内側から外側へ", 1},
+    {nullptr, 0},
+};
+FILTER_ITEM_SELECT::ITEM scan_target_list[] = {
+    {L"文字のベベル", 0},
+    {L"文字と縁取りのベベル", 1},
+    {nullptr, 0},
+};
+auto group_scan = FILTER_ITEM_GROUP(L"光走査", false);
+auto scan_strength_item = FILTER_ITEM_TRACK(L"光走査::強さ(%)", 0.0, 0.0, 2000.0, 0.1, L"なし");
+auto scan_position_item = FILTER_ITEM_TRACK(L"光走査::位置(%)", 50.0, 0.0, 100.0, 0.01);
+auto scan_duration_item = FILTER_ITEM_TRACK(L"光走査::流れる時間(秒)", 0.0, 0.0, 100.0, 0.01, L"位置で指定");
+auto scan_delay_item = FILTER_ITEM_TRACK(L"光走査::開始(秒)", 0.0, 0.0, 1000.0, 0.01);
+auto scan_interval_item = FILTER_ITEM_TRACK(L"光走査::間隔(秒)", 0.0, 0.0, 100.0, 0.01, L"1回だけ");
+auto scan_width_item = FILTER_ITEM_TRACK(L"光走査::幅(%)", 30.0, 0.0, 100.0, 0.1);
+auto scan_softness_item = FILTER_ITEM_TRACK(L"光走査::ぼかし(%)", 60.0, 0.0, 100.0, 0.1);
+auto scan_direction_item = FILTER_ITEM_SELECT(L"光走査::向き", 0, scan_direction_list);
+auto scan_color_item = FILTER_ITEM_COLOR(L"光走査::色", 0xffffff);
+auto scan_target_item = FILTER_ITEM_SELECT(L"光走査::当てる所", 0, scan_target_list);
 
 // 文字アニメ (文字ごとの登場・退場)。OFF のときは中の項目を隠す
 FILTER_ITEM_SELECT::ITEM anim_unit_list[] = {
@@ -462,19 +494,21 @@ void* items[] = {
     &group_material, &front_material_item, &bevel_material_item, &side_material_item, &roughness_item,
     &group_border, &border_count_item, &border_join_item,
     &border_items[0].group, &border_items[0].width, &border_items[0].step_back, &border_items[0].thickness,
-    &border_items[0].bevel, &border_items[0].material, &border_items[0].color, &border_items[0].glow,
+    &border_items[0].bevel, &border_items[0].bevel_profile, &border_items[0].material, &border_items[0].color, &border_items[0].glow,
     &border_items[1].group, &border_items[1].width, &border_items[1].step_back, &border_items[1].thickness,
-    &border_items[1].bevel, &border_items[1].material, &border_items[1].color, &border_items[1].glow,
+    &border_items[1].bevel, &border_items[1].bevel_profile, &border_items[1].material, &border_items[1].color, &border_items[1].glow,
     &border_items[2].group, &border_items[2].width, &border_items[2].step_back, &border_items[2].thickness,
-    &border_items[2].bevel, &border_items[2].material, &border_items[2].color, &border_items[2].glow,
+    &border_items[2].bevel, &border_items[2].bevel_profile, &border_items[2].material, &border_items[2].color, &border_items[2].glow,
     &border_items[3].group, &border_items[3].width, &border_items[3].step_back, &border_items[3].thickness,
-    &border_items[3].bevel, &border_items[3].material, &border_items[3].color, &border_items[3].glow,
+    &border_items[3].bevel, &border_items[3].bevel_profile, &border_items[3].material, &border_items[3].color, &border_items[3].glow,
     &group_light, &exposure_item, &env_intensity_item, &env_rotation_item, &key_light_item,
     &group_bloom, &bloom_intensity_item, &bloom_threshold_item, &bloom_scatter_item,
     &group_glint, &glint_intensity_item, &glint_threshold_item, &glint_rays_item, &glint_angle_item, &glint_length_item,
     &glint_spacing_item,
     &group_shine, &shine_strength_item, &shine_position_item, &shine_duration_item, &shine_delay_item, &shine_interval_item,
     &shine_angle_item, &shine_width_item, &shine_softness_item, &shine_color_item, &shine_target_item,
+    &group_scan, &scan_strength_item, &scan_position_item, &scan_duration_item, &scan_delay_item, &scan_interval_item,
+    &scan_width_item, &scan_softness_item, &scan_direction_item, &scan_color_item, &scan_target_item,
     &group_anim, &anim_enable_item, &anim_duration_item, &anim_start_item, &anim_unit_item,
     &anim_order_item, &anim_overlap_item, &anim_easing_item, &anim_curve_item, &anim_seed_item, &anim_x_item, &anim_y_item, &anim_z_item,
     &anim_rx_item, &anim_ry_item, &anim_rz_item, &anim_scale_item, &anim_opacity_item,
@@ -486,7 +520,7 @@ void* items[] = {
 #define TEXT3D_BORDER_HIDE(I)                                                                                      \
     &border_items[I].hide, &border_items[I].hide_items[0], &border_items[I].hide_items[1], &border_items[I].hide_items[2], \
         &border_items[I].hide_items[3], &border_items[I].hide_items[4], &border_items[I].hide_items[5],              \
-        &border_items[I].hide_items[6]
+        &border_items[I].hide_items[6], &border_items[I].hide_items[7]
     TEXT3D_BORDER_HIDE(0), TEXT3D_BORDER_HIDE(1), TEXT3D_BORDER_HIDE(2), TEXT3D_BORDER_HIDE(3),
 #undef TEXT3D_BORDER_HIDE
     &anim_hide_rules[0], &anim_hide_rules[1], &anim_hide_rules[2], &anim_hide_rules[3], &anim_hide_rules[4],
@@ -549,6 +583,11 @@ MeshMaterials materials_from_items() {
     return m;
 }
 
+// 「ベベルの形」の値 → 形 (知らない値は丸み)
+BevelProfile bevel_profile_of(int value) {
+    return value >= 0 && value < kBevelProfileCount ? static_cast<BevelProfile>(value) : BevelProfile::Round;
+}
+
 std::vector<BorderLayerParams> borders_from_items() {
     std::vector<BorderLayerParams> out;
     const auto join = static_cast<BorderJoin>(std::clamp(border_join_item.value, 0, 2));
@@ -560,7 +599,14 @@ std::vector<BorderLayerParams> borders_from_items() {
         p.thickness = static_cast<float>(b.thickness.value);
         p.join = join;
         const float bevel = static_cast<float>(b.bevel.value);
-        if (bevel > 0.0f) p.bevel = {BevelSides::Front, BevelProfile::Round, bevel, bevel, 3};
+        if (bevel > 0.0f) {
+            // 縁のベベルは細いので段数は固定 (丸み・平ら・くぼみは従来どおり 3 段、S字・玉縁は 6 段、階段は 2 段)
+            const BevelProfile profile = bevel_profile_of(b.bevel_profile.value);
+            const int segments = profile == BevelProfile::Ogee || profile == BevelProfile::Bead ? 6
+                                 : profile == BevelProfile::Step                                  ? 2
+                                                                                                  : 3;
+            p.bevel = {BevelSides::Front, profile, bevel, bevel, segments};
+        }
         out.push_back(p);
     }
     return out;
@@ -603,6 +649,7 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
     p.glint = r.glint;
     p.shine = r.shine;
     p.shine_center = r.shine_center;
+    p.bevel_scan = r.bevel_scan;
     p.culling = r.culling;
     p.msaa = 4;
     return p;
@@ -666,7 +713,7 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         tp.line_spacing = static_cast<float>(line_spacing_item.value);
         tp.align = static_cast<Align>(std::clamp(align_item.value, 0, 2));
         tp.depth = static_cast<float>(depth_item.value);
-        tp.bevel_profile = static_cast<BevelProfile>(std::clamp(bevel_profile_item.value, 0, 2));
+        tp.bevel_profile = bevel_profile_of(bevel_profile_item.value);
         tp.bevel_sides = static_cast<BevelSides>(std::clamp(bevel_sides_item.value, 1, 2));
         tp.bevel_width = static_cast<float>(bevel_width_item.value);
         tp.bevel_depth = static_cast<float>(bevel_depth_item.value);
@@ -747,6 +794,18 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
             r.shine.slot_mask = shine_slot_mask(static_cast<ShineTarget>(std::clamp(shine_target_item.value, 0, 2)));
             if (r.source && r.source->mesh) r.shine_center = shine_center(r.source->mesh->bounds, r.shine);
         }
+        r.bevel_scan.strength = static_cast<float>(scan_strength_item.value / 100.0);
+        if (r.bevel_scan.strength > 0.0f) {
+            r.bevel_scan.position = scan_duration_item.value > 0.0
+                                        ? shine_auto_position(video->object->time, scan_delay_item.value,
+                                                              scan_interval_item.value, scan_duration_item.value)
+                                        : static_cast<float>(scan_position_item.value / 100.0);
+            r.bevel_scan.width = static_cast<float>(scan_width_item.value / 100.0);
+            r.bevel_scan.softness = static_cast<float>(scan_softness_item.value / 100.0);
+            r.bevel_scan.inward = scan_direction_item.value != 1;
+            r.bevel_scan.color = win::color_item_to_linear(scan_color_item);
+            r.bevel_scan.slot_mask = bevel_scan_slot_mask(scan_target_item.value == 1);
+        }
         r.culling = culling_item.value;
         const int ow = static_cast<int>(std::lround(out_width_item.value));
         const int oh = static_cast<int>(std::lround(out_height_item.value));
@@ -797,7 +856,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.7.0 (glint)",
+    L"text3d_b v0.8.0 (bevel profiles, bevel scan)",
     items,
     func_proc_video,
     nullptr,
@@ -1272,7 +1331,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.7.0 (glint)",
+    L"text3d_b v0.8.0 (bevel profiles, bevel scan)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

@@ -241,52 +241,176 @@ bool add_band(BevelShape& shape, const std::vector<float>& insets, const std::ve
 
 }  // namespace
 
+namespace {
+
+struct ProfileCorner {
+    float inset;
+    float rise;
+};
+
+// 角のある形の角 (inset は増えていく、端は (0,0) と (1,1))。幅・深さを掛ける前の 0〜1 の値
+std::vector<ProfileCorner> faceted_corners(BevelProfile profile, int segments) {
+    switch (profile) {
+        case BevelProfile::Step: {
+            // 段ごとに「急に上がる (幅の 10% で高さの 60%) → ゆるい踏み面 (残り 40%)」。
+            // 踏み面を少し傾けて、段ごとに映り込みが変わるようにする (真っ平らだと前面と区別がつかない)
+            const int k = std::clamp(segments, 1, kMaxBevelSteps);
+            std::vector<ProfileCorner> c{{0.0f, 0.0f}};
+            for (int i = 0; i < k; ++i) {
+                const float x0 = static_cast<float>(i) / static_cast<float>(k);
+                const float x1 = static_cast<float>(i + 1) / static_cast<float>(k);
+                c.push_back({x0 + (x1 - x0) * 0.1f, x0 + (x1 - x0) * 0.6f});
+                c.push_back({x1, x1});
+            }
+            return c;
+        }
+        case BevelProfile::Double:
+            return {{0.0f, 0.0f}, {0.3f, 0.7f}, {1.0f, 1.0f}};
+        case BevelProfile::Groove:
+        default:
+            return {{0.0f, 0.0f}, {0.4f, 0.55f}, {0.5f, 0.35f}, {0.6f, 0.65f}, {1.0f, 1.0f}};
+    }
+}
+
+bool is_faceted(BevelProfile p) {
+    return p == BevelProfile::Step || p == BevelProfile::Double || p == BevelProfile::Groove;
+}
+
+// 滑らかな形の点 t (0〜1) の位置と接線 (幅・深さを掛けた値)
+void smooth_point(BevelProfile profile, float t, float w, float d, float& inset, float& rise, float& di, float& dr) {
+    constexpr float kPi = std::numbers::pi_v<float>;
+    const float theta = t * kPi * 0.5f;
+    switch (profile) {
+        case BevelProfile::Round:
+            inset = w * (1.0f - std::cos(theta));
+            rise = d * std::sin(theta);
+            di = w * std::sin(theta);
+            dr = d * std::cos(theta);
+            return;
+        case BevelProfile::Concave:
+            inset = w * std::sin(theta);
+            rise = d * (1.0f - std::cos(theta));
+            di = w * std::cos(theta);
+            dr = d * std::sin(theta);
+            return;
+        case BevelProfile::Ogee:
+            // rise = t - sin(2πt)/(2π): 端はゆるく、真ん中が急 (S字)
+            inset = w * t;
+            rise = d * (t - std::sin(2.0f * kPi * t) / (2.0f * kPi));
+            di = w;
+            dr = d * (1.0f - std::cos(2.0f * kPi * t));
+            return;
+        case BevelProfile::Bead: {
+            // 平らな面取り + t = 0.25〜0.75 に半円に近い山 (高さは深さの 25%)
+            inset = w * t;
+            rise = d * t;
+            di = w;
+            dr = d;
+            if (t > 0.25f && t < 0.75f) {
+                const float u = (t - 0.25f) / 0.5f;
+                rise += d * 0.25f * std::sin(kPi * u);
+                dr += d * 0.25f * kPi / 0.5f * std::cos(kPi * u);
+            }
+            return;
+        }
+        case BevelProfile::Flat:
+        default:
+            inset = w * t;
+            rise = d * t;
+            di = w;
+            dr = d;
+            return;
+    }
+}
+
+void set_normal(BevelProfilePoint& pt, float di, float dr) {
+    // 断面の接線 (di, dr) に垂直な向き = (外向き dr, 前向き di)。前向きは負にしない (裏返った面は作らない)
+    float out = dr;
+    float up = std::max(di, 0.0f);
+    const float len = std::sqrt(out * out + up * up);
+    if (len > 0.0f) {
+        pt.normal_out = out / len;
+        pt.normal_up = up / len;
+    } else {
+        pt.normal_out = 0.0f;
+        pt.normal_up = 1.0f;
+    }
+}
+
+void set_arc(std::vector<BevelProfilePoint>& points) {
+    float total = 0.0f;
+    std::vector<float> acc(points.size(), 0.0f);
+    for (size_t i = 1; i < points.size(); ++i) {
+        const float di = points[i].inset - points[i - 1].inset;
+        const float dr = points[i].rise - points[i - 1].rise;
+        total += std::sqrt(di * di + dr * dr);
+        acc[i] = total;
+    }
+    for (size_t i = 0; i < points.size(); ++i) {
+        points[i].arc = total > 0.0f ? acc[i] / total : static_cast<float>(i) / static_cast<float>(std::max<size_t>(points.size() - 1, 1));
+    }
+}
+
+}  // namespace
+
+int bevel_profile_point_count(BevelProfile profile, int segments) {
+    if (is_faceted(profile)) return static_cast<int>(faceted_corners(profile, segments).size() - 1) * 2;
+    return std::clamp(segments, 1, kMaxBevelSegments) + 1;
+}
+
 std::vector<BevelProfilePoint> sample_bevel_profile(BevelProfile profile, int segments, float width, float depth) {
-    const int n = std::clamp(segments, 1, kMaxBevelSegments);
     const float w = std::isfinite(width) ? std::max(width, 0.0f) : 0.0f;
     const float d = std::isfinite(depth) ? std::max(depth, 0.0f) : 0.0f;
     std::vector<BevelProfilePoint> points;
+
+    if (is_faceted(profile)) {
+        // 面ごとに両端の 2 点 (同じ法線)。面と面の間は inset で幅の 1% (面の幅の 1/4 まで) の帯
+        const std::vector<ProfileCorner> c = faceted_corners(profile, segments);
+        const size_t faces = c.size() - 1;
+        points.reserve(faces * 2);
+        for (size_t f = 0; f < faces; ++f) {
+            const ProfileCorner a{c[f].inset * w, c[f].rise * d};
+            const ProfileCorner b{c[f + 1].inset * w, c[f + 1].rise * d};
+            const float span = b.inset - a.inset;
+            const float gap = std::min(w * 0.01f, span * 0.25f);
+            const float g0 = f == 0 ? 0.0f : (span > 0.0f ? gap / span : 0.0f);
+            const float g1 = f + 1 == faces ? 0.0f : (span > 0.0f ? gap / span : 0.0f);
+            BevelProfilePoint p0, p1;
+            p0.inset = a.inset + span * g0;
+            p0.rise = a.rise + (b.rise - a.rise) * g0;
+            p1.inset = b.inset - span * g1;
+            p1.rise = b.rise - (b.rise - a.rise) * g1;
+            set_normal(p0, span, b.rise - a.rise);
+            p1.normal_out = p0.normal_out;
+            p1.normal_up = p0.normal_up;
+            points.push_back(p0);
+            points.push_back(p1);
+        }
+        points.front().inset = 0.0f;
+        points.front().rise = 0.0f;
+        points.back().inset = w;
+        points.back().rise = d;
+        set_arc(points);
+        return points;
+    }
+
+    const int n = std::clamp(segments, 1, kMaxBevelSegments);
     points.reserve(static_cast<size_t>(n) + 1);
     for (int i = 0; i <= n; ++i) {
         const float t = static_cast<float>(i) / static_cast<float>(n);
-        const float theta = t * std::numbers::pi_v<float> * 0.5f;
         BevelProfilePoint pt;
-        // 断面の接線 (inset', rise') に垂直な向き = (外向き rise', 前向き inset')
-        float out = 0.0f;
-        float up = 0.0f;
-        switch (profile) {
-            case BevelProfile::Round:
-                pt.inset = w * (1.0f - std::cos(theta));
-                pt.rise = d * std::sin(theta);
-                out = d * std::cos(theta);
-                up = w * std::sin(theta);
-                break;
-            case BevelProfile::Concave:
-                pt.inset = w * std::sin(theta);
-                pt.rise = d * (1.0f - std::cos(theta));
-                out = d * std::sin(theta);
-                up = w * std::cos(theta);
-                break;
-            case BevelProfile::Flat:
-            default:
-                pt.inset = w * t;
-                pt.rise = d * t;
-                out = d;
-                up = w;
-                break;
-        }
+        float di = 0.0f, dr = 0.0f;
+        smooth_point(profile, t, w, d, pt.inset, pt.rise, di, dr);
         if (i == 0) pt.inset = 0.0f, pt.rise = 0.0f;
         if (i == n) pt.inset = w, pt.rise = d;
-        // cos(π/2) などの丸め誤差で負にならないようにする
-        out = std::max(out, 0.0f);
-        up = std::max(up, 0.0f);
-        const float len = std::sqrt(out * out + up * up);
-        if (len > 0.0f) {
-            pt.normal_out = out / len;
-            pt.normal_up = up / len;
+        // 丸み・くぼみは cos(π/2) などの丸め誤差で負にならないようにする (外向きの成分は常に 0 以上の形)
+        if (profile == BevelProfile::Round || profile == BevelProfile::Concave || profile == BevelProfile::Flat) {
+            dr = std::max(dr, 0.0f);
         }
+        set_normal(pt, std::max(di, 0.0f), dr);
         points.push_back(pt);
     }
+    set_arc(points);
     return points;
 }
 

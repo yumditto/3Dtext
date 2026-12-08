@@ -29,7 +29,16 @@ enum class BevelProfile {
     Flat = 0,     // 平らな面取り (45度など一定の傾き)
     Round = 1,    // 丸み (外に膨らむ 1/4 円。側面・前面となめらかにつながる)
     Concave = 2,  // くぼみ (内にへこむ 1/4 円)
+    // ここから下は B4d で追加。角のある形 (Step/Double/Groove) は面ごとに法線を分け、角がくっきり見える
+    Step = 3,     // 階段 (段数 = segments、最大 8 段)
+    Double = 4,   // 二段面取り (外側が急、内側がゆるい 2 面)
+    Ogee = 5,     // S字 (ゆるい → 急 → ゆるい。segments で細かさ)
+    Groove = 6,   // 溝 (途中に V 字の溝)
+    Bead = 7,     // 玉縁 (平らな面取りの途中に丸い山。segments で細かさ)
+    Count,
 };
+inline constexpr int kBevelProfileCount = static_cast<int>(BevelProfile::Count);
+inline constexpr int kMaxBevelSteps = 8;  // 階段の段数の上限 (角ごとに点を 2 つ使うため)
 
 inline constexpr int kMaxBevelSegments = 32;
 
@@ -45,13 +54,18 @@ struct BevelParams {
 struct BevelProfilePoint {
     float inset = 0.0f;       // 輪郭から内側への距離 (px)
     float rise = 0.0f;        // 側面の端から前面へ向かう高さ (px)
-    float normal_out = 0.0f;  // 法線の「輪郭の外向き」成分
+    float normal_out = 0.0f;  // 法線の「輪郭の外向き」成分 (溝の内側の壁などは負)
     float normal_up = 1.0f;   // 法線の「前面の向き」成分 (normal_out^2 + normal_up^2 = 1)
+    float arc = 0.0f;         // 断面に沿った位置 (外周 0 → 内側 1、断面の長さで割った値)。光走査に使う
 };
 
-// segments + 1 個の点を返す。width・depth が負なら 0 として扱う。
-// 法線は断面の接線に垂直な向き (段の境目の点では左右の段で共有して、陰影をなめらかにつなぐ)
+// width・depth が負なら 0 として扱う。点の数は形と segments だけで決まる (幅・深さによらない):
+//   Flat/Round/Concave/Ogee/Bead: segments + 1 個。法線は断面の接線に垂直な向き (段の境目で共有してなめらかにつなぐ)
+//   Step/Double/Groove: 面 1 枚につき 2 点 (面の両端、同じ法線)。面と面の間はごく細い (幅の 1% 以下) 帯で
+//   法線が切り替わるので、角がくっきり見える。inset は常に増えていく (build_bevel_shape の約束)
 std::vector<BevelProfilePoint> sample_bevel_profile(BevelProfile profile, int segments, float width, float depth);
+// 点の数 (幅・深さによらない)
+int bevel_profile_point_count(BevelProfile profile, int segments);
 
 // ベベルの帯の三角形の1頂点
 struct BevelCorner {

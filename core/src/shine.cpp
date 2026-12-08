@@ -63,4 +63,28 @@ float shine_auto_position(double time, double delay, double interval, double dur
     return static_cast<float>(std::clamp(t / duration, 0.0, 1.0));
 }
 
+std::uint32_t bevel_scan_slot_mask(bool include_borders) {
+    if (!include_borders) return 0x2u;
+    std::uint32_t m = 0;
+    for (int layer = 0; layer <= kMaxBorderLayers; ++layer) m |= 0x2u << (layer * 4);
+    return m;
+}
+
+float bevel_scan_center(const BevelScanParams& params) {
+    const float half = std::clamp(std::isfinite(params.width) ? params.width : 0.0f, 0.0f, 1.0f) * 0.5f;
+    const float t = std::isfinite(params.position) ? params.position : 0.0f;
+    const float c = -half + (1.0f + 2.0f * half) * t;
+    return params.inward ? c : 1.0f - c;
+}
+
+float bevel_scan_profile(float arc, float center, float width, float softness) {
+    if (!(arc >= 0.0f)) return 0.0f;
+    const float half = std::clamp(width, 0.0f, 1.0f) * 0.5f;
+    if (half <= 0.0f) return 0.0f;
+    const float d = std::abs(arc - center);
+    const float inner = half * (1.0f - std::clamp(softness, 0.0f, 1.0f));
+    const float t = std::clamp((d - inner) / std::max(half - inner, 1e-4f), 0.0f, 1.0f);
+    return 1.0f - t * t * (3.0f - 2.0f * t);
+}
+
 }  // namespace text3d

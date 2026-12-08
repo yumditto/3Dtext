@@ -53,9 +53,15 @@ struct SceneConstants {
     float shine_strength;
     std::uint32_t shine_mask;
     float shine_pad[2];
+    float scan_color[3];
+    float scan_strength;
+    float scan_center;
+    float scan_width;
+    float scan_softness;
+    std::uint32_t scan_mask;
 };
 static_assert(kMeshMaterialSlots == 20, "scene.hlsl の materials[] の数と合わせる");
-static_assert(sizeof(SceneConstants) == 176 + 32 * kMeshMaterialSlots + 48);
+static_assert(sizeof(SceneConstants) == 176 + 32 * kMeshMaterialSlots + 48 + 32);
 
 GpuMaterial to_gpu(const PbrMaterial& m) {
     return {{m.base_color.x, m.base_color.y, m.base_color.z}, m.metallic, m.roughness,
@@ -260,7 +266,7 @@ std::uint32_t pack_face(FaceId f) {
 }
 
 GpuVertex to_gpu(const MeshVertex& v) {
-    return {v.pos.x, v.pos.y, v.pos.z, v.normal.x, v.normal.y, v.normal.z, pack_face(v.face)};
+    return {v.pos.x, v.pos.y, v.pos.z, v.normal.x, v.normal.y, v.normal.z, pack_face(v.face), v.bevel_arc};
 }
 
 }  // namespace
@@ -373,8 +379,9 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
         {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"FACEID", 0, DXGI_FORMAT_R32_UINT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"BEVELARC", 0, DXGI_FORMAT_R32_FLOAT, 0, 28, D3D11_INPUT_PER_VERTEX_DATA, 0},
     };
-    static_assert(sizeof(GpuVertex) == 28);
+    static_assert(sizeof(GpuVertex) == 32);
     hr = device->CreateInputLayout(elements, static_cast<UINT>(std::size(elements)), vs->GetBufferPointer(),
                                    vs->GetBufferSize(), &layout_);
     if (FAILED(hr)) {
@@ -967,6 +974,14 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
         c.shine_softness = params.shine.softness;
         c.shine_strength = params.shine.strength;
         c.shine_mask = params.shine.slot_mask;
+        c.scan_color[0] = params.bevel_scan.color.x;
+        c.scan_color[1] = params.bevel_scan.color.y;
+        c.scan_color[2] = params.bevel_scan.color.z;
+        c.scan_strength = params.bevel_scan.strength;
+        c.scan_center = bevel_scan_center(params.bevel_scan);
+        c.scan_width = params.bevel_scan.width;
+        c.scan_softness = params.bevel_scan.softness;
+        c.scan_mask = params.bevel_scan.slot_mask;
         std::memcpy(mapped.pData, &c, sizeof(c));
         ctx->Unmap(scene_cb_.Get(), 0);
 

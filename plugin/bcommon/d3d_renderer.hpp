@@ -31,6 +31,7 @@ struct GpuVertex {
     float px, py, pz;
     float nx, ny, nz;
     std::uint32_t face;
+    float bevel_arc;  // ベベルの断面に沿った位置 (0〜1、ベベル以外は負)。光走査に使う
 };
 
 std::vector<GpuVertex> to_gpu_vertices(const TriangleList& tris);
@@ -80,6 +81,7 @@ struct FrameParams {
     GlintParams glint;  // グリント (core/include/text3d/bloom.hpp)。intensity 0 ならなし
     ShineParams shine;  // シャイン (core/include/text3d/shine.hpp)。strength 0 ならなし
     float shine_center = 0.0f;  // 帯の中心 (shine_center(bounds, shine) で求めた値)
+    BevelScanParams bevel_scan;  // 光走査 (core/include/text3d/shine.hpp)。strength 0 ならなし
     StateGuard guard = StateGuard::Swap;
     bool measure_gpu = false;  // GPU の完了を待って時間を測る (重くなる)
 };
