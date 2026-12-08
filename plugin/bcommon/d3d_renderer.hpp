@@ -77,6 +77,7 @@ struct FrameParams {
     float output_gamma = 1.0f / 2.2f;
     int msaa = 4;  // 1/2/4/8。使えない値は下げる
     BloomParams bloom;  // ブルーム (core/include/text3d/bloom.hpp)。intensity 0 ならなし
+    GlintParams glint;  // グリント (core/include/text3d/bloom.hpp)。intensity 0 ならなし
     ShineParams shine;  // シャイン (core/include/text3d/shine.hpp)。strength 0 ならなし
     float shine_center = 0.0f;  // 帯の中心 (shine_center(bounds, shine) で求めた値)
     StateGuard guard = StateGuard::Swap;
@@ -133,8 +134,33 @@ private:
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
         UINT width = 0, height = 0;
     };
+public:
+    // bloom.hlsl の cbuffer Bloom と同じ並び (64 バイト)
+    struct GlowConstants {
+        float src_size[2];
+        float dst_size[2];
+        float threshold;
+        float knee;
+        float scatter;
+        float pad;
+        float streak_dir[2];
+        float streak_step;
+        float streak_atten;
+        float streak_gain;
+        std::int32_t glint_radius;
+        float pad2[2];
+    };
+
+private:
+    static constexpr std::size_t kGlintTextures = 6;  // 明るい所・横の最大・間引いた光源・作業 2 枚・筋の合計
     bool ensure_bloom(int levels, RenderReport& report);
+    bool ensure_glint(RenderReport& report);
+    void begin_glow_passes(ID3D11DeviceContext* ctx);
+    void glow_pass(ID3D11DeviceContext* ctx, ID3D11PixelShader* ps, ID3D11ShaderResourceView* t0, ID3D11ShaderResourceView* t1,
+                   UINT src_w, UINT src_h, const BloomLevel& dst, GlowConstants c, ID3D11BlendState* blend);
+    void end_glow_passes(ID3D11DeviceContext* ctx);
     ID3D11ShaderResourceView* run_bloom(ID3D11DeviceContext* ctx, const FrameParams& params, RenderReport& report);
+    ID3D11ShaderResourceView* run_glint(ID3D11DeviceContext* ctx, const FrameParams& params, RenderReport& report);
     std::size_t draw_translucent(ID3D11DeviceContext* ctx, const DrawItem& item, UINT vertex_count,
                                  const FrameParams& params);
     bool draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, const std::vector<DrawItem>& items,
@@ -167,6 +193,12 @@ private:
     Microsoft::WRL::ComPtr<ID3D11PixelShader> bloom_down_ps_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> bloom_up_ps_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> bloom_cb_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> glint_bright_ps_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> glint_rowmax_ps_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> glint_select_ps_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> glint_streak_ps_;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> border_zero_;     // グリントの筋 (画像の外は 0)
+    Microsoft::WRL::ComPtr<ID3D11BlendState> blend_additive_;    // グリントの筋を足す
 
     // 環境マップ (R16G16B16A16_FLOAT、ミップ = 粗さ)
     const EnvMips* env_source_ = nullptr;
@@ -187,6 +219,7 @@ private:
 
     std::vector<BloomLevel> bloom_down_;  // 縮小 (1/2, 1/4, …)
     std::vector<BloomLevel> bloom_up_;    // 拡大して重ねた結果 (段の数 - 1)
+    std::vector<BloomLevel> glint_;       // グリント (1/2 の大きさ、kGlintTextures 枚)
     std::vector<MeshBuffer> meshes_;
     std::wstring device_summary_;
 };

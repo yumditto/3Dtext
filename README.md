@@ -91,6 +91,7 @@ cmake --build build
 角の形は `--border-join round|miter|square`。
 ブルームは `--bloom 強さ,しきい値,広がり(0〜1)`。
 シャインは `--shine 強さ,位置(0〜1)[,角度[,幅[,ぼかし[,色]]]]` と `--shine-target text|all|every`。
+グリントは `--glint 強さ[,しきい値[,本数[,角度[,長さ]]]]`。
 文字アニメは `--progress 0〜1` で有効になり、`--anim-from x,y,z,rx,ry,rz,拡大率` `--anim-opacity 0〜1` `--anim-pivot x,y,z` `--anim-unit` `--anim-order` `--anim-easing` `--anim-overlap` で指定します。
 
 ```sh
@@ -144,6 +145,7 @@ B方式の明るさの式は core の `lighting` (`shade_surface`) が基準で�
 - 文字アニメ (内蔵): [docs/text-animation.md](docs/text-animation.md)
 - フェーズB4a (発光する縁取り・ブルーム): [docs/phaseB4a-glow-bloom.md](docs/phaseB4a-glow-bloom.md)
 - フェーズB4b (シャイン): [docs/phaseB4b-shine.md](docs/phaseB4b-shine.md)
+- フェーズB4c (グリント): [docs/phaseB4c-glint.md](docs/phaseB4c-glint.md)
 
 ## フェーズ0 の検証
 
