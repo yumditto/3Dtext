@@ -76,4 +76,43 @@ void apply_gradient(const ColorGradient& g, int slot, Vec3 rest, Vec2 box_lo, Ve
     }
 }
 
+namespace {
+
+// グラデーションが何か色を付けるか
+bool gradient_active(const ColorGradient& g) { return g.enabled && g.count > 0; }
+
+}  // namespace
+
+std::uint32_t border_gradient_slot_mask(int layer, GradientTarget target) {
+    if (layer < 1 || layer > kMaxBorderLayers) return 0u;
+    std::uint32_t faces = 0x3u;
+    if (target == GradientTarget::TextWithSide || target == GradientTarget::AllWithSide) faces = 0x7u;
+    if (target == GradientTarget::TextSide) faces = 0x4u;
+    return faces << (layer * 4);
+}
+
+std::uint32_t text_gradient_mask(const GradientSet& s) {
+    std::uint32_t own = 0;
+    for (const ColorGradient& b : s.borders) {
+        if (gradient_active(b)) own |= b.slot_mask;
+    }
+    return s.text.slot_mask & ~own;
+}
+
+void apply_gradients(const GradientSet& s, int slot, Vec3 rest, Vec2 text_lo, Vec2 text_hi, Vec2 border_lo,
+                     Vec2 border_hi, PbrMaterial& m) {
+    if (slot < 0 || slot >= 32) return;
+    const int layer = slot / 4;
+    if (layer >= 1 && layer <= kMaxBorderLayers) {
+        const ColorGradient& b = s.borders[static_cast<std::size_t>(layer - 1)];
+        if (gradient_active(b) && ((b.slot_mask >> slot) & 1u) != 0u) {
+            apply_gradient(b, slot, rest, border_lo, border_hi, m);
+            return;
+        }
+    }
+    ColorGradient t = s.text;
+    t.slot_mask = text_gradient_mask(s);
+    apply_gradient(t, slot, rest, text_lo, text_hi, m);
+}
+
 }  // namespace text3d

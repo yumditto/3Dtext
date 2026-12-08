@@ -92,3 +92,56 @@ TEST_CASE("グラデーション: 当てる所のビット (側面も選べる)"
     CHECK(side.base_color.x == doctest::Approx(1.0f));
     CHECK(side.base_color.z == doctest::Approx(0.0f));
 }
+
+TEST_CASE("グラデーション: 縁取りごとのグラデーションは縁取りの面で文字のものより優先する") {
+    CHECK(border_gradient_slot_mask(1, GradientTarget::TextFrontBevel) == 0x30u);
+    CHECK(border_gradient_slot_mask(2, GradientTarget::TextWithSide) == 0x700u);
+    CHECK(border_gradient_slot_mask(4, GradientTarget::TextSide) == 0x40000u);
+    CHECK(border_gradient_slot_mask(0, GradientTarget::TextWithSide) == 0u);
+    CHECK(border_gradient_slot_mask(5, GradientTarget::TextWithSide) == 0u);
+
+    GradientSet s;
+    s.text.enabled = true;
+    s.text.count = 1;
+    s.text.stops[0] = {{1.0f, 0.0f, 0.0f}, 0.0f};  // 文字は赤一色
+    s.text.slot_mask = gradient_slot_mask(GradientTarget::AllWithSide);
+    ColorGradient& b1 = s.borders[0];
+    b1.enabled = true;
+    b1.count = 2;
+    b1.stops[0] = {{0.0f, 1.0f, 0.0f}, 0.0f};  // 縁取り1 は 上 緑 → 下 青
+    b1.stops[1] = {{0.0f, 0.0f, 1.0f}, 1.0f};
+    b1.slot_mask = border_gradient_slot_mask(1, GradientTarget::TextFrontBevel);
+    // 縁取り1 の前面・ベベルは自分のもの、側面は文字のもの (縁取りのグラデーションが側面に当てていない)
+    CHECK(text_gradient_mask(s) == (s.text.slot_mask & ~0x30u));
+    const auto shade = [&](int slot, Vec3 rest) {
+        PbrMaterial m;
+        m.base_color = {1.0f, 1.0f, 1.0f};
+        // 文字の範囲は 0〜10、縁取りの範囲は -10〜20 (縁取りのほうが広い)
+        apply_gradients(s, slot, rest, {0.0f, 0.0f}, {10.0f, 10.0f}, {-10.0f, -10.0f}, {20.0f, 20.0f}, m);
+        return m.base_color;
+    };
+    const Vec3 top_front = shade(4, {5.0f, -10.0f, 0.0f});  // 縁取り1 の前面・縁取りの上端 → 緑
+    CHECK(top_front.y == doctest::Approx(1.0f));
+    CHECK(top_front.z == doctest::Approx(0.0f));
+    const Vec3 mid_bevel = shade(5, {5.0f, 5.0f, 0.0f});  // 縁取り1 のベベル・縁取りの真ん中 → 緑と青の半分
+    CHECK(mid_bevel.y == doctest::Approx(0.5f));
+    CHECK(mid_bevel.z == doctest::Approx(0.5f));
+    const Vec3 side = shade(6, {5.0f, 5.0f, 0.0f});  // 縁取り1 の側面 → 文字の赤
+    CHECK(side.x == doctest::Approx(1.0f));
+    CHECK(side.y == doctest::Approx(0.0f));
+    const Vec3 text = shade(0, {5.0f, 5.0f, 0.0f});  // 文字 → 赤
+    CHECK(text.x == doctest::Approx(1.0f));
+    const Vec3 border2 = shade(8, {5.0f, 5.0f, 0.0f});  // 縁取り2 は自分のものが無いので文字の赤
+    CHECK(border2.x == doctest::Approx(1.0f));
+    CHECK(border2.y == doctest::Approx(0.0f));
+    // 文字のグラデーションが縁取りに当てていなくても、縁取りのものは当たる
+    s.text.slot_mask = gradient_slot_mask(GradientTarget::TextFrontBevel);
+    CHECK(shade(4, {5.0f, 20.0f, 0.0f}).z == doctest::Approx(1.0f));
+    CHECK(shade(8, {5.0f, 20.0f, 0.0f}).x == doctest::Approx(1.0f));  // 縁取り2 には何も当たらない (白のまま)
+    CHECK(shade(8, {5.0f, 20.0f, 0.0f}).y == doctest::Approx(1.0f));
+    // 縁取りのグラデーションを切れば文字のものに戻る
+    b1.enabled = false;
+    s.text.slot_mask = gradient_slot_mask(GradientTarget::AllWithSide);
+    CHECK(text_gradient_mask(s) == s.text.slot_mask);
+    CHECK(shade(4, {5.0f, -10.0f, 0.0f}).y == doctest::Approx(0.0f));
+}

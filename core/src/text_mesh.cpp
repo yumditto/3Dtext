@@ -219,6 +219,29 @@ void stamp_rest_positions(TextMesh& mesh) {
     };
     for (const ExtrudedGlyph& g : mesh.glyphs) side_range(g.walls);
     for (const ExtrudedGlyph& b : mesh.borders) side_range(b.walls);
+    // 縁ごとの外接直方体
+    std::array<bool, kMaxBorderLayers + 1> seen_layer{};
+    const auto layer_range = [&](const TriangleList& list) {
+        for (const MeshVertex& v : list) {
+            if (v.face.layer > kMaxBorderLayers) continue;
+            Bounds& b = mesh.layer_bounds[v.face.layer];
+            if (!seen_layer[v.face.layer]) {
+                b = {v.pos, v.pos};
+                seen_layer[v.face.layer] = true;
+            } else {
+                b.min = {std::min(b.min.x, v.pos.x), std::min(b.min.y, v.pos.y), std::min(b.min.z, v.pos.z)};
+                b.max = {std::max(b.max.x, v.pos.x), std::max(b.max.y, v.pos.y), std::max(b.max.z, v.pos.z)};
+            }
+        }
+    };
+    for (const ExtrudedGlyph& g : mesh.glyphs) {
+        layer_range(g.caps);
+        layer_range(g.walls);
+    }
+    for (const ExtrudedGlyph& b : mesh.borders) {
+        layer_range(b.caps);
+        layer_range(b.walls);
+    }
 }
 
 }  // namespace text3d

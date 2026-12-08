@@ -139,6 +139,7 @@ struct RenderedObject {
     float shine_center = 0.0f;
     SurfacePatterns patterns{};  // 傷や模様
     ColorGradient gradient;      // 多色グラデーション
+    std::array<ColorGradient, kMaxBorderLayers> border_gradients{};  // 縁取りごとのグラデーション
     IridescenceParams iridescence;  // 虹色の映り込み
     TextGlowParams text_glow;       // 文字本体の発光 (点滅を掛けた後の強さ)
     DropShadowParams shadow;        // 文字の影
@@ -324,15 +325,16 @@ auto roughness_item = FILTER_ITEM_TRACK(L"粗さの倍率(%)", 100.0, 0.0, 400.0
 // 多色グラデーション (前面・ベベル。「当てる所」で側面・縁取りにも)。core/include/text3d/gradient.hpp
 auto gradient_enable_item = FILTER_ITEM_CHECK(L"グラデーション", false);
 // 色の数は 1〜8、位置つき (0〜100%)。既定は 上 白 → 中 黄 → 下 橙 (銀に掛けると金のグラデーション)
-FILTER_ITEM_COLOR_LIST<kMaxGradientStops> gradient_colors_item = [] {
-    FILTER_ITEM_COLOR_LIST<kMaxGradientStops> item(L"グラデーションの色", FILTER_ITEM_COLOR_LIST_FLAG::USE_POSITION,
+FILTER_ITEM_COLOR_LIST<kMaxGradientStops> make_gradient_colors_item(LPCWSTR name) {
+    FILTER_ITEM_COLOR_LIST<kMaxGradientStops> item(name, FILTER_ITEM_COLOR_LIST_FLAG::USE_POSITION,
                                                    PIXEL_RGBA::FROM_CODE(0xfffff0), PIXEL_RGBA::FROM_CODE(0xffd040),
                                                    PIXEL_RGBA::FROM_CODE(0xff7020));
     item.value[0].position = 0;
     item.value[1].position = 5000;
     item.value[2].position = 10000;
     return item;
-}();
+}
+FILTER_ITEM_COLOR_LIST<kMaxGradientStops> gradient_colors_item = make_gradient_colors_item(L"グラデーションの色");
 FILTER_ITEM_SELECT::ITEM gradient_blend_list[] = {
     {L"質感の色に掛ける", static_cast<int>(GradientBlend::Multiply)},
     {L"質感の色を置き換える", static_cast<int>(GradientBlend::Replace)},
@@ -378,6 +380,15 @@ auto group_border = FILTER_ITEM_GROUP(L"縁取り");
 auto border_count_item = FILTER_ITEM_SELECT(kItemBorderCount, 1, border_count_list);
 auto border_join_item = FILTER_ITEM_SELECT(L"縁取りの角", static_cast<int>(BorderJoin::Round), border_join_list);
 
+// 縁取りのグラデーションの当てる所 (core の border_gradient_slot_mask に渡す GradientTarget)
+FILTER_ITEM_SELECT::ITEM border_gradient_target_list[] = {
+    {L"前面とベベル", static_cast<int>(GradientTarget::TextFrontBevel)},
+    {L"前面・ベベル・側面", static_cast<int>(GradientTarget::TextWithSide)},
+    {L"側面", static_cast<int>(GradientTarget::TextSide)},
+    {nullptr, 0},
+};
+constexpr int kBorderGradientTargetCount = 3;
+
 // 1 本分の項目。設定名は「縁取りN::太さ」の形 (画面には「太さ」と出る)
 struct BorderItems {
     FILTER_ITEM_GROUP group;
@@ -389,9 +400,17 @@ struct BorderItems {
     FILTER_ITEM_SELECT material;
     FILTER_ITEM_COLOR color;
     FILTER_ITEM_TRACK glow;  // 発光 (%): 色 × この割合の明るさで光る (ネオンの縁)。ブルームでにじむ
+    // 縁取りごとのグラデーション (文字のグラデーションとは別。範囲はこの縁取りの外接矩形)
+    FILTER_ITEM_CHECK gradient;
+    FILTER_ITEM_COLOR_LIST<kMaxGradientStops> gradient_colors;
+    FILTER_ITEM_SELECT gradient_blend;
+    FILTER_ITEM_TRACK gradient_angle;
+    FILTER_ITEM_SELECT gradient_target;
     FILTER_ITEM_HIDE_RULE hide;  // まとまり (グループ) を隠す
     // 項目も 1 つずつ隠す (実機ではグループを隠しても中の項目が残ったため。12/07 ゆむさん報告)
-    FILTER_ITEM_HIDE_RULE hide_items[8];
+    FILTER_ITEM_HIDE_RULE hide_items[13];
+    // グラデーションを使わないときはその設定を隠す
+    FILTER_ITEM_HIDE_RULE gradient_hide[4];
 };
 #define TEXT3D_BORDER_ITEMS(N, WIDTH, MATERIAL, COLOR)                                                          \
     BorderItems {                                                                                               \
@@ -403,6 +422,11 @@ struct BorderItems {
             FILTER_ITEM_SELECT(L"縁取り" #N L"::質感", static_cast<int>(MATERIAL), win::kMaterialPresetItems), \
             FILTER_ITEM_COLOR(L"縁取り" #N L"::色", COLOR),                                                      \
             FILTER_ITEM_TRACK(L"縁取り" #N L"::発光(%)", 0.0, 0.0, 1000.0, 0.1),                                 \
+            FILTER_ITEM_CHECK(L"縁取り" #N L"::グラデーション", false),                                          \
+            make_gradient_colors_item(L"縁取り" #N L"::グラデーションの色"),                                     \
+            FILTER_ITEM_SELECT(L"縁取り" #N L"::グラデーションの塗り方", 0, gradient_blend_list),                \
+            FILTER_ITEM_TRACK(L"縁取り" #N L"::グラデーションの角度", 0.0, -360.0, 360.0, 0.01),                 \
+            FILTER_ITEM_SELECT(L"縁取り" #N L"::グラデーションの当てる所", 0, border_gradient_target_list),      \
             FILTER_ITEM_HIDE_RULE(L"縁取り" #N, kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N),     \
             {FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::太さ", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
              FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::奥ずらし", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
@@ -411,7 +435,16 @@ struct BorderItems {
              FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::ベベルの形", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
              FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::質感", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
              FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::色", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
-             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::発光(%)", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N)} \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::発光(%)", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::グラデーション", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::グラデーションの色", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::グラデーションの塗り方", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::グラデーションの角度", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N), \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::グラデーションの当てる所", kItemBorderCount, FILTER_ITEM_HIDE_RULE::OPERATOR::LESS, N)}, \
+            {FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::グラデーションの色", L"縁取り" #N L"::グラデーション", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0), \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::グラデーションの塗り方", L"縁取り" #N L"::グラデーション", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0), \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::グラデーションの角度", L"縁取り" #N L"::グラデーション", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0), \
+             FILTER_ITEM_HIDE_RULE(L"縁取り" #N L"::グラデーションの当てる所", L"縁取り" #N L"::グラデーション", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0)} \
     }
 // 既定は遊技文字の定番に寄せた 黒 → 紫 → 緑 → 黒
 BorderItems border_items[kMaxBorderLayers] = {
@@ -698,12 +731,20 @@ void* items[] = {
     &group_border, &border_count_item, &border_join_item,
     &border_items[0].group, &border_items[0].width, &border_items[0].step_back, &border_items[0].thickness,
     &border_items[0].bevel, &border_items[0].bevel_profile, &border_items[0].material, &border_items[0].color, &border_items[0].glow,
+    &border_items[0].gradient, &border_items[0].gradient_colors, &border_items[0].gradient_blend,
+    &border_items[0].gradient_angle, &border_items[0].gradient_target,
     &border_items[1].group, &border_items[1].width, &border_items[1].step_back, &border_items[1].thickness,
     &border_items[1].bevel, &border_items[1].bevel_profile, &border_items[1].material, &border_items[1].color, &border_items[1].glow,
+    &border_items[1].gradient, &border_items[1].gradient_colors, &border_items[1].gradient_blend,
+    &border_items[1].gradient_angle, &border_items[1].gradient_target,
     &border_items[2].group, &border_items[2].width, &border_items[2].step_back, &border_items[2].thickness,
     &border_items[2].bevel, &border_items[2].bevel_profile, &border_items[2].material, &border_items[2].color, &border_items[2].glow,
+    &border_items[2].gradient, &border_items[2].gradient_colors, &border_items[2].gradient_blend,
+    &border_items[2].gradient_angle, &border_items[2].gradient_target,
     &border_items[3].group, &border_items[3].width, &border_items[3].step_back, &border_items[3].thickness,
     &border_items[3].bevel, &border_items[3].bevel_profile, &border_items[3].material, &border_items[3].color, &border_items[3].glow,
+    &border_items[3].gradient, &border_items[3].gradient_colors, &border_items[3].gradient_blend,
+    &border_items[3].gradient_angle, &border_items[3].gradient_target,
     &group_light, &exposure_item, &env_kind_item, &env_file_item, &env_intensity_item, &env_rotation_item, &key_light_item,
     &group_bloom, &bloom_intensity_item, &bloom_threshold_item, &bloom_scatter_item,
     &group_glint, &glint_intensity_item, &glint_threshold_item, &glint_rays_item, &glint_angle_item, &glint_length_item,
@@ -733,7 +774,10 @@ void* items[] = {
 #define TEXT3D_BORDER_HIDE(I)                                                                                      \
     &border_items[I].hide, &border_items[I].hide_items[0], &border_items[I].hide_items[1], &border_items[I].hide_items[2], \
         &border_items[I].hide_items[3], &border_items[I].hide_items[4], &border_items[I].hide_items[5],              \
-        &border_items[I].hide_items[6], &border_items[I].hide_items[7]
+        &border_items[I].hide_items[6], &border_items[I].hide_items[7], &border_items[I].hide_items[8],               \
+        &border_items[I].hide_items[9], &border_items[I].hide_items[10], &border_items[I].hide_items[11],            \
+        &border_items[I].hide_items[12], &border_items[I].gradient_hide[0], &border_items[I].gradient_hide[1],       \
+        &border_items[I].gradient_hide[2], &border_items[I].gradient_hide[3]
     TEXT3D_BORDER_HIDE(0), TEXT3D_BORDER_HIDE(1), TEXT3D_BORDER_HIDE(2), TEXT3D_BORDER_HIDE(3),
 #undef TEXT3D_BORDER_HIDE
     &anim_hide_rules[0], &anim_hide_rules[1], &anim_hide_rules[2], &anim_hide_rules[3], &anim_hide_rules[4],
@@ -816,7 +860,10 @@ std::vector<LPCWSTR> preset_item_names(bool with_shape) {
         if (with_shape) {
             for (LPCWSTR x : {b.width.name, b.step_back.name, b.thickness.name, b.bevel.name, b.bevel_profile.name}) n.push_back(x);
         }
-        for (LPCWSTR x : {b.material.name, b.color.name, b.glow.name}) n.push_back(x);
+        for (LPCWSTR x : {b.material.name, b.color.name, b.glow.name, b.gradient.name, b.gradient_colors.name,
+                          b.gradient_blend.name, b.gradient_angle.name, b.gradient_target.name}) {
+            n.push_back(x);
+        }
     }
     for (LPCWSTR x : {exposure_item.name, env_kind_item.name, env_file_item.name, env_intensity_item.name, env_rotation_item.name,
                       key_light_item.name, bloom_intensity_item.name, bloom_threshold_item.name, bloom_scatter_item.name,
@@ -948,26 +995,50 @@ BevelProfile bevel_profile_of(int value) {
     return value >= 0 && value < kBevelProfileCount ? static_cast<BevelProfile>(value) : BevelProfile::Round;
 }
 
-ColorGradient gradient_from_items() {
-    ColorGradient g;
-    g.enabled = gradient_enable_item.value;
-    g.count = std::clamp(gradient_colors_item.num, 0, kMaxGradientStops);
+// 色の一覧の項目 → グラデーションの色
+void gradient_stops_from_item(const FILTER_ITEM_COLOR_LIST<kMaxGradientStops>& item, ColorGradient& g) {
+    g.count = std::clamp(item.num, 0, kMaxGradientStops);
     for (int i = 0; i < g.count; ++i) {
-        const auto& v = gradient_colors_item.value[i];
+        const auto& v = item.value[i];
         GradientStop& st = g.stops[static_cast<std::size_t>(i)];
         st.color = srgb_to_linear(Vec3{static_cast<float>(v.color.r) / 255.0f, static_cast<float>(v.color.g) / 255.0f,
                                        static_cast<float>(v.color.b) / 255.0f});
         st.position = static_cast<float>(v.position) / 10000.0f;
     }
     sort_gradient_stops(g);
+}
+
+GradientBlend gradient_blend_of(int value) {
+    return value == static_cast<int>(GradientBlend::Replace) ? GradientBlend::Replace : GradientBlend::Multiply;
+}
+
+ColorGradient gradient_from_items() {
+    ColorGradient g;
+    g.enabled = gradient_enable_item.value;
+    gradient_stops_from_item(gradient_colors_item, g);
     g.angle_deg = static_cast<float>(gradient_angle_item.value);
-    g.blend = gradient_blend_item.value == static_cast<int>(GradientBlend::Replace) ? GradientBlend::Replace
-                                                                                    : GradientBlend::Multiply;
+    g.blend = gradient_blend_of(gradient_blend_item.value);
     g.range = gradient_range_item.value == static_cast<int>(GradientRange::PerGlyph) ? GradientRange::PerGlyph
                                                                                       : GradientRange::Whole;
     g.slot_mask = gradient_slot_mask(static_cast<GradientTarget>(
         std::clamp(gradient_target_item.value, 0, static_cast<int>(GradientTarget::Count) - 1)));
     return g;
+}
+
+// 縁取りごとのグラデーション ([i] = 縁取り i + 1)。使わない縁取りのものは切っておく
+std::array<ColorGradient, kMaxBorderLayers> border_gradients_from_items() {
+    std::array<ColorGradient, kMaxBorderLayers> out{};
+    for (int i = 0; i < kMaxBorderLayers; ++i) {
+        const BorderItems& b = border_items[i];
+        ColorGradient& g = out[static_cast<std::size_t>(i)];
+        g.enabled = b.gradient.value && i < border_count();
+        gradient_stops_from_item(b.gradient_colors, g);
+        g.angle_deg = static_cast<float>(b.gradient_angle.value);
+        g.blend = gradient_blend_of(b.gradient_blend.value);
+        g.slot_mask = border_gradient_slot_mask(
+            i + 1, static_cast<GradientTarget>(std::clamp(b.gradient_target.value, 0, kBorderGradientTargetCount - 1)));
+    }
+    return out;
 }
 
 BevelQuality bevel_quality() {
@@ -1050,6 +1121,7 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
     p.shine_center = r.shine_center;
     p.patterns = r.patterns;
     p.gradient = r.gradient;
+    p.border_gradients = r.border_gradients;
     p.iridescence = r.iridescence;
     p.text_glow = r.text_glow;
     p.shadow = r.shadow;
@@ -1057,6 +1129,11 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
         const Bounds& lb = r.source->mesh->letters_bounds;
         p.gradient_lo = {lb.min.x, lb.min.y};
         p.gradient_hi = {lb.max.x, lb.max.y};
+        for (int i = 0; i < kMaxBorderLayers; ++i) {
+            const Bounds& bb = r.source->mesh->layer_bounds[static_cast<std::size_t>(i + 1)];
+            p.border_gradient_lo[static_cast<std::size_t>(i)] = {bb.min.x, bb.min.y};
+            p.border_gradient_hi[static_cast<std::size_t>(i)] = {bb.max.x, bb.max.y};
+        }
     }
     p.culling = r.culling;
     p.msaa = 4;
@@ -1182,6 +1259,7 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         r.view = sanitize(view_item.value ? *view_item.value : ViewData{});
         r.materials = materials_from_items();
         r.gradient = gradient_from_items();
+        r.border_gradients = border_gradients_from_items();
         r.exposure = static_cast<float>(exposure_item.value);
         r.environment = resolve_environment(inst);
         r.env_intensity = static_cast<float>(env_intensity_item.value);
@@ -1315,7 +1393,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.23.0 (gradient on sides)",
+    L"text3d_b v0.24.0 (border gradients)",
     items,
     func_proc_video,
     nullptr,
@@ -1791,7 +1869,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.23.0 (gradient on sides)",
+    L"text3d_b v0.24.0 (border gradients)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

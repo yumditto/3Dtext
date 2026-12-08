@@ -100,11 +100,18 @@ struct SceneConstants {
     std::uint32_t groove_mask;
     float groove_pad[3];
     float groove_range[kMaxBorderLayers + 1][4];  // 縁ごとの側面の奥行きの範囲 (z0, z1, -, -)
+    // 縁取りごとのグラデーション ([i] = 縁取り i + 1)。色の並びは grad_stops と同じ
+    float bgrad_stops[kMaxBorderLayers][kMaxGradientStops][4];
+    float bgrad_box[kMaxBorderLayers][4];          // 範囲 = 縁取りの外接矩形 (lo.x, lo.y, hi.x, hi.y)
+    float bgrad_dir[kMaxBorderLayers][4];          // 向き (x, y, -, -)
+    std::uint32_t bgrad_info[kMaxBorderLayers][4];  // 色の数 (0 ならなし), 当てる面のビット, 0 掛ける / 1 置き換える, -
 };
 static_assert(kMeshMaterialSlots == 20, "scene.hlsl の materials[] の数と合わせる");
 static_assert(kMaxSurfacePatterns == 2, "scene.hlsl の patterns[] の数と合わせる");
 static_assert(kMaxGradientStops == 8, "scene.hlsl の grad_stops[] の数と合わせる");
-static_assert(sizeof(SceneConstants) == 176 + 48 * kMeshMaterialSlots + 48 + 32 * kMaxSurfacePatterns + 16 * kMaxGradientStops + 48 + 32 + 32 + 32 + 16 * (kMaxBorderLayers + 1));
+static_assert(sizeof(SceneConstants) == 176 + 48 * kMeshMaterialSlots + 48 + 32 * kMaxSurfacePatterns + 16 * kMaxGradientStops + 48 + 32 + 32 + 32 + 16 * (kMaxBorderLayers + 1) +
+              16 * kMaxGradientStops * kMaxBorderLayers + 48 * kMaxBorderLayers);
+static_assert(kMaxBorderLayers == 4, "scene.hlsl の bgrad_* の数と合わせる");
 
 GpuMaterial to_gpu(const PbrMaterial& m) {
     return {{m.base_color.x, m.base_color.y, m.base_color.z}, m.metallic, m.roughness,
@@ -1324,13 +1331,39 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
             const Vec2 dir = gradient_direction(grad.angle_deg);
             c.grad_dir[0] = dir.x;
             c.grad_dir[1] = dir.y;
-            c.grad_mask = grad.slot_mask;
+            GradientSet set;
+            set.text = grad;
+            set.borders = params.border_gradients;
+            c.grad_mask = text_gradient_mask(set);  // 自分のグラデーションを持つ縁取りの面は除く
             c.grad_whole[0] = params.gradient_lo.x;
             c.grad_whole[1] = params.gradient_lo.y;
             c.grad_whole[2] = params.gradient_hi.x;
             c.grad_whole[3] = params.gradient_hi.y;
             c.grad_blend = grad.blend == GradientBlend::Replace ? 1u : 0u;
             c.grad_range = grad.range == GradientRange::PerGlyph ? 1u : 0u;
+            for (int l = 0; l < kMaxBorderLayers; ++l) {
+                const auto li = static_cast<std::size_t>(l);
+                ColorGradient bg = params.border_gradients[li];
+                sort_gradient_stops(bg);
+                const bool on = bg.enabled && bg.count > 0;
+                c.bgrad_info[l][0] = on ? static_cast<std::uint32_t>(bg.count) : 0u;
+                c.bgrad_info[l][1] = bg.slot_mask;
+                c.bgrad_info[l][2] = bg.blend == GradientBlend::Replace ? 1u : 0u;
+                for (int k = 0; k < bg.count; ++k) {
+                    const GradientStop& st = bg.stops[static_cast<std::size_t>(k)];
+                    c.bgrad_stops[l][k][0] = st.color.x;
+                    c.bgrad_stops[l][k][1] = st.color.y;
+                    c.bgrad_stops[l][k][2] = st.color.z;
+                    c.bgrad_stops[l][k][3] = st.position;
+                }
+                const Vec2 bd = gradient_direction(bg.angle_deg);
+                c.bgrad_dir[l][0] = bd.x;
+                c.bgrad_dir[l][1] = bd.y;
+                c.bgrad_box[l][0] = params.border_gradient_lo[li].x;
+                c.bgrad_box[l][1] = params.border_gradient_lo[li].y;
+                c.bgrad_box[l][2] = params.border_gradient_hi[li].x;
+                c.bgrad_box[l][3] = params.border_gradient_hi[li].y;
+            }
         }
         {
             const IridescenceParams& ip = params.iridescence;

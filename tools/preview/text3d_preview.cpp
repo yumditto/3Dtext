@@ -186,6 +186,8 @@ struct Options {
     int pattern_count = 0;
     // 多色グラデーション: --gradient 角度,whole|glyph,mul|replace,RRGGBB@位置(0〜100),...  当てる所: --gradient-target 0〜3 (1 = 側面も)
     ColorGradient gradient;
+    // 縁取りごとのグラデーション: --border-gradient 縁取り(1〜4),角度,mul|replace,当てる所(0 前面とベベル/1 +側面/2 側面),RRGGBB@位置,...
+    std::array<ColorGradient, kMaxBorderLayers> border_gradients{};
     // 虹色の映り込み: --iridescence 強さ(0〜1)[,厚さnm[,むら(0〜1)[,むらの大きさpx[,当てる所]]]]
     IridescenceParams iridescence;
     // 文字本体の発光: --glow 強さ(1 = 100%)[,色 RRGGBB|surface[,当てる所 face|front|bevel|side|text|b1..b4|borders|all]]
@@ -460,7 +462,7 @@ bool parse(int argc, char** argv, Options& o) {
                 }
             }
         }
-        else if (k == "--gradient") {
+        else if (k == "--gradient" || k == "--border-gradient") {
             std::string v = next();
             std::vector<std::string> fs;
             size_t start = 0;
@@ -470,11 +472,23 @@ bool parse(int argc, char** argv, Options& o) {
                 if (comma == std::string::npos) break;
                 start = comma + 1;
             }
-            ColorGradient& g = o.gradient;
+            const bool border = k == "--border-gradient";
+            int layer = 0;
+            if (border) {
+                layer = std::clamp(std::atoi(fs[0].c_str()), 1, kMaxBorderLayers);
+                fs.erase(fs.begin());
+            }
+            ColorGradient& g = border ? o.border_gradients[static_cast<size_t>(layer - 1)] : o.gradient;
             g.enabled = true;
             g.angle_deg = static_cast<float>(std::atof(fs[0].c_str()));
-            g.range = fs.size() > 1 && fs[1] == "glyph" ? GradientRange::PerGlyph : GradientRange::Whole;
-            g.blend = fs.size() > 2 && fs[2] == "replace" ? GradientBlend::Replace : GradientBlend::Multiply;
+            if (border) {
+                g.blend = fs.size() > 1 && fs[1] == "replace" ? GradientBlend::Replace : GradientBlend::Multiply;
+                g.slot_mask = border_gradient_slot_mask(
+                    layer, static_cast<GradientTarget>(fs.size() > 2 ? std::clamp(std::atoi(fs[2].c_str()), 0, 2) : 0));
+            } else {
+                g.range = fs.size() > 1 && fs[1] == "glyph" ? GradientRange::PerGlyph : GradientRange::Whole;
+                g.blend = fs.size() > 2 && fs[2] == "replace" ? GradientBlend::Replace : GradientBlend::Multiply;
+            }
             g.count = 0;
             for (size_t si = 3; si < fs.size() && g.count < kMaxGradientStops; ++si) {
                 const size_t at = fs[si].find('@');
@@ -820,7 +834,14 @@ int main(int argc, char** argv) {
             for (const SurfacePattern& pat : o.patterns) {
                 if (pat.type != PatternType::None && ((pat.slot_mask >> slot) & 1u)) patterned = true;
             }
-            const bool graded = o.gradient.enabled && ((o.gradient.slot_mask >> slot) & 1u);
+            GradientSet gradients;
+            gradients.text = o.gradient;
+            gradients.borders = o.border_gradients;
+            const int glayer = std::min(static_cast<int>(v[0].face.layer), kMaxBorderLayers);
+            const ColorGradient* own = glayer >= 1 ? &o.border_gradients[static_cast<size_t>(glayer - 1)] : nullptr;
+            const bool graded = (o.gradient.enabled && ((text_gradient_mask(gradients) >> slot) & 1u)) ||
+                                (own && own->enabled && ((own->slot_mask >> slot) & 1u));
+            const Bounds& lbox = mesh.layer_bounds[static_cast<size_t>(glayer)];
             const bool iridescent = o.iridescence.strength > 0.0f && ((o.iridescence.slot_mask >> slot) & 1u);
             const bool grooved = o.groove.count > 0 && ((o.groove.slot_mask >> slot) & 1u);
             const Vec2 side_range = mesh.side_z[std::min<std::size_t>(v[0].face.layer, kMaxBorderLayers)];
@@ -855,7 +876,10 @@ int main(int argc, char** argv) {
                     PbrMaterial mat = face_mat;
                     if (graded || patterned || iridescent) {
                         const Vec3 rp = (v[0].rest * a + v[1].rest * b + v[2].rest * c) * s;
-                        if (graded) apply_gradient(o.gradient, slot, rp, gbox_lo, gbox_hi, mat);
+                        if (graded) {
+                            apply_gradients(gradients, slot, rp, gbox_lo, gbox_hi, {lbox.min.x, lbox.min.y},
+                                            {lbox.max.x, lbox.max.y}, mat);
+                        }
                         if (iridescent) apply_iridescence(o.iridescence, slot, rp, mat);
                     }
                     float groove_occ = 1.0f;

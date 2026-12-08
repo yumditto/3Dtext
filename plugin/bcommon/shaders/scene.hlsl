@@ -47,6 +47,11 @@ cbuffer Scene : register(b0) {
     uint groove_count;    float groove_width;  float groove_depth;  float groove_dark;
     uint groove_mask;     float3 groove_pad;
     float4 groove_range[5];  // 縁ごとの側面の奥行きの範囲 (z0, z1)。core の TextMesh::side_z
+    // 縁取りごとのグラデーション ([i] = 縁取り i + 1)。縁取りの面では文字のグラデーションより優先する
+    float4 bgrad_stops[32];  // [縁取り * 8 + k]。rgb = 色, a = 位置
+    float4 bgrad_box[4];     // 範囲 = 縁取りの外接矩形 (lo.xy, hi.xy)
+    float4 bgrad_dir[4];     // 向き (xy)
+    uint4 bgrad_info[4];     // 色の数 (0 ならなし), 当てる面のビット, 0 掛ける / 1 置き換える, -
 };
 
 Texture2D<float4> env_map : register(t0);
@@ -324,14 +329,18 @@ void apply_patterns(uint slot, float3 p, inout float3 N, inout Material m) {
 }
 
 // ---- 多色グラデーション (core/src/gradient.cpp と同じ式) ----
-float3 sample_gradient(float t) {
-    uint n = min(grad_count, 8u);
-    float3 c = grad_stops[0].rgb;
-    if (t > grad_stops[0].a) {
+// 色の並び stops[base + 0..n-1] の位置 t の色。文字は grad_stops、縁取りは bgrad_stops
+float4 gradient_stop(bool border, uint index) { return border ? bgrad_stops[index] : grad_stops[index & 7u]; }
+
+float3 sample_gradient(bool border, uint base, uint count, float t) {
+    uint n = min(count, 8u);
+    float4 first = gradient_stop(border, base);
+    float3 c = first.rgb;
+    if (t > first.a) {
         [unroll] for (uint k = 1; k < 8u; ++k) {
             if (k < n) {
-                float4 a = grad_stops[k - 1];
-                float4 b = grad_stops[k];
+                float4 a = gradient_stop(border, base + k - 1);
+                float4 b = gradient_stop(border, base + k);
                 if (t > a.a) {
                     float span = b.a - a.a;
                     float f = span > 1e-6 ? saturate((t - a.a) / span) : 1.0;
@@ -343,16 +352,30 @@ float3 sample_gradient(float t) {
     return c;
 }
 
-void apply_gradient(uint slot, float3 rest, float4 gbox, inout Material m) {
-    if (grad_count == 0 || ((grad_mask >> slot) & 1u) == 0u) return;
-    float4 box = grad_range == 1 ? gbox : grad_whole;
-    float2 xs = float2(box.x, box.z) * grad_dir.x;
-    float2 ys = float2(box.y, box.w) * grad_dir.y;
+float gradient_position(float2 p, float2 dir, float4 box) {
+    float2 xs = float2(box.x, box.z) * dir.x;
+    float2 ys = float2(box.y, box.w) * dir.y;
     float lo = min(xs.x, xs.y) + min(ys.x, ys.y);
     float hi = max(xs.x, xs.y) + max(ys.x, ys.y);
     float span = hi - lo;
-    float t = span > 1e-6 ? saturate((dot(rest.xy, grad_dir) - lo) / span) : 0.5;
-    float3 c = sample_gradient(t);
+    return span > 1e-6 ? saturate((dot(p, dir) - lo) / span) : 0.5;
+}
+
+// core の apply_gradients: 縁取りの面は、その縁取り自身のグラデーションがあればそれ、なければ文字のもの
+void apply_gradient(uint slot, float3 rest, float4 gbox, inout Material m) {
+    uint layer = slot / 4u;
+    if (layer >= 1u && layer <= 4u) {
+        uint4 info = bgrad_info[layer - 1u];
+        if (info.x != 0u && ((info.y >> slot) & 1u) != 0u) {
+            float t = gradient_position(rest.xy, bgrad_dir[layer - 1u].xy, bgrad_box[layer - 1u]);
+            float3 bc = sample_gradient(true, (layer - 1u) * 8u, info.x, t);
+            m.base_color = info.z == 1u ? bc : m.base_color * bc;
+            return;
+        }
+    }
+    if (grad_count == 0 || ((grad_mask >> slot) & 1u) == 0u) return;
+    float t = gradient_position(rest.xy, grad_dir, grad_range == 1 ? gbox : grad_whole);
+    float3 c = sample_gradient(false, 0u, grad_count, t);
     m.base_color = grad_blend == 1 ? c : m.base_color * c;
 }
 

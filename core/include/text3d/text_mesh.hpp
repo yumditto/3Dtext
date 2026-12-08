@@ -53,6 +53,9 @@ struct TextMesh {
     // 側面 (FaceGroup::Side) の奥行きの範囲 (z の最小, 最大)。[0] = 文字、[1〜] = 縁取り。側面が無ければ (0, 0)。
     // 側面の溝 (side_groove.hpp) の位置を決めるのに使う
     std::array<Vec2, kMaxBorderLayers + 1> side_z{};
+    // 縁ごと ([0] = 文字、[1〜] = 縁取り) の全頂点の外接直方体。頂点が無ければ 0。
+    // 縁取りのグラデーション (gradient.hpp の GradientSet) の範囲に使う
+    std::array<Bounds, kMaxBorderLayers + 1> layer_bounds{};
     TextLayout layout;
     std::size_t triangle_count = 0;
     std::size_t failed_glyphs = 0;      // アウトラインはあるのに三角形分割できなかった文字の数

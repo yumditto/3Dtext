@@ -1,6 +1,8 @@
 #pragma once
 // 3Dテキスト コア: 文字の多色グラデーション (前面・ベベル、選べば側面・縁取りにも)
 //
+// 縁取りには文字とは別に、縁取りごとのグラデーションも付けられる (GradientSet)。
+//
 // 文字の座標 (文字アニメで動かす前の位置 MeshVertex::rest) の xy を、角度の向きへ投影した位置で色を決める。
 // 範囲は「文字列全体」(文字だけの外接矩形) か「文字ごと」(その文字の外接矩形 MeshVertex::glyph_min/max)。
 // 色は材質の色に掛ける (白で元のまま) か、材質の色を置き換える。
@@ -10,6 +12,7 @@
 #include <cstdint>
 
 #include "text3d/math.hpp"
+#include "text3d/mesh.hpp"
 #include "text3d/outline.hpp"
 #include "text3d/pbr.hpp"
 
@@ -70,5 +73,27 @@ Vec3 sample_gradient(const ColorGradient& g, float t);
 
 // slot の面の、文字の座標 rest の点にグラデーションをかける (box = 範囲の外接矩形の xy)
 void apply_gradient(const ColorGradient& g, int slot, Vec3 rest, Vec2 box_lo, Vec2 box_hi, PbrMaterial& m);
+
+// ---- 縁取りごとのグラデーション ----
+// 縁取りの面に、その縁取り自身のグラデーションがあれば、文字のグラデーション (「文字と縁取りの…」で縁取りにも
+// 当てている場合) より優先する。縁取りのグラデーションの範囲は、いつもその縁取りの外接矩形
+// (TextMesh::layer_bounds の xy) で、range は見ない (縁取りは全文字でつながった 1 つの形のため)
+struct GradientSet {
+    ColorGradient text;                                   // 文字のグラデーション
+    std::array<ColorGradient, kMaxBorderLayers> borders;  // borders[i] = 縁取り i + 1
+};
+
+// 縁取り layer (1〜kMaxBorderLayers) の当てる所のビット。target は 前面とベベル / 前面・ベベル・側面 / 側面
+// (TextFrontBevel / TextWithSide / TextSide。AllWithSide は TextWithSide と同じ)。layer が範囲外なら 0
+std::uint32_t border_gradient_slot_mask(int layer, GradientTarget target);
+
+// 文字のグラデーションを実際に当てる面 = text.slot_mask から、自分のグラデーションを当てる縁取りの面を除いたもの
+std::uint32_t text_gradient_mask(const GradientSet& s);
+
+// slot の面の rest の点に、当てるグラデーションをかける。
+// text_lo/hi = 文字のグラデーションの範囲 (全体なら letters_bounds、文字ごとならその文字の矩形)、
+// border_lo/hi = slot の縁取りの外接矩形 (縁取りのグラデーションの範囲。文字の面では使わない)
+void apply_gradients(const GradientSet& s, int slot, Vec3 rest, Vec2 text_lo, Vec2 text_hi, Vec2 border_lo,
+                     Vec2 border_hi, PbrMaterial& m);
 
 }  // namespace text3d
