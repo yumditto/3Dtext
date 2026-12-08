@@ -44,6 +44,7 @@
 #include "text3d/ambient_occlusion.hpp"
 #include "text3d/bevel.hpp"
 #include "text3d/camera.hpp"
+#include "text3d/depth_of_field.hpp"
 #include "text3d/drop_shadow.hpp"
 #include "text3d/gradient.hpp"
 #include "text3d/preset_file.hpp"
@@ -142,6 +143,7 @@ struct RenderedObject {
     TextGlowParams text_glow;       // 文字本体の発光 (点滅を掛けた後の強さ)
     DropShadowParams shadow;        // 文字の影
     AoParams ao;                    // すき間の陰り
+    DofParams dof;                  // 被写界深度
     bool culling = true;
     int out_width = 1920, out_height = 1080;
 };
@@ -602,6 +604,13 @@ auto group_ao = FILTER_ITEM_GROUP(L"すき間の陰り", false);
 auto ao_strength_item = FILTER_ITEM_TRACK(L"陰り::強さ(%)", 0.0, 0.0, 100.0, 0.1, L"なし");
 auto ao_radius_item = FILTER_ITEM_TRACK(L"陰り::範囲(px)", 24.0, 1.0, 500.0, 0.1);
 
+// 被写界深度 (DOF): ピントの位置から奥行きが離れた所をぼかす。ピントの位置は文字の中心 (視点の注視点) からのずれ
+auto group_dof = FILTER_ITEM_GROUP(L"被写界深度", false);
+auto dof_blur_item = FILTER_ITEM_TRACK(L"被写界深度::ぼけ(px)", 0.0, 0.0, 200.0, 0.1, L"なし");
+auto dof_focus_item = FILTER_ITEM_TRACK(L"被写界深度::ピントの位置(px)", 0.0, -5000.0, 5000.0, 0.1);
+auto dof_range_item = FILTER_ITEM_TRACK(L"被写界深度::ピントの範囲(px)", 20.0, 0.0, 5000.0, 0.1);
+auto dof_falloff_item = FILTER_ITEM_TRACK(L"被写界深度::ぼけきる距離(px)", 200.0, 0.0, 5000.0, 0.1);
+
 // 質感プリセット: 質感・ライティング・演出の設定をファイルに保存し、別のオブジェクトで読み込む
 void save_preset_clicked(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR item);
 void load_preset_clicked(EDIT_SECTION* edit, OBJECT_HANDLE object, LPCWSTR effect, LPCWSTR item);
@@ -725,6 +734,7 @@ void* items[] = {
     &group_text_glow, &glow_strength_item, &glow_mode_item, &glow_color_item, &glow_target_item, &glow_pulse_speed_item,
     &glow_pulse_depth_item,
     &group_ao, &ao_strength_item, &ao_radius_item,
+    &group_dof, &dof_blur_item, &dof_focus_item, &dof_range_item, &dof_falloff_item,
     &group_shadow, &shadow_opacity_item, &shadow_color_item, &shadow_distance_item, &shadow_angle_item, &shadow_blur_item,
     &group_preset, &preset_with_shape_item, &preset_save_item, &preset_load_item,
     &group_anim, &anim_enable_item, &anim_duration_item, &anim_start_item, &anim_unit_item,
@@ -835,7 +845,8 @@ std::vector<LPCWSTR> preset_item_names(bool with_shape) {
                       iri_target_item.name, glow_strength_item.name, glow_mode_item.name, glow_color_item.name,
                       glow_target_item.name, glow_pulse_speed_item.name, glow_pulse_depth_item.name,
                       shadow_opacity_item.name, shadow_color_item.name, shadow_distance_item.name, shadow_angle_item.name,
-                      shadow_blur_item.name, ao_strength_item.name, ao_radius_item.name}) {
+                      shadow_blur_item.name, ao_strength_item.name, ao_radius_item.name, dof_blur_item.name,
+                      dof_focus_item.name, dof_range_item.name, dof_falloff_item.name}) {
         n.push_back(x);
     }
     for (const PatternItems& p : pattern_items) {
@@ -1037,6 +1048,8 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
     p.proj_near = fc.near_z;
     p.proj_far = fc.far_z;
     p.ao = r.ao;
+    p.dof = r.dof;
+    p.dof_focus_z = r.view.distance + r.dof.focus_offset;  // 注視点 (文字の中心) までの距離 + ずらし
     p.materials = r.materials;
     p.exposure = r.exposure;
     p.environment = r.environment.get();
@@ -1257,6 +1270,10 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         }
         r.ao.strength = static_cast<float>(std::clamp(ao_strength_item.value, 0.0, 100.0) / 100.0);
         r.ao.radius = static_cast<float>(ao_radius_item.value);
+        r.dof.blur = static_cast<float>(std::clamp(dof_blur_item.value, 0.0, static_cast<double>(kDofMaxBlur)));
+        r.dof.focus_offset = static_cast<float>(dof_focus_item.value);
+        r.dof.focus_range = static_cast<float>(std::max(0.0, dof_range_item.value));
+        r.dof.falloff = static_cast<float>(std::max(0.0, dof_falloff_item.value));
         {
             DropShadowParams& sh = r.shadow;
             sh.opacity = static_cast<float>(std::clamp(shadow_opacity_item.value, 0.0, 100.0) / 100.0);
@@ -1321,7 +1338,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.19.0 (supersampling)",
+    L"text3d_b v0.20.0 (depth of field)",
     items,
     func_proc_video,
     nullptr,
@@ -1473,6 +1490,10 @@ void render_view() {
     // (焦点距離も同じ倍率にするので、すき間の陰りの範囲も出力と一致する)
     const float scale = r.out_height > 0 ? static_cast<float>(h) / static_cast<float>(r.out_height) : 1.0f;
     win::FrameParams params = frame_params(r, static_cast<float>(w), static_cast<float>(h), scale);
+    // 出力の px で決める量 (影の距離・ぼかし、被写界深度のぼけ) も表示の倍率に合わせる
+    params.shadow.distance *= scale;
+    params.shadow.blur *= scale;
+    params.dof.blur *= scale;
     params.guard = win::StateGuard::Manual;  // 自前のデバイスなので退避は不要だが、軽い方で
     win::RenderReport report;
     g_ed.renderer.render(back.Get(), draw_items, params, report);
@@ -1793,7 +1814,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.19.0 (supersampling)",
+    L"text3d_b v0.20.0 (depth of field)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

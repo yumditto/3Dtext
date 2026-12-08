@@ -399,10 +399,14 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
 
     const auto t0 = std::chrono::steady_clock::now();
     ComPtr<ID3DBlob> vs, ps, post_vs, post_ps, bloom_vs, bloom_pre, bloom_down, bloom_up, glint_bright, glint_rowmax,
-        glint_select, glint_streak, shadow_down, shadow_blur, ao_ps[2], ao_blur[2], ao_apply;
+        glint_select, glint_streak, shadow_down, shadow_blur, ao_ps[2], ao_blur[2], ao_apply, dof_color, dof_coc[2], dof_dilate,
+        dof_gather, dof_tent, dof_apply[2];
     const char* scene = shaders::k_scene;
     const char* ao = shaders::k_ao;
     const D3D_SHADER_MACRO ao_msaa[] = {{"AO_MSAA", "1"}, {nullptr, nullptr}};
+    const char* dof = shaders::k_dof;
+    const std::size_t dof_len = sizeof(shaders::k_dof) - 1;
+    const D3D_SHADER_MACRO dof_msaa[] = {{"DOF_MSAA", "1"}, {nullptr, nullptr}};
     const char* post = shaders::k_post;
     const char* bloom = shaders::k_bloom;
     if (!compile(scene, sizeof(shaders::k_scene) - 1, "vsmain", "vs_5_0", vs, report.error) ||
@@ -423,7 +427,15 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
         !compile(ao, sizeof(shaders::k_ao) - 1, "psao", "ps_5_0", ao_ps[1], report.error, ao_msaa) ||
         !compile(ao, sizeof(shaders::k_ao) - 1, "psaoblur", "ps_5_0", ao_blur[0], report.error) ||
         !compile(ao, sizeof(shaders::k_ao) - 1, "psaoblur", "ps_5_0", ao_blur[1], report.error, ao_msaa) ||
-        !compile(ao, sizeof(shaders::k_ao) - 1, "psaoapply", "ps_5_0", ao_apply, report.error)) {
+        !compile(ao, sizeof(shaders::k_ao) - 1, "psaoapply", "ps_5_0", ao_apply, report.error) ||
+        !compile(dof, dof_len, "psdofcolor", "ps_5_0", dof_color, report.error) ||
+        !compile(dof, dof_len, "psdofcoc", "ps_5_0", dof_coc[0], report.error) ||
+        !compile(dof, dof_len, "psdofcoc", "ps_5_0", dof_coc[1], report.error, dof_msaa) ||
+        !compile(dof, dof_len, "psdofdilate", "ps_5_0", dof_dilate, report.error) ||
+        !compile(dof, dof_len, "psdofgather", "ps_5_0", dof_gather, report.error) ||
+        !compile(dof, dof_len, "psdoftent", "ps_5_0", dof_tent, report.error) ||
+        !compile(dof, dof_len, "psdofapply", "ps_5_0", dof_apply[0], report.error) ||
+        !compile(dof, dof_len, "psdofapply", "ps_5_0", dof_apply[1], report.error, dof_msaa)) {
         return false;
     }
     report.shader_compile_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -457,6 +469,14 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
         make_ps(ao_blur[i].Get(), ao_blur_ps_[i]);
     }
     make_ps(ao_apply.Get(), ao_apply_ps_);
+    make_ps(dof_color.Get(), dof_color_ps_);
+    make_ps(dof_dilate.Get(), dof_dilate_ps_);
+    make_ps(dof_gather.Get(), dof_gather_ps_);
+    make_ps(dof_tent.Get(), dof_tent_ps_);
+    for (int i = 0; i < 2; ++i) {
+        make_ps(dof_coc[i].Get(), dof_coc_ps_[i]);
+        make_ps(dof_apply[i].Get(), dof_apply_ps_[i]);
+    }
     if (FAILED(hr)) {
         report.error = hr_text(L"シェーダの作成に失敗", hr);
         return false;
@@ -491,6 +511,8 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
     if (SUCCEEDED(hr)) hr = device->CreateBuffer(&cb, nullptr, &bloom_cb_);
     cb.ByteWidth = sizeof(AoConstants);
     if (SUCCEEDED(hr)) hr = device->CreateBuffer(&cb, nullptr, &ao_cb_);
+    cb.ByteWidth = sizeof(DofConstants);
+    if (SUCCEEDED(hr)) hr = device->CreateBuffer(&cb, nullptr, &dof_cb_);
 
     D3D11_RASTERIZER_DESC rs{};
     rs.FillMode = D3D11_FILL_SOLID;
@@ -885,6 +907,122 @@ ID3D11ShaderResourceView* Renderer::run_bloom(ID3D11DeviceContext* ctx, const Fr
 }
 
 static_assert(sizeof(Renderer::AoConstants) == 32, "ao.hlsl の cbuffer Ao と合わせる");
+static_assert(sizeof(Renderer::DofConstants) == 64, "dof.hlsl の cbuffer Dof と合わせる");
+
+bool Renderer::ensure_dof(UINT small_w, UINT small_h, RenderReport& report) {
+    constexpr std::size_t kCount = 6;
+    // 描き込み・読み取りできる 1 枚のテクスチャ
+    auto create_level = [this](UINT w, UINT h, DXGI_FORMAT format, BloomLevel& lv) -> HRESULT {
+        lv.width = w;
+        lv.height = h;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = format;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        HRESULT hr = device_->CreateTexture2D(&td, nullptr, &lv.tex);
+        if (SUCCEEDED(hr)) hr = device_->CreateRenderTargetView(lv.tex.Get(), nullptr, &lv.rtv);
+        if (SUCCEEDED(hr)) hr = device_->CreateShaderResourceView(lv.tex.Get(), nullptr, &lv.srv);
+        return hr;
+    };
+    if (dof_.size() == kCount && dof_[0].width == small_w && dof_[0].height == small_h && dof_sharp_.width == width_ &&
+        dof_sharp_.height == height_) {
+        return true;
+    }
+    dof_.clear();
+    dof_sharp_ = BloomLevel{};
+    // 0 色・1 ぼけの半径と奥行き・2 広げ (横)・3 広げ (縦)・4 集めた色・5 テント。奥行きは 32 ビットで持つ
+    const DXGI_FORMAT formats[kCount] = {kColorFormat, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32_FLOAT,
+                                         DXGI_FORMAT_R32G32_FLOAT, kColorFormat, kColorFormat};
+    HRESULT hr = S_OK;
+    for (std::size_t i = 0; i < kCount && SUCCEEDED(hr); ++i) {
+        BloomLevel lv;
+        hr = create_level(small_w, small_h, formats[i], lv);
+        dof_.push_back(std::move(lv));
+    }
+    if (SUCCEEDED(hr)) hr = create_level(width_, height_, kColorFormat, dof_sharp_);
+    if (FAILED(hr)) {
+        report.error = hr_text(L"被写界深度用テクスチャの作成に失敗", hr);
+        dof_.clear();
+        dof_sharp_ = BloomLevel{};
+        return false;
+    }
+    report.resources_recreated = true;
+    return true;
+}
+
+// 被写界深度 (core の apply_depth_of_field と同じ手順)。resolved_ をぼかした画像に置き換える
+void Renderer::run_dof(ID3D11DeviceContext* ctx, const FrameParams& params, RenderReport& report) {
+    const DofParams& dp = params.dof;
+    if (!(dp.blur > 0.0f) || !depth_srv_) return;
+    const int factor = dof_downsample_factor(ssaa_);
+    const UINT sw = static_cast<UINT>(dof_small_size(static_cast<int>(width_), factor));
+    const UINT sh = static_cast<UINT>(dof_small_size(static_cast<int>(height_), factor));
+    if (!ensure_dof(sw, sh, report)) return;
+    const int ms = msaa_ > 1 ? 1 : 0;
+    const float px_scale = static_cast<float>(ssaa_);
+    DofConstants c{};
+    c.full_size[0] = static_cast<float>(width_);
+    c.full_size[1] = static_cast<float>(height_);
+    c.small_size[0] = static_cast<float>(sw);
+    c.small_size[1] = static_cast<float>(sh);
+    c.near_z = params.proj_near;
+    c.far_z = params.proj_far;
+    c.focus_z = params.dof_focus_z;
+    c.blur = std::clamp(dp.blur, 0.0f, kDofMaxBlur);
+    c.focus_range = dp.focus_range;
+    c.falloff = dp.falloff;
+    c.px_scale = px_scale;
+    c.factor = static_cast<std::uint32_t>(factor);
+    c.reach = static_cast<std::int32_t>(std::ceil(c.blur * px_scale / static_cast<float>(factor)));
+    auto upload = [&](float dx, float dy) {
+        c.dir[0] = dx;
+        c.dir[1] = dy;
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->Map(dof_cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
+        std::memcpy(mapped.pData, &c, sizeof(c));
+        ctx->Unmap(dof_cb_.Get(), 0);
+        return true;
+    };
+    if (!upload(1.0f, 0.0f)) return;
+
+    // 元の画像をコピー (読みながら resolved_ へ書くため)
+    ctx->CopyResource(dof_sharp_.tex.Get(), resolved_.Get());
+
+    begin_glow_passes(ctx);
+    ID3D11Buffer* cb = dof_cb_.Get();
+    ctx->PSSetConstantBuffers(0, 1, &cb);
+    auto pass = [&](ID3D11PixelShader* ps, ID3D11RenderTargetView* rtv, UINT w, UINT h, ID3D11ShaderResourceView* t0,
+                    ID3D11ShaderResourceView* t2, ID3D11ShaderResourceView* t3) {
+        ID3D11ShaderResourceView* none[4] = {nullptr, nullptr, nullptr, nullptr};
+        ctx->PSSetShaderResources(0, 4, none);
+        ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f};
+        ctx->RSSetViewports(1, &vp);
+        ID3D11ShaderResourceView* srvs[4] = {t0, depth_srv_.Get(), t2, t3};
+        ctx->PSSetShaderResources(0, 4, srvs);
+        ctx->PSSetShader(ps, nullptr, 0);
+        ctx->Draw(3, 0);
+    };
+    pass(dof_color_ps_.Get(), dof_[0].rtv.Get(), sw, sh, dof_sharp_.srv.Get(), nullptr, nullptr);
+    pass(dof_coc_ps_[ms].Get(), dof_[1].rtv.Get(), sw, sh, nullptr, nullptr, nullptr);
+    pass(dof_dilate_ps_.Get(), dof_[2].rtv.Get(), sw, sh, dof_[1].srv.Get(), nullptr, nullptr);
+    if (upload(0.0f, 1.0f)) {
+        pass(dof_dilate_ps_.Get(), dof_[3].rtv.Get(), sw, sh, dof_[2].srv.Get(), nullptr, nullptr);
+        pass(dof_gather_ps_.Get(), dof_[4].rtv.Get(), sw, sh, dof_[0].srv.Get(), dof_[1].srv.Get(), dof_[3].srv.Get());
+        pass(dof_tent_ps_.Get(), dof_[5].rtv.Get(), sw, sh, dof_[4].srv.Get(), nullptr, nullptr);
+        pass(dof_apply_ps_[ms].Get(), resolved_rtv_.Get(), width_, height_, dof_sharp_.srv.Get(), dof_[5].srv.Get(),
+             dof_[3].srv.Get());
+    }
+    ID3D11ShaderResourceView* none[4] = {nullptr, nullptr, nullptr, nullptr};
+    ctx->PSSetShaderResources(0, 4, none);
+    end_glow_passes(ctx);
+}
 
 bool Renderer::ensure_ao(RenderReport& report) {
     if (ao_.size() == 2 && ao_[0].width == width_ && ao_[0].height == height_) return true;
@@ -1293,6 +1431,7 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
     ID3D11RenderTargetView* no_scene_rtv = nullptr;
     ctx->OMSetRenderTargets(1, &no_scene_rtv, nullptr);
     run_ao(ctx, params, report);  // すき間の陰り (色を暗くする。ブルームより前)
+    run_dof(ctx, params, report);  // 被写界深度 (陰りの後、ブルーム・影の元より前)
     ID3D11ShaderResourceView* bloom_srv = run_bloom(ctx, params, report);
     ID3D11ShaderResourceView* glint_srv = run_glint(ctx, params, report);
     // 影の距離・ぼかしは出力の px なので、内部の大きさ (× ssaa) に合わせる

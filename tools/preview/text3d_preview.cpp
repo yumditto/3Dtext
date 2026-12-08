@@ -26,6 +26,7 @@
 #include "text3d/bevel.hpp"
 #include "text3d/bloom.hpp"
 #include "text3d/camera.hpp"
+#include "text3d/depth_of_field.hpp"
 #include "text3d/drop_shadow.hpp"
 #include "text3d/environment.hpp"
 #include "text3d/gradient.hpp"
@@ -195,6 +196,8 @@ struct Options {
     DropShadowParams shadow;
     // すき間の陰り: --ao 強さ(0〜1)[,範囲px]
     AoParams ao;
+    // 被写界深度: --dof ぼけpx[,ピントの位置px[,ピントの範囲px[,ぼけきる奥行きpx]]]
+    DofParams dof;
     std::string out = "preview.ppm";
     // 項目を少しずつ動かしたときの形の作り直しの時間を測る (size / depth / bevel-width / bevel-depth / borderN)
     std::string bench;
@@ -357,6 +360,21 @@ bool parse(int argc, char** argv, Options& o) {
             const size_t comma = v.find(',');
             o.ao.strength = static_cast<float>(std::atof(v.substr(0, comma).c_str()));
             if (comma != std::string::npos) o.ao.radius = static_cast<float>(std::atof(v.substr(comma + 1).c_str()));
+        }
+        else if (k == "--dof") {
+            std::string v = next();
+            std::vector<float> fs;
+            size_t start = 0;
+            while (true) {
+                const size_t comma = v.find(',', start);
+                fs.push_back(static_cast<float>(std::atof(v.substr(start, comma == std::string::npos ? std::string::npos : comma - start).c_str())));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+            o.dof.blur = fs[0];
+            if (fs.size() > 1) o.dof.focus_offset = fs[1];
+            if (fs.size() > 2) o.dof.focus_range = fs[2];
+            if (fs.size() > 3) o.dof.falloff = fs[3];
         }
         else if (k == "--shadow") {
             std::string v = next();
@@ -928,6 +946,22 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < fb.size(); ++i) depth[i] = fb[i].alpha > 0.0f ? fb[i].depth : 1.0f;
         const std::vector<float> ao = blur_ao(compute_ao_raw(depth, ac, o.ao), depth, ac, o.ao);
         for (size_t i = 0; i < fb.size(); ++i) fb[i].color = fb[i].color * ao_factor(ao[i], o.ao);
+    }
+    // 被写界深度 (GPU と同じく、すき間の陰りの後・ブルームの前)。ピント = 視点から注視点 (原点) まで + ずらし
+    if (o.dof.blur > 0.0f) {
+        HdrImage hdr(W, H);
+        std::vector<float> depth(fb.size());
+        for (size_t i = 0; i < fb.size(); ++i) {
+            hdr.pixels[i] = {fb[i].color.x, fb[i].color.y, fb[i].color.z, fb[i].alpha};
+            depth[i] = fb[i].alpha > 0.0f ? fb[i].depth : 1.0f;
+        }
+        const float focus_z = length(cam.target - cam.eye) + o.dof.focus_offset;
+        apply_depth_of_field(hdr, depth, cam.near_z, cam.far_z, focus_z, o.dof, static_cast<float>(o.ss),
+                             dof_downsample_factor(o.ss));
+        for (size_t i = 0; i < fb.size(); ++i) {
+            fb[i].color = {hdr.pixels[i].x, hdr.pixels[i].y, hdr.pixels[i].z};
+            fb[i].alpha = hdr.pixels[i].w;
+        }
     }
     // 影の元 (GPU と同じく、ブルームの前の α から作る)。試し描きは o.ss 倍で描くので、距離とぼかしも o.ss 倍
     HdrImage shadow_src, shadow_mask;

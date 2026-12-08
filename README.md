@@ -158,6 +158,7 @@ B方式の明るさの式は core の `lighting` (`shade_surface`) が基準で�
 - フェーズB5a (文字の影): [docs/phaseB5a-drop-shadow.md](docs/phaseB5a-drop-shadow.md)
 - フェーズB5b (すき間の陰り): [docs/phaseB5b-ambient-occlusion.md](docs/phaseB5b-ambient-occlusion.md)
 - フェーズB5c (高品質の縮小): [docs/phaseB5c-supersample.md](docs/phaseB5c-supersample.md)
+- フェーズB5d (被写界深度): [docs/phaseB5d-depth-of-field.md](docs/phaseB5d-depth-of-field.md)
 
 ## フェーズ0 の検証
 
