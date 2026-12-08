@@ -24,6 +24,7 @@ add_executable(text3d_core_tests
   test_pbr.cpp
   test_render_order_raster.cpp
   test_shine.cpp
+  test_supersample.cpp
   test_surface_pattern.cpp
   test_tessellate.cpp
   test_text_animator.cpp

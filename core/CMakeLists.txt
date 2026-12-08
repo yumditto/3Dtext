@@ -25,6 +25,7 @@ add_library(text3d_core STATIC
   src/shading.cpp
   src/shine.cpp
   src/spike_scene.cpp
+  src/supersample.cpp
   src/surface_pattern.cpp
   src/gradient.cpp
   src/iridescence.cpp

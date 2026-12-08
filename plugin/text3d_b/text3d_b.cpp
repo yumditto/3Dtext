@@ -48,6 +48,7 @@
 #include "text3d/gradient.hpp"
 #include "text3d/preset_file.hpp"
 #include "text3d/iridescence.hpp"
+#include "text3d/supersample.hpp"
 #include "text3d/surface_pattern.hpp"
 #include "text3d/text_animator.hpp"
 #include "text3d/text_glow.hpp"
@@ -280,6 +281,10 @@ FILTER_ITEM_SELECT::ITEM bevel_sides_list[] = {
 };
 FILTER_ITEM_SELECT::ITEM msaa_list[] = {
     {L"なし", 1}, {L"2倍", 2}, {L"4倍", 4}, {L"8倍", 8}, {nullptr, 0},
+};
+// 高品質の縮小 (SSAA): 縦横 k 倍の大きさで描いて k×k の平均で縮める
+FILTER_ITEM_SELECT::ITEM ssaa_list[] = {
+    {L"なし", 1}, {L"2×2", 2}, {L"3×3", 3}, {nullptr, 0},
 };
 
 auto text_item = FILTER_ITEM_TEXT(L"テキスト", L"大当り");
@@ -682,6 +687,7 @@ auto group_output = FILTER_ITEM_GROUP(L"出力", false);
 auto out_width_item = FILTER_ITEM_TRACK(L"出力の幅", 0.0, 0.0, 8192.0, 1.0, L"シーン");
 auto out_height_item = FILTER_ITEM_TRACK(L"出力の高さ", 0.0, 0.0, 8192.0, 1.0, L"シーン");
 auto msaa_item = FILTER_ITEM_SELECT(L"アンチエイリアス", 4, msaa_list);
+auto ssaa_item = FILTER_ITEM_SELECT(L"高品質の縮小", 1, ssaa_list);
 auto culling_item = FILTER_ITEM_CHECK(L"裏面を描かない", true);
 auto log_item = FILTER_ITEM_CHECK(L"ログ出力", false);
 auto group_end = FILTER_ITEM_GROUP(L"");
@@ -726,7 +732,7 @@ void* items[] = {
     &anim_rx_item, &anim_ry_item, &anim_rz_item, &anim_scale_item, &anim_opacity_item,
     &anim_pivot_x_item, &anim_pivot_y_item, &anim_pivot_z_item,
     &group_rotation, &rx_item, &ry_item, &rz_item,
-    &group_output, &out_width_item, &out_height_item, &msaa_item, &culling_item, &log_item,
+    &group_output, &out_width_item, &out_height_item, &msaa_item, &ssaa_item, &culling_item, &log_item,
     &group_end, &view_item,
     // 非表示の条件は最後に置く (SDK の CHANGELOG: 以前は HIDE_RULE より後の項目の値が反映されない不具合があった)
 #define TEXT3D_BORDER_HIDE(I)                                                                                      \
@@ -1010,18 +1016,20 @@ struct FrameCamera {
     float far_z = 100000.0f;
 };
 
-FrameCamera make_frame_camera(const ViewData& view, float width, float height) {
+// focal_scale: 描く大きさ / 出力の大きさ (高品質の縮小なら k、エディタならウィンドウの高さ / 出力の高さ)。
+// 焦点距離をこの倍率で伸ばすと、どの大きさで描いても出力と同じ写り方になる
+FrameCamera make_frame_camera(const ViewData& view, float width, float height, float focal_scale = 1.0f) {
     Camera cam;
     cam.eye = orbit_eye({}, view.yaw, view.pitch, view.distance);
     cam.target = {};
-    cam.focal_px = view.distance;
+    cam.focal_px = view.distance * focal_scale;
     cam.far_z = view.distance + 20000.0f;
     return {perspective_px(width, height, cam.focal_px, cam.near_z, cam.far_z) * view_matrix(cam), cam.eye, cam.focal_px,
             cam.near_z, cam.far_z};
 }
 
-win::FrameParams frame_params(const RenderedObject& r, float width, float height) {
-    const FrameCamera fc = make_frame_camera(r.view, width, height);
+win::FrameParams frame_params(const RenderedObject& r, float width, float height, float focal_scale = 1.0f) {
+    const FrameCamera fc = make_frame_camera(r.view, width, height, focal_scale);
     win::FrameParams p;
     p.view_proj = fc.view_proj;
     p.eye = fc.eye;
@@ -1267,8 +1275,12 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         video->set_image_data(nullptr, r.out_width, r.out_height);
         ID3D11Texture2D* target = video->get_image_texture2d ? video->get_image_texture2d() : nullptr;
         const std::vector<win::DrawItem> draw_items = {resolve_draw_item(r, inst->anim_cache, inst)};
-        win::FrameParams params = frame_params(r, static_cast<float>(r.out_width), static_cast<float>(r.out_height));
+        // 高品質の縮小: 内部は縦横 k 倍で描く (大きすぎるときは core が k を下げる)
+        const int ssaa = supersample_scale(ssaa_item.value, r.out_width, r.out_height, win::kMaxTextureSize);
+        win::FrameParams params = frame_params(r, static_cast<float>(r.out_width * ssaa),
+                                               static_cast<float>(r.out_height * ssaa), static_cast<float>(ssaa));
         params.msaa = msaa_item.value;
+        params.ssaa = ssaa;
         win::RenderReport report;
         bool ok = false;
         {
@@ -1292,6 +1304,7 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
                           report.triangles, report.state_unchanged ? L"unchanged" : report.state_diff.c_str());
             if (report.shader_compile_ms >= 0.0) line += format(L" shader=%.1fms", report.shader_compile_ms);
             if (report.env_upload_ms >= 0.0) line += format(L" env=%.1fms", report.env_upload_ms);
+            if (report.ssaa_used > 1) line += format(L" ssaa=%dx%d", report.ssaa_used, report.ssaa_used);
         }
         if (!line.empty() && line != inst->last_log) {
             inst->last_log = line;
@@ -1308,7 +1321,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.18.0 (ambient occlusion)",
+    L"text3d_b v0.19.0 (supersampling)",
     items,
     func_proc_video,
     nullptr,
@@ -1457,12 +1470,9 @@ void render_view() {
         if (item.vertices) draw_items.push_back(item);
     }
     // 出力 (シーンの大きさ) と同じ写り方になるよう、ウィンドウの高さに合わせて焦点距離を縮める
-    win::FrameParams params = frame_params(r, static_cast<float>(w), static_cast<float>(h));
-    if (r.out_height > 0) {
-        const float scale = static_cast<float>(h) / static_cast<float>(r.out_height);
-        const FrameCamera fc = make_frame_camera(r.view, static_cast<float>(w) / scale, static_cast<float>(h) / scale);
-        params.view_proj = fc.view_proj;
-    }
+    // (焦点距離も同じ倍率にするので、すき間の陰りの範囲も出力と一致する)
+    const float scale = r.out_height > 0 ? static_cast<float>(h) / static_cast<float>(r.out_height) : 1.0f;
+    win::FrameParams params = frame_params(r, static_cast<float>(w), static_cast<float>(h), scale);
     params.guard = win::StateGuard::Manual;  // 自前のデバイスなので退避は不要だが、軽い方で
     win::RenderReport report;
     g_ed.renderer.render(back.Get(), draw_items, params, report);
@@ -1783,7 +1793,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.18.0 (ambient occlusion)",
+    L"text3d_b v0.19.0 (supersampling)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

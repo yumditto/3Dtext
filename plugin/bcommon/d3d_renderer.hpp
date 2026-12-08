@@ -32,6 +32,8 @@
 
 namespace text3d::win {
 
+inline constexpr int kMaxTextureSize = 16384;  // D3D11 のテクスチャの上限 (内部の大きさもこれまで)
+
 // GPU に渡す頂点。face = FaceGroup | (段番号 << 8) | (縁の番号 << 16) | (透明度 << 24)。
 // 透明度は 0 = 不透明、255 = 透明 (文字アニメの不透明度。scene.hlsl の face_alpha)
 struct GpuVertex {
@@ -101,6 +103,9 @@ struct FrameParams {
     float proj_focal_px = 0.0f;
     float proj_near = 1.0f;
     float proj_far = 100000.0f;
+    // 高品質の縮小: 内部を出力の ssaa 倍 (1〜4) で描き、最後に縮める。core の supersample_scale で下げることがある。
+    // view_proj・proj_focal_px は内部の大きさ (出力 × supersample_scale(ssaa, 出力の幅, 高さ, 16384)) で作ること
+    int ssaa = 1;
     DropShadowParams shadow;        // 文字の影 (core/include/text3d/drop_shadow.hpp)。opacity 0 ならなし
     TextGlowParams text_glow;       // 文字本体の発光。strength 0 ならなし。点滅 (text_glow_pulse) は掛けてから渡す
     StateGuard guard = StateGuard::Swap;
@@ -111,6 +116,7 @@ struct RenderReport {
     bool ok = false;
     std::wstring error;
     int msaa_used = 0;
+    int ssaa_used = 1;  // 高品質の縮小の倍率
     StateGuard guard_used = StateGuard::Swap;
     bool state_unchanged = true;
     std::wstring state_diff;  // 変わっていた状態の名前 (空なら変化なし)
@@ -202,7 +208,7 @@ private:
     bool ensure_shadow(RenderReport& report);
     bool ensure_ao(RenderReport& report);
     void run_ao(ID3D11DeviceContext* ctx, const FrameParams& params, RenderReport& report);
-    ID3D11ShaderResourceView* run_shadow(ID3D11DeviceContext* ctx, const FrameParams& params, RenderReport& report);
+    ID3D11ShaderResourceView* run_shadow(ID3D11DeviceContext* ctx, const DropShadowParams& shadow, RenderReport& report);
     std::size_t draw_translucent(ID3D11DeviceContext* ctx, const DrawItem& item, UINT vertex_count,
                                  const FrameParams& params);
     bool draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, const std::vector<DrawItem>& items,
@@ -269,6 +275,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> resolved_srv_;
 
     std::vector<BloomLevel> bloom_down_;  // 縮小 (1/2, 1/4, …)
+    int ssaa_ = 1;                       // 今のフレームの高品質の縮小の倍率
     std::vector<BloomLevel> ao_;         // AO: 生と ぼかした後 (元の大きさ、2 枚)
     std::vector<BloomLevel> shadow_;     // 影: 縮小した α と作業用 (1/2 の大きさ、2 枚)
     std::vector<BloomLevel> bloom_up_;    // 拡大して重ねた結果 (段の数 - 1)

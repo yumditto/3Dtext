@@ -16,6 +16,7 @@
 #include "text3d/ambient_occlusion.hpp"
 #include "text3d/bloom.hpp"
 #include "text3d/drop_shadow.hpp"
+#include "text3d/supersample.hpp"
 #include "text3d/half.hpp"
 
 using Microsoft::WRL::ComPtr;
@@ -26,7 +27,7 @@ namespace {
 
 constexpr DXGI_FORMAT kColorFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 constexpr DXGI_FORMAT kDepthFormat = DXGI_FORMAT_D32_FLOAT;
-constexpr UINT kMaxSize = 16384;  // D3D11 のテクスチャの上限
+constexpr UINT kMaxSize = static_cast<UINT>(kMaxTextureSize);
 
 // HLSL の cbuffer Scene と同じ並び (16 バイト境界)
 struct GpuMaterial {
@@ -122,8 +123,9 @@ struct PostConstants {
     float gamma;
     float bloom_intensity;
     float glint_intensity;
-    float out_size[2];
-    float pad2[2];
+    float out_size[2];       // 内部の大きさ (出力 × ssaa)
+    std::uint32_t ssaa;      // 高品質の縮小の倍率 (1 = なし)
+    float pad2;
     float shadow_color[3];  // 影 (core/include/text3d/drop_shadow.hpp)。表示の色
     float shadow_opacity;   // 0 なら影なし
     float shadow_offset[2];  // ずらす量 (px、y 下)
@@ -988,9 +990,9 @@ bool Renderer::ensure_shadow(RenderReport& report) {
 }
 
 // 影 (core の compute_drop_shadow_mask と同じ手順)。ぼかした α (1/2 の大きさ、r) の SRV を返す。なし・くっきりなら null
-ID3D11ShaderResourceView* Renderer::run_shadow(ID3D11DeviceContext* ctx, const FrameParams& params, RenderReport& report) {
-    const float sigma = drop_shadow_sigma(params.shadow);
-    if (!(params.shadow.opacity > 0.0f) || sigma <= 0.0f) return nullptr;
+ID3D11ShaderResourceView* Renderer::run_shadow(ID3D11DeviceContext* ctx, const DropShadowParams& shadow, RenderReport& report) {
+    const float sigma = drop_shadow_sigma(shadow);
+    if (!(shadow.opacity > 0.0f) || sigma <= 0.0f) return nullptr;
     if (!ensure_shadow(report)) return nullptr;
     begin_glow_passes(ctx);
     GlowConstants c{};
@@ -1293,9 +1295,13 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
     run_ao(ctx, params, report);  // すき間の陰り (色を暗くする。ブルームより前)
     ID3D11ShaderResourceView* bloom_srv = run_bloom(ctx, params, report);
     ID3D11ShaderResourceView* glint_srv = run_glint(ctx, params, report);
-    ID3D11ShaderResourceView* shadow_srv = run_shadow(ctx, params, report);
-    const bool shadow_on = params.shadow.opacity > 0.0f && (shadow_srv || drop_shadow_sigma(params.shadow) <= 0.0f);
-    const Vec2f shadow_off = drop_shadow_offset(params.shadow);
+    // 影の距離・ぼかしは出力の px なので、内部の大きさ (× ssaa) に合わせる
+    DropShadowParams shadow = params.shadow;
+    shadow.distance *= static_cast<float>(ssaa_);
+    shadow.blur *= static_cast<float>(ssaa_);
+    ID3D11ShaderResourceView* shadow_srv = run_shadow(ctx, shadow, report);
+    const bool shadow_on = shadow.opacity > 0.0f && (shadow_srv || drop_shadow_sigma(shadow) <= 0.0f);
+    const Vec2f shadow_off = drop_shadow_offset(shadow);
 
     // 3. トーンマップして object 画像へ書き込む (乗算済みα)
     ID3D11RenderTargetView* out_rtv = target_rtv.Get();
@@ -1308,7 +1314,8 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
     ctx->IASetVertexBuffers(0, 1, &no_vb, &zero, &zero);
     ctx->VSSetShader(post_vs_.Get(), nullptr, 0);
     ctx->PSSetShader(post_ps_.Get(), nullptr, 0);
-    const D3D11_VIEWPORT post_vp{0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f};
+    const D3D11_VIEWPORT post_vp{0.0f, 0.0f, static_cast<float>(report.target_desc.Width),
+                                 static_cast<float>(report.target_desc.Height), 0.0f, 1.0f};
     ctx->RSSetViewports(1, &post_vp);
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (SUCCEEDED(ctx->Map(post_cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
@@ -1317,7 +1324,8 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
                                bloom_srv ? params.bloom.intensity : 0.0f,
                                glint_srv ? params.glint.intensity : 0.0f,
                                {static_cast<float>(width_), static_cast<float>(height_)},
-                               {0.0f, 0.0f},
+                               static_cast<std::uint32_t>(ssaa_),
+                               0.0f,
                                {params.shadow.color.x, params.shadow.color.y, params.shadow.color.z},
                                shadow_on ? std::min(params.shadow.opacity, 1.0f) : 0.0f,
                                {shadow_off.x, shadow_off.y},
@@ -1364,7 +1372,17 @@ bool Renderer::render(ID3D11Texture2D* target, const std::vector<DrawItem>& item
     ComPtr<ID3D11Device> device;
     target->GetDevice(&device);
     if (!ensure_device(device.Get(), report)) return false;
-    if (!ensure_targets(report.target_desc.Width, report.target_desc.Height, params.msaa, report)) return false;
+    // 高品質の縮小: 内部は出力の ssaa 倍で描く (view_proj も呼び出し側がその大きさで作っている)
+    ssaa_ = supersample_scale(params.ssaa, static_cast<int>(report.target_desc.Width),
+                              static_cast<int>(report.target_desc.Height), static_cast<int>(kMaxSize));
+    report.ssaa_used = ssaa_;
+    // 重ねる MSAA は内部の大きさが大きいぶん下げる (GPU メモリを使いすぎない)
+    const int msaa = supersample_msaa(params.msaa, ssaa_, static_cast<int>(report.target_desc.Width),
+                                      static_cast<int>(report.target_desc.Height));
+    if (!ensure_targets(report.target_desc.Width * static_cast<UINT>(ssaa_), report.target_desc.Height * static_cast<UINT>(ssaa_),
+                        msaa, report)) {
+        return false;
+    }
     {
         const auto te = std::chrono::steady_clock::now();
         if (!ensure_environment(params.environment ? *params.environment : default_environment(), report)) return false;
