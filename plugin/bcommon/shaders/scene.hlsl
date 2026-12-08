@@ -41,6 +41,9 @@ cbuffer Scene : register(b0) {
     float2 grad_dir;      uint grad_count;  uint grad_mask;
     float4 grad_whole;    // 「文字列全体」の範囲 (lo.xy, hi.xy)
     uint grad_blend;      uint grad_range;  float2 grad_pad;  // 0 掛ける / 1 置き換える、0 全体 / 1 文字ごと
+    // 虹色の映り込み (core/include/text3d/iridescence.hpp)。iri_strength 0 ならなし
+    float iri_strength;   float iri_thickness; float iri_variation; float iri_scale;
+    uint iri_mask;        float3 iri_pad;
 };
 
 Texture2D<float4> env_map : register(t0);
@@ -379,6 +382,46 @@ void apply_gradient(uint slot, float3 rest, float4 gbox, inout Material m) {
     m.base_color = grad_blend == 1 ? c : m.base_color * c;
 }
 
+// ---- 虹色の映り込み (core の thin_film_reflectance / iridescence_noise と同じ式) ----
+static const float FILM_IOR = 1.8;             // core の kFilmIor
+static const float FILM_BASE_AMPLITUDE = 0.7;  // core の kFilmBaseAmplitude
+static const float FILM_SATURATION = 1.4;      // core の kFilmSaturation
+
+float film_airy(float r12, float r23, float cp) {
+    float num = r12 * r12 + r23 * r23 + 2.0 * r12 * r23 * cp;
+    float den = 1.0 + r12 * r12 * r23 * r23 + 2.0 * r12 * r23 * cp;
+    return num / max(den, 1e-6);
+}
+
+float3 thin_film_reflectance(float cos_i, float thickness_nm, float3 base_f0) {
+    float c = saturate(cos_i);
+    float n2 = FILM_IOR;
+    float sin2_t = (1.0 - c * c) / (n2 * n2);
+    float cos_t = sqrt(max(1.0 - sin2_t, 0.0));
+    float rs = (c - n2 * cos_t) / (c + n2 * cos_t);
+    float rp = (cos_t - n2 * c) / (cos_t + n2 * c);
+    float r23 = -FILM_BASE_AMPLITUDE;
+    float d = max(thickness_nm, 0.0);
+    float3 lambda = float3(650.0, 532.0, 450.0);
+    float3 outc = float3(0.0, 0.0, 0.0);
+    [unroll] for (uint k = 0; k < 3u; ++k) {
+        float cp = cos(4.0 * PI * n2 * d * cos_t / lambda[k]);
+        outc[k] = 0.5 * (film_airy(rs, r23, cp) + film_airy(rp, r23, cp));
+    }
+    float mean = (outc.x + outc.y + outc.z) / 3.0;
+    float target = (base_f0.x + base_f0.y + base_f0.z) / 3.0;
+    float kk = mean > 1e-6 ? target / mean : 0.0;
+    float3 gray = float3(target, target, target);
+    return saturate(gray + (outc * kk - gray) * FILM_SATURATION);
+}
+
+float iridescence_noise(float3 rest, float scale) {
+    float sc = max(scale, 1.0);
+    float u = rest.x / sc, v = rest.y / sc;
+    float n = value_noise(u, v, 21u) * 0.65 + value_noise(u * 2.1 + 3.0, v * 2.1 + 7.0, 22u) * 0.35;
+    return n * 2.0 - 1.0;
+}
+
 // 乗算済みαで出す (半透明の文字は ONE, INV_SRC_ALPHA で重ねる。post.hlsl で割り戻す)
 float4 psmain(VSOut i) : SV_Target {
     uint slot = mesh_material_slot(i.face);
@@ -390,6 +433,12 @@ float4 psmain(VSOut i) : SV_Target {
         float3 on = normalize(i.onrm);
         apply_patterns(slot, i.rest, on, m);
         N = normalize(mul((float3x3)world, on));
+    }
+    // 虹色の映り込み: 膜の強さと厚さ (色は下で見る角度から決める)
+    float iri = 0.0, film = iri_thickness;
+    if (iri_strength > 0.0 && ((iri_mask >> slot) & 1u) != 0u) {
+        iri = min(iri_strength, 1.0);
+        film = max(iri_thickness, 0.0) * (1.0 + saturate(iri_variation) * iridescence_noise(i.rest, iri_scale));
     }
     float3 V = normalize(eye_pos - i.wpos);
     if (dot(N, V) < 0.0) N = -N;  // 裏面カリングを切ったとき用 (両面)
@@ -404,6 +453,7 @@ float4 psmain(VSOut i) : SV_Target {
     float3 R = reflect(-V, N);
     float d0 = dielectric_f0(m.ior);
     float3 f0 = lerp(float3(d0, d0, d0), m.base_color, metal);
+    if (iri > 0.0) f0 = lerp(f0, thin_film_reflectance(n_dot_v, film, f0), iri);  // core の iridescent_f0
 
     // 映り込み (split-sum) + 多重散乱の補正
     float3 brdf = env_brdf_approx(f0, rough, n_dot_v);

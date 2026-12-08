@@ -26,6 +26,44 @@ Vec3 specular_f0(const PbrMaterial& m) {
     return lerp(Vec3{d, d, d}, m.base_color, clamp01(m.metallic));
 }
 
+Vec3 thin_film_reflectance(float cos_i, float thickness_nm, Vec3 base_f0) {
+    const float c = std::clamp(std::isfinite(cos_i) ? cos_i : 1.0f, 0.0f, 1.0f);
+    const float n2 = kFilmIor;
+    const float sin2_t = (1.0f - c * c) / (n2 * n2);
+    const float cos_t = std::sqrt(std::max(1.0f - sin2_t, 0.0f));
+    // 空気 → 膜の振幅反射率 (s 偏光と p 偏光)。膜の方が屈折率が高いので負
+    const float rs = (c - n2 * cos_t) / (c + n2 * cos_t);
+    const float rp = (cos_t - n2 * c) / (cos_t + n2 * c);  // 正面で rs と同じになる符号の取り方
+    const float r23 = -kFilmBaseAmplitude;  // 膜 → 下の面 (下の方が屈折率が高い想定で負)
+    const float d = std::isfinite(thickness_nm) ? std::max(thickness_nm, 0.0f) : 0.0f;
+    const float lambda[3] = {650.0f, 532.0f, 450.0f};
+    float out[3];
+    for (int k = 0; k < 3; ++k) {
+        const float phase = 4.0f * 3.14159265358979f * n2 * d * cos_t / lambda[k];
+        const float cp = std::cos(phase);
+        auto airy = [&](float r12) {
+            const float num = r12 * r12 + r23 * r23 + 2.0f * r12 * r23 * cp;
+            const float den = 1.0f + r12 * r12 * r23 * r23 + 2.0f * r12 * r23 * cp;
+            return num / std::max(den, 1e-6f);
+        };
+        out[k] = 0.5f * (airy(rs) + airy(rp));
+    }
+    const float mean = (out[0] + out[1] + out[2]) / 3.0f;
+    const float target = (base_f0.x + base_f0.y + base_f0.z) / 3.0f;
+    const float k = mean > 1e-6f ? target / mean : 0.0f;
+    // 3 波長だけの色は実物よりくすむので、彩度を kFilmSaturation 倍に強める (平均の明るさはそのまま)
+    const Vec3 gray{target, target, target};
+    const Vec3 col = gray + (Vec3{out[0] * k, out[1] * k, out[2] * k} - gray) * kFilmSaturation;
+    return {std::clamp(col.x, 0.0f, 1.0f), std::clamp(col.y, 0.0f, 1.0f), std::clamp(col.z, 0.0f, 1.0f)};
+}
+
+Vec3 iridescent_f0(const PbrMaterial& m, float n_dot_v) {
+    const Vec3 f0 = specular_f0(m);
+    const float a = std::isfinite(m.iridescence) ? clamp01(m.iridescence) : 0.0f;
+    if (a <= 0.0f) return f0;
+    return lerp(f0, thin_film_reflectance(n_dot_v, m.film_thickness, f0), a);
+}
+
 Vec3 diffuse_color(const PbrMaterial& m) {
     return m.base_color * ((1.0f - clamp01(m.metallic)) * (1.0f - clamp01(m.transmission)));
 }

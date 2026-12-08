@@ -86,11 +86,17 @@ struct SceneConstants {
     std::uint32_t grad_blend;  // 0 掛ける, 1 置き換える
     std::uint32_t grad_range;  // 0 文字列全体, 1 文字ごと
     float grad_pad[2];
+    float iri_strength;  // 虹色の映り込み
+    float iri_thickness;
+    float iri_variation;
+    float iri_scale;
+    std::uint32_t iri_mask;
+    float iri_pad[3];
 };
 static_assert(kMeshMaterialSlots == 20, "scene.hlsl の materials[] の数と合わせる");
 static_assert(kMaxSurfacePatterns == 2, "scene.hlsl の patterns[] の数と合わせる");
 static_assert(kMaxGradientStops == 8, "scene.hlsl の grad_stops[] の数と合わせる");
-static_assert(sizeof(SceneConstants) == 176 + 48 * kMeshMaterialSlots + 48 + 48 + 32 * kMaxSurfacePatterns + 16 * kMaxGradientStops + 48);
+static_assert(sizeof(SceneConstants) == 176 + 48 * kMeshMaterialSlots + 48 + 48 + 32 * kMaxSurfacePatterns + 16 * kMaxGradientStops + 48 + 32);
 
 GpuMaterial to_gpu(const PbrMaterial& m) {
     return {{m.base_color.x, m.base_color.y, m.base_color.z}, m.metallic, m.roughness,
@@ -1052,6 +1058,14 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
             c.grad_whole[3] = params.gradient_hi.y;
             c.grad_blend = grad.blend == GradientBlend::Replace ? 1u : 0u;
             c.grad_range = grad.range == GradientRange::PerGlyph ? 1u : 0u;
+        }
+        {
+            const IridescenceParams& ip = params.iridescence;
+            c.iri_strength = std::isfinite(ip.strength) ? std::clamp(ip.strength, 0.0f, 1.0f) : 0.0f;
+            c.iri_thickness = std::isfinite(ip.thickness) ? std::max(ip.thickness, 0.0f) : 400.0f;
+            c.iri_variation = std::isfinite(ip.variation) ? std::clamp(ip.variation, 0.0f, 1.0f) : 0.0f;
+            c.iri_scale = std::isfinite(ip.scale) ? std::max(ip.scale, 1.0f) : 60.0f;
+            c.iri_mask = ip.slot_mask;
         }
         std::memcpy(mapped.pData, &c, sizeof(c));
         ctx->Unmap(scene_cb_.Get(), 0);

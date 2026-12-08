@@ -18,7 +18,7 @@ Vec3 shade_surface(const PbrMaterial& m, Vec3 n_in, Vec3 v_in, const EnvMips& en
     const float rough = std::clamp(m.roughness, 0.0f, 1.0f);
     const float n_dot_v = std::max(dot(n, v), 1e-4f);
     const Vec3 r = n * (2.0f * dot(n, v)) - v;
-    const Vec3 f0 = specular_f0(m);
+    const Vec3 f0 = iridescent_f0(m, n_dot_v);  // 虹色の映り込み (なければ specular_f0)
 
     // 映り込み (split-sum: ぼかした環境 × 反射の強さ)
     const Vec3 env_spec = env.sample(rotate_environment_direction(r, p.env_rotation_deg), rough) * p.env_intensity;

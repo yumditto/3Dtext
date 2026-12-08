@@ -42,6 +42,7 @@
 #include "text3d/bevel.hpp"
 #include "text3d/camera.hpp"
 #include "text3d/gradient.hpp"
+#include "text3d/iridescence.hpp"
 #include "text3d/surface_pattern.hpp"
 #include "text3d/text_animator.hpp"
 
@@ -129,6 +130,7 @@ struct RenderedObject {
     BevelScanParams bevel_scan;
     SurfacePatterns patterns{};  // 傷や模様
     ColorGradient gradient;      // 多色グラデーション
+    IridescenceParams iridescence;  // 虹色の映り込み
     bool culling = true;
     int out_width = 1920, out_height = 1080;
 };
@@ -521,6 +523,29 @@ struct PatternItems {
 PatternItems pattern_items[kMaxSurfacePatterns] = {TEXT3D_PATTERN_ITEMS(1), TEXT3D_PATTERN_ITEMS(2)};
 #undef TEXT3D_PATTERN_ITEMS
 
+// 虹色の映り込み (薄膜干渉)。core/include/text3d/iridescence.hpp
+// 当てる所: 0 = 文字の前面とベベル、1 以上 = PatternTarget (値 - 1)
+FILTER_ITEM_SELECT::ITEM iridescence_target_list[] = {
+    {L"文字の前面とベベル", 0},
+    {L"文字の前面", 1 + static_cast<int>(PatternTarget::TextFront)},
+    {L"文字のベベル", 1 + static_cast<int>(PatternTarget::TextBevel)},
+    {L"文字の側面", 1 + static_cast<int>(PatternTarget::TextSide)},
+    {L"文字のすべての面", 1 + static_cast<int>(PatternTarget::TextAll)},
+    {L"縁取り1", 1 + static_cast<int>(PatternTarget::Border1)},
+    {L"縁取り2", 1 + static_cast<int>(PatternTarget::Border2)},
+    {L"縁取り3", 1 + static_cast<int>(PatternTarget::Border3)},
+    {L"縁取り4", 1 + static_cast<int>(PatternTarget::Border4)},
+    {L"すべての縁取り", 1 + static_cast<int>(PatternTarget::BordersAll)},
+    {L"文字と縁取りのすべて", 1 + static_cast<int>(PatternTarget::Everything)},
+    {nullptr, 0},
+};
+auto group_iridescence = FILTER_ITEM_GROUP(L"虹色の映り込み", false);
+auto iri_strength_item = FILTER_ITEM_TRACK(L"虹色::強さ(%)", 0.0, 0.0, 100.0, 0.1, L"なし");
+auto iri_thickness_item = FILTER_ITEM_TRACK(L"虹色::膜の厚さ(nm)", 400.0, 0.0, 2000.0, 1.0);
+auto iri_variation_item = FILTER_ITEM_TRACK(L"虹色::厚さのむら(%)", 50.0, 0.0, 100.0, 0.1);
+auto iri_scale_item = FILTER_ITEM_TRACK(L"虹色::むらの大きさ(px)", 60.0, 1.0, 2000.0, 0.1);
+auto iri_target_item = FILTER_ITEM_SELECT(L"虹色::当てる所", 0, iridescence_target_list);
+
 // 文字アニメ (文字ごとの登場・退場)。OFF のときは中の項目を隠す
 FILTER_ITEM_SELECT::ITEM anim_unit_list[] = {
     {L"文字", static_cast<int>(AnimUnit::Characters)},
@@ -629,6 +654,7 @@ void* items[] = {
     &pattern_items[0].scale, &pattern_items[0].angle, &pattern_items[0].color,
     &pattern_items[1].group, &pattern_items[1].type, &pattern_items[1].target, &pattern_items[1].strength,
     &pattern_items[1].scale, &pattern_items[1].angle, &pattern_items[1].color,
+    &group_iridescence, &iri_strength_item, &iri_thickness_item, &iri_variation_item, &iri_scale_item, &iri_target_item,
     &group_anim, &anim_enable_item, &anim_duration_item, &anim_start_item, &anim_unit_item,
     &anim_order_item, &anim_overlap_item, &anim_easing_item, &anim_curve_item, &anim_seed_item, &anim_x_item, &anim_y_item, &anim_z_item,
     &anim_rx_item, &anim_ry_item, &anim_rz_item, &anim_scale_item, &anim_opacity_item,
@@ -800,6 +826,7 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
     p.bevel_scan = r.bevel_scan;
     p.patterns = r.patterns;
     p.gradient = r.gradient;
+    p.iridescence = r.iridescence;
     if (r.source && r.source->mesh) {
         const Bounds& lb = r.source->mesh->letters_bounds;
         p.gradient_lo = {lb.min.x, lb.min.y};
@@ -981,6 +1008,14 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
             pat.angle_deg = static_cast<float>(it.angle.value);
             pat.color = win::color_item_to_linear(it.color);
         }
+        r.iridescence.strength = static_cast<float>(iri_strength_item.value / 100.0);
+        r.iridescence.thickness = static_cast<float>(iri_thickness_item.value);
+        r.iridescence.variation = static_cast<float>(iri_variation_item.value / 100.0);
+        r.iridescence.scale = static_cast<float>(iri_scale_item.value);
+        {
+            const int t = std::clamp(iri_target_item.value, 0, static_cast<int>(PatternTarget::Count));
+            r.iridescence.slot_mask = t == 0 ? 0x3u : pattern_slot_mask(static_cast<PatternTarget>(t - 1));
+        }
         r.culling = culling_item.value;
         const int ow = static_cast<int>(std::lround(out_width_item.value));
         const int oh = static_cast<int>(std::lround(out_height_item.value));
@@ -1031,7 +1066,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.12.0 (gradient, bevel quality)",
+    L"text3d_b v0.13.0 (iridescence)",
     items,
     func_proc_video,
     nullptr,
@@ -1506,7 +1541,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.12.0 (gradient, bevel quality)",
+    L"text3d_b v0.13.0 (iridescence)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

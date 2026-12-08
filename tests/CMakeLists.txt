@@ -12,6 +12,7 @@ add_executable(text3d_core_tests
   test_contour_loop.cpp
   test_extrude.cpp
   test_gradient.cpp
+  test_iridescence.cpp
   test_layout.cpp
   test_math.cpp
   test_mesh.cpp

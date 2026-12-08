@@ -26,6 +26,7 @@
 #include "text3d/camera.hpp"
 #include "text3d/environment.hpp"
 #include "text3d/gradient.hpp"
+#include "text3d/iridescence.hpp"
 #include "text3d/layout.hpp"
 #include "text3d/lighting.hpp"
 #include "text3d/pbr.hpp"
@@ -180,6 +181,8 @@ struct Options {
     int pattern_count = 0;
     // 多色グラデーション (前面・ベベル): --gradient 角度,whole|glyph,mul|replace,RRGGBB@位置(0〜100),...
     ColorGradient gradient;
+    // 虹色の映り込み: --iridescence 強さ(0〜1)[,厚さnm[,むら(0〜1)[,むらの大きさpx[,当てる所]]]]
+    IridescenceParams iridescence;
     std::string out = "preview.ppm";
 };
 
@@ -333,6 +336,37 @@ bool parse(int argc, char** argv, Options& o) {
             if (fs.size() > 4 && !fs[4].empty()) o.scan.inward = fs[4] != "out";
             if (fs.size() > 5 && !fs[5].empty()) o.scan.color = hex_to_linear(fs[5]);
             o.scan.slot_mask = bevel_scan_slot_mask(fs.size() > 6 && fs[6] == "1");
+        }
+        else if (k == "--iridescence") {
+            std::string v = next();
+            std::vector<std::string> fs;
+            size_t start = 0;
+            while (true) {
+                const size_t comma = v.find(',', start);
+                fs.push_back(v.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+            auto num = [&](size_t idx, float def) {
+                return idx < fs.size() && !fs[idx].empty() ? static_cast<float>(std::atof(fs[idx].c_str())) : def;
+            };
+            IridescenceParams& ip = o.iridescence;
+            ip.strength = num(0, 1.0f);
+            ip.thickness = num(1, ip.thickness);
+            ip.variation = num(2, ip.variation);
+            ip.scale = num(3, ip.scale);
+            if (fs.size() > 4) {
+                static const std::pair<const char*, PatternTarget> kTargets[] = {
+                    {"front", PatternTarget::TextFront}, {"bevel", PatternTarget::TextBevel}, {"side", PatternTarget::TextSide},
+                    {"text", PatternTarget::TextAll},    {"b1", PatternTarget::Border1},      {"b2", PatternTarget::Border2},
+                    {"b3", PatternTarget::Border3},      {"b4", PatternTarget::Border4},      {"borders", PatternTarget::BordersAll},
+                    {"all", PatternTarget::Everything},
+                };
+                if (fs[4] == "face") ip.slot_mask = 0x3u;
+                for (const auto& [name, target] : kTargets) {
+                    if (fs[4] == name) ip.slot_mask = pattern_slot_mask(target);
+                }
+            }
         }
         else if (k == "--gradient") {
             std::string v = next();
@@ -658,6 +692,7 @@ int main(int argc, char** argv) {
                 if (pat.type != PatternType::None && ((pat.slot_mask >> slot) & 1u)) patterned = true;
             }
             const bool graded = o.gradient.enabled && ((o.gradient.slot_mask >> slot) & 1u);
+            const bool iridescent = o.iridescence.strength > 0.0f && ((o.iridescence.slot_mask >> slot) & 1u);
             const MeshVertex& gv = tris[i];  // 文字の外接矩形は三角形の中で同じ
             const Vec2 gbox_lo = o.gradient.range == GradientRange::PerGlyph ? Vec2{gv.glyph_lo_x, gv.glyph_lo_y}
                                                                              : Vec2{mesh.letters_bounds.min.x, mesh.letters_bounds.min.y};
@@ -687,9 +722,10 @@ int main(int argc, char** argv) {
                     Vec3 n = (v[0].n * a + v[1].n * b + v[2].n * c) * s;
                     // 傷や模様 (GPU の scene.hlsl の apply_patterns と同じ): 文字の座標で法線・色・粗さを変える
                     PbrMaterial mat = face_mat;
-                    if (graded || patterned) {
+                    if (graded || patterned || iridescent) {
                         const Vec3 rp = (v[0].rest * a + v[1].rest * b + v[2].rest * c) * s;
                         if (graded) apply_gradient(o.gradient, slot, rp, gbox_lo, gbox_hi, mat);
+                        if (iridescent) apply_iridescence(o.iridescence, slot, rp, mat);
                     }
                     if (patterned) {
                         const Vec3 op = (v[0].rest * a + v[1].rest * b + v[2].rest * c) * s;
