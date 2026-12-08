@@ -21,6 +21,7 @@
 #include "text3d/mesh.hpp"
 #include "text3d/pbr.hpp"
 #include "text3d/shine.hpp"
+#include "text3d/surface_pattern.hpp"
 #include "text3d/text_animator.hpp"
 
 namespace text3d::win {
@@ -83,6 +84,7 @@ struct FrameParams {
     ShineParams shine;  // シャイン (core/include/text3d/shine.hpp)。strength 0 ならなし
     float shine_center = 0.0f;  // 帯の中心 (shine_center(bounds, shine) で求めた値)
     BevelScanParams bevel_scan;  // 光走査 (core/include/text3d/shine.hpp)。strength 0 ならなし
+    SurfacePatterns patterns{};  // 傷や模様 (core/include/text3d/surface_pattern.hpp)。type None ならなし
     StateGuard guard = StateGuard::Swap;
     bool measure_gpu = false;  // GPU の完了を待って時間を測る (重くなる)
 };

@@ -37,6 +37,17 @@ struct GpuMaterial {
 };
 static_assert(sizeof(GpuMaterial) == 48);
 
+// HLSL の struct Pattern と同じ並び (core の SurfacePattern)
+struct GpuPattern {
+    std::uint32_t type;
+    std::uint32_t mask;
+    float strength;
+    float scale;
+    float color[3];
+    float angle;
+};
+static_assert(sizeof(GpuPattern) == 32);
+
 struct SceneConstants {
     float world_view_proj[16];
     float world[16];
@@ -66,9 +77,11 @@ struct SceneConstants {
     std::uint32_t scan_mode;  // 0 断面, 1 一周
     std::uint32_t scan_count;
     float scan_pad[2];
+    GpuPattern patterns[kMaxSurfacePatterns];  // 傷や模様
 };
 static_assert(kMeshMaterialSlots == 20, "scene.hlsl の materials[] の数と合わせる");
-static_assert(sizeof(SceneConstants) == 176 + 48 * kMeshMaterialSlots + 48 + 48);
+static_assert(kMaxSurfacePatterns == 2, "scene.hlsl の patterns[] の数と合わせる");
+static_assert(sizeof(SceneConstants) == 176 + 48 * kMeshMaterialSlots + 48 + 48 + 32 * kMaxSurfacePatterns);
 
 GpuMaterial to_gpu(const PbrMaterial& m) {
     return {{m.base_color.x, m.base_color.y, m.base_color.z}, m.metallic, m.roughness,
@@ -993,6 +1006,18 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
         c.scan_width = params.bevel_scan.width;
         c.scan_softness = params.bevel_scan.softness;
         c.scan_mask = params.bevel_scan.slot_mask;
+        for (size_t k = 0; k < params.patterns.size(); ++k) {
+            const SurfacePattern& pat = params.patterns[k];
+            GpuPattern& g = c.patterns[k];
+            g.type = static_cast<std::uint32_t>(pat.type);
+            g.mask = pat.slot_mask;
+            g.strength = std::clamp(pat.strength, 0.0f, 1.0f);
+            g.scale = std::isfinite(pat.scale) ? std::max(pat.scale, 0.1f) : 1.0f;
+            g.color[0] = pat.color.x;
+            g.color[1] = pat.color.y;
+            g.color[2] = pat.color.z;
+            g.angle = std::isfinite(pat.angle_deg) ? pat.angle_deg : 0.0f;
+        }
         std::memcpy(mapped.pData, &c, sizeof(c));
         ctx->Unmap(scene_cb_.Get(), 0);
 

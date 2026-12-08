@@ -29,6 +29,7 @@
 #include "text3d/pbr.hpp"
 #include "text3d/render_order.hpp"
 #include "text3d/shine.hpp"
+#include "text3d/surface_pattern.hpp"
 #include "text3d/text_animator.hpp"
 #include "text3d/text_mesh.hpp"
 
@@ -169,6 +170,10 @@ struct Options {
     // 光走査: --bevel-scan 強さ,位置(0〜1)[,幅(0〜1)[,ぼかし(0〜1)[,向き in|out[,色 RRGGBB[,縁取りにも 0|1]]]]]
     // 光走査 (一周): --bevel-scan-loop 強さ,位置(0〜1)[,幅(周の割合)[,ぼかし[,数[,向き cw|ccw[,色 RRGGBB[,縁取りにも 0|1]]]]]]
     BevelScanParams scan;
+    // 傷や模様: --pattern 種類,当てる所[,強さ(0〜1)[,大きさ(px)[,角度[,色 RRGGBB]]]] (最大2つ)
+    //   種類 hairline|scratch|satin|stripe|checker|dot|hex、当てる所 front|bevel|side|text|b1..b4|borders|all
+    SurfacePatterns patterns{};
+    int pattern_count = 0;
     std::string out = "preview.ppm";
 };
 
@@ -317,6 +322,44 @@ bool parse(int argc, char** argv, Options& o) {
             if (fs.size() > 4 && !fs[4].empty()) o.scan.inward = fs[4] != "out";
             if (fs.size() > 5 && !fs[5].empty()) o.scan.color = hex_to_linear(fs[5]);
             o.scan.slot_mask = bevel_scan_slot_mask(fs.size() > 6 && fs[6] == "1");
+        }
+        else if (k == "--pattern") {
+            std::string v = next();
+            std::vector<std::string> fs;
+            size_t start = 0;
+            while (true) {
+                const size_t comma = v.find(',', start);
+                fs.push_back(v.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+            auto num = [&](size_t idx, float def) {
+                return idx < fs.size() && !fs[idx].empty() ? static_cast<float>(std::atof(fs[idx].c_str())) : def;
+            };
+            if (o.pattern_count >= kMaxSurfacePatterns) {
+                std::fprintf(stderr, "--pattern は %d つまで\n", kMaxSurfacePatterns);
+                continue;
+            }
+            static const char* const kTypes[] = {"none", "hairline", "scratch", "satin", "stripe", "checker", "dot", "hex"};
+            static const std::pair<const char*, PatternTarget> kTargets[] = {
+                {"front", PatternTarget::TextFront}, {"bevel", PatternTarget::TextBevel}, {"side", PatternTarget::TextSide},
+                {"text", PatternTarget::TextAll},    {"b1", PatternTarget::Border1},      {"b2", PatternTarget::Border2},
+                {"b3", PatternTarget::Border3},      {"b4", PatternTarget::Border4},      {"borders", PatternTarget::BordersAll},
+                {"all", PatternTarget::Everything},
+            };
+            SurfacePattern& pat = o.patterns[static_cast<size_t>(o.pattern_count++)];
+            for (int t = 0; t < kPatternTypeCount; ++t) {
+                if (fs[0] == kTypes[t]) pat.type = static_cast<PatternType>(t);
+            }
+            if (pat.type == PatternType::None) std::fprintf(stderr, "unknown pattern '%s'\n", fs[0].c_str());
+            pat.slot_mask = pattern_slot_mask(PatternTarget::TextFront);
+            for (const auto& [name, target] : kTargets) {
+                if (fs.size() > 1 && fs[1] == name) pat.slot_mask = pattern_slot_mask(target);
+            }
+            pat.strength = num(2, pat.strength);
+            pat.scale = num(3, pat.scale);
+            pat.angle_deg = num(4, pat.angle_deg);
+            if (fs.size() > 5 && !fs[5].empty()) pat.color = hex_to_linear(fs[5]);
         }
         else if (k == "--bevel-scan-loop") {
             std::string v = next();
@@ -522,7 +565,7 @@ int main(int argc, char** argv) {
     std::vector<Pixel> fb(static_cast<size_t>(W) * static_cast<size_t>(H));
     struct SV {
         float sx, sy, z, inv_w;
-        Vec3 wpos, n, opos;
+        Vec3 wpos, n, opos, onrm;
         FaceId face;
         float arc, loop;
     };
@@ -551,6 +594,7 @@ int main(int argc, char** argv) {
                 v[k].wpos = rot * mv.pos;
                 v[k].opos = mv.pos;
                 v[k].n = rot * mv.normal;
+                v[k].onrm = mv.normal;
                 v[k].face = mv.face;
                 v[k].arc = mv.bevel_arc;
                 v[k].loop = mv.contour_loop;
@@ -563,7 +607,12 @@ int main(int argc, char** argv) {
             const int x1 = std::min(W - 1, static_cast<int>(std::ceil(std::max({v[0].sx, v[1].sx, v[2].sx}))));
             const int y0 = std::max(0, static_cast<int>(std::floor(std::min({v[0].sy, v[1].sy, v[2].sy}))));
             const int y1 = std::min(H - 1, static_cast<int>(std::ceil(std::max({v[0].sy, v[1].sy, v[2].sy}))));
-            const PbrMaterial& mat = mesh_material(mm, v[0].face);
+            const PbrMaterial& face_mat = mesh_material(mm, v[0].face);
+            const int slot = mesh_material_slot(v[0].face);
+            bool patterned = false;
+            for (const SurfacePattern& pat : o.patterns) {
+                if (pat.type != PatternType::None && ((pat.slot_mask >> slot) & 1u)) patterned = true;
+            }
             for (int y = y0; y <= y1; ++y) {
                 for (int x = x0; x <= x1; ++x) {
                     const float px = static_cast<float>(x) + 0.5f, py = static_cast<float>(y) + 0.5f;
@@ -585,7 +634,15 @@ int main(int argc, char** argv) {
                     const float a = w0 * v[0].inv_w, b = w1 * v[1].inv_w, c = w2 * v[2].inv_w;
                     const float s = 1.0f / (a + b + c);
                     const Vec3 wpos = (v[0].wpos * a + v[1].wpos * b + v[2].wpos * c) * s;
-                    const Vec3 n = (v[0].n * a + v[1].n * b + v[2].n * c) * s;
+                    Vec3 n = (v[0].n * a + v[1].n * b + v[2].n * c) * s;
+                    // 傷や模様 (GPU の scene.hlsl の apply_patterns と同じ): 文字の座標で法線・色・粗さを変える
+                    PbrMaterial mat = face_mat;
+                    if (patterned) {
+                        const Vec3 op = (v[0].opos * a + v[1].opos * b + v[2].opos * c) * s;
+                        Vec3 on = normalize((v[0].onrm * a + v[1].onrm * b + v[2].onrm * c) * s);
+                        apply_surface_patterns(o.patterns, slot, op, on, mat);
+                        n = rot * on;
+                    }
                     Vec3 col = shade_surface(mat, n, cam.eye - wpos, env, lp);
                     Vec3 nn = normalize(n);
                     const Vec3 vv = normalize(cam.eye - wpos);

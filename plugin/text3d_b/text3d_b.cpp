@@ -41,6 +41,7 @@
 #include "text3d/alias.hpp"
 #include "text3d/bevel.hpp"
 #include "text3d/camera.hpp"
+#include "text3d/surface_pattern.hpp"
 #include "text3d/text_animator.hpp"
 
 namespace {
@@ -125,6 +126,7 @@ struct RenderedObject {
     ShineParams shine;
     float shine_center = 0.0f;
     BevelScanParams bevel_scan;
+    SurfacePatterns patterns{};  // 傷や模様
     bool culling = true;
     int out_width = 1920, out_height = 1080;
 };
@@ -421,6 +423,60 @@ auto scan_direction_item = FILTER_ITEM_SELECT(L"光走査::向き", 0, scan_dire
 auto scan_color_item = FILTER_ITEM_COLOR(L"光走査::色", 0xffffff);
 auto scan_target_item = FILTER_ITEM_SELECT(L"光走査::当てる所", 0, scan_target_list);
 
+// 傷や模様 (core/include/text3d/surface_pattern.hpp)。2 つまで重ねられる。
+//   凹凸 (ヘアライン・傷・梨地) は法線を傾けて質感の映り込みを乱す。柄 (縞・市松・水玉・六角) は質感の色を「色」に近づける
+FILTER_ITEM_SELECT::ITEM pattern_type_list[] = {
+    {L"なし", static_cast<int>(PatternType::None)},       {L"ヘアライン", static_cast<int>(PatternType::Hairline)},
+    {L"傷", static_cast<int>(PatternType::Scratch)},      {L"梨地", static_cast<int>(PatternType::Satin)},
+    {L"縞", static_cast<int>(PatternType::Stripe)},       {L"市松", static_cast<int>(PatternType::Checker)},
+    {L"水玉", static_cast<int>(PatternType::Dot)},        {L"六角", static_cast<int>(PatternType::Hex)},
+    {nullptr, 0},
+};
+static_assert(std::size(pattern_type_list) == kPatternTypeCount + 1, "PatternType と合わせる");
+FILTER_ITEM_SELECT::ITEM pattern_target_list[] = {
+    {L"文字の前面", static_cast<int>(PatternTarget::TextFront)},
+    {L"文字のベベル", static_cast<int>(PatternTarget::TextBevel)},
+    {L"文字の側面", static_cast<int>(PatternTarget::TextSide)},
+    {L"文字のすべての面", static_cast<int>(PatternTarget::TextAll)},
+    {L"縁取り1", static_cast<int>(PatternTarget::Border1)},
+    {L"縁取り2", static_cast<int>(PatternTarget::Border2)},
+    {L"縁取り3", static_cast<int>(PatternTarget::Border3)},
+    {L"縁取り4", static_cast<int>(PatternTarget::Border4)},
+    {L"すべての縁取り", static_cast<int>(PatternTarget::BordersAll)},
+    {L"文字と縁取りのすべて", static_cast<int>(PatternTarget::Everything)},
+    {nullptr, 0},
+};
+static_assert(std::size(pattern_target_list) == static_cast<std::size_t>(PatternTarget::Count) + 1, "PatternTarget と合わせる");
+struct PatternItems {
+    FILTER_ITEM_GROUP group;
+    FILTER_ITEM_SELECT type;
+    FILTER_ITEM_SELECT target;
+    FILTER_ITEM_TRACK strength;
+    FILTER_ITEM_TRACK scale;
+    FILTER_ITEM_TRACK angle;
+    FILTER_ITEM_COLOR color;
+    // 種類が「なし」なら残りを隠す。色は柄 (縞〜六角) のときだけ見せる
+    FILTER_ITEM_HIDE_RULE hide_items[5];
+};
+#define TEXT3D_PATTERN_ITEMS(N)                                                                                         \
+    PatternItems {                                                                                                      \
+        FILTER_ITEM_GROUP(L"模様" #N, false), FILTER_ITEM_SELECT(L"模様" #N L"::種類", 0, pattern_type_list),          \
+            FILTER_ITEM_SELECT(L"模様" #N L"::当てる所", 0, pattern_target_list),                                       \
+            FILTER_ITEM_TRACK(L"模様" #N L"::強さ(%)", 50.0, 0.0, 100.0, 0.1),                                          \
+            FILTER_ITEM_TRACK(L"模様" #N L"::大きさ(px)", 8.0, 0.1, 500.0, 0.1),                                        \
+            FILTER_ITEM_TRACK(L"模様" #N L"::角度", 0.0, -360.0, 360.0, 0.01),                                          \
+            FILTER_ITEM_COLOR(L"模様" #N L"::色", 0x202020), {                                                          \
+            FILTER_ITEM_HIDE_RULE(L"模様" #N L"::当てる所", L"模様" #N L"::種類", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0), \
+            FILTER_ITEM_HIDE_RULE(L"模様" #N L"::強さ(%)", L"模様" #N L"::種類", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0),  \
+            FILTER_ITEM_HIDE_RULE(L"模様" #N L"::大きさ(px)", L"模様" #N L"::種類", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0), \
+            FILTER_ITEM_HIDE_RULE(L"模様" #N L"::角度", L"模様" #N L"::種類", FILTER_ITEM_HIDE_RULE::OPERATOR::EQUAL, 0),    \
+            FILTER_ITEM_HIDE_RULE(L"模様" #N L"::色", L"模様" #N L"::種類", FILTER_ITEM_HIDE_RULE::OPERATOR::LESS,          \
+                                  static_cast<int>(PatternType::Stripe))                                                \
+        }                                                                                                               \
+    }
+PatternItems pattern_items[kMaxSurfacePatterns] = {TEXT3D_PATTERN_ITEMS(1), TEXT3D_PATTERN_ITEMS(2)};
+#undef TEXT3D_PATTERN_ITEMS
+
 // 文字アニメ (文字ごとの登場・退場)。OFF のときは中の項目を隠す
 FILTER_ITEM_SELECT::ITEM anim_unit_list[] = {
     {L"文字", static_cast<int>(AnimUnit::Characters)},
@@ -524,6 +580,10 @@ void* items[] = {
     &shine_angle_item, &shine_width_item, &shine_softness_item, &shine_color_item, &shine_target_item,
     &group_scan, &scan_strength_item, &scan_mode_item, &scan_position_item, &scan_duration_item, &scan_delay_item, &scan_interval_item,
     &scan_width_item, &scan_softness_item, &scan_count_item, &scan_direction_item, &scan_color_item, &scan_target_item,
+    &pattern_items[0].group, &pattern_items[0].type, &pattern_items[0].target, &pattern_items[0].strength,
+    &pattern_items[0].scale, &pattern_items[0].angle, &pattern_items[0].color,
+    &pattern_items[1].group, &pattern_items[1].type, &pattern_items[1].target, &pattern_items[1].strength,
+    &pattern_items[1].scale, &pattern_items[1].angle, &pattern_items[1].color,
     &group_anim, &anim_enable_item, &anim_duration_item, &anim_start_item, &anim_unit_item,
     &anim_order_item, &anim_overlap_item, &anim_easing_item, &anim_curve_item, &anim_seed_item, &anim_x_item, &anim_y_item, &anim_z_item,
     &anim_rx_item, &anim_ry_item, &anim_rz_item, &anim_scale_item, &anim_opacity_item,
@@ -543,6 +603,10 @@ void* items[] = {
     &anim_hide_rules[10], &anim_hide_rules[11], &anim_hide_rules[12], &anim_hide_rules[13], &anim_hide_rules[14],
     &anim_hide_rules[15], &anim_hide_rules[16], &anim_hide_rules[17], &anim_hide_rules[18],
     &scan_count_hide,
+    &pattern_items[0].hide_items[0], &pattern_items[0].hide_items[1], &pattern_items[0].hide_items[2],
+    &pattern_items[0].hide_items[3], &pattern_items[0].hide_items[4],
+    &pattern_items[1].hide_items[0], &pattern_items[1].hide_items[1], &pattern_items[1].hide_items[2],
+    &pattern_items[1].hide_items[3], &pattern_items[1].hide_items[4],
     nullptr,
 };
 
@@ -666,6 +730,7 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
     p.shine = r.shine;
     p.shine_center = r.shine_center;
     p.bevel_scan = r.bevel_scan;
+    p.patterns = r.patterns;
     p.culling = r.culling;
     p.msaa = 4;
     return p;
@@ -826,6 +891,17 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
             const int target = std::clamp(scan_target_item.value, 0, 3);
             r.bevel_scan.slot_mask = bevel_scan_slot_mask((target & 1) != 0, (target & 2) != 0);
         }
+        for (int k = 0; k < kMaxSurfacePatterns; ++k) {
+            const PatternItems& it = pattern_items[k];
+            SurfacePattern& pat = r.patterns[static_cast<std::size_t>(k)];
+            pat.type = static_cast<PatternType>(std::clamp(it.type.value, 0, kPatternTypeCount - 1));
+            pat.slot_mask = pattern_slot_mask(static_cast<PatternTarget>(
+                std::clamp(it.target.value, 0, static_cast<int>(PatternTarget::Count) - 1)));
+            pat.strength = static_cast<float>(it.strength.value / 100.0);
+            pat.scale = static_cast<float>(it.scale.value);
+            pat.angle_deg = static_cast<float>(it.angle.value);
+            pat.color = win::color_item_to_linear(it.color);
+        }
         r.culling = culling_item.value;
         const int ow = static_cast<int>(std::lround(out_width_item.value));
         const int oh = static_cast<int>(std::lround(out_height_item.value));
@@ -876,7 +952,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.10.0 (crystal)",
+    L"text3d_b v0.11.0 (surface patterns)",
     items,
     func_proc_video,
     nullptr,
@@ -1351,7 +1427,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.10.0 (crystal)",
+    L"text3d_b v0.11.0 (surface patterns)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }
