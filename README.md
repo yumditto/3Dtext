@@ -156,6 +156,7 @@ B方式の明るさの式は core の `lighting` (`shade_surface`) が基準で�
 - フェーズB4l (文字本体の発光): [docs/phaseB4l-text-glow.md](docs/phaseB4l-text-glow.md)
 - フェーズB4m (質感プリセットの保存・読み込み): [docs/phaseB4m-presets.md](docs/phaseB4m-presets.md)
 - フェーズB5a (文字の影): [docs/phaseB5a-drop-shadow.md](docs/phaseB5a-drop-shadow.md)
+- フェーズB5b (すき間の陰り): [docs/phaseB5b-ambient-occlusion.md](docs/phaseB5b-ambient-occlusion.md)
 
 ## フェーズ0 の検証
 

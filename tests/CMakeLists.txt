@@ -5,6 +5,7 @@ target_include_directories(text3d_doctest SYSTEM INTERFACE ${PROJECT_SOURCE_DIR}
 add_executable(text3d_core_tests
   main.cpp
   test_alias.cpp
+  test_ambient_occlusion.cpp
   test_bevel.cpp
   test_bloom.cpp
   test_border.cpp

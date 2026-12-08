@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "text3d/ambient_occlusion.hpp"
 #include "text3d/bevel.hpp"
 #include "text3d/bloom.hpp"
 #include "text3d/camera.hpp"
@@ -192,6 +193,8 @@ struct Options {
     TextGlowParams glow;
     // 文字の影: --shadow 濃さ(0〜1)[,距離px[,向き度[,ぼかしpx[,色 RRGGBB]]]]
     DropShadowParams shadow;
+    // すき間の陰り: --ao 強さ(0〜1)[,範囲px]
+    AoParams ao;
     std::string out = "preview.ppm";
 };
 
@@ -346,6 +349,12 @@ bool parse(int argc, char** argv, Options& o) {
             if (fs.size() > 4 && !fs[4].empty()) o.scan.inward = fs[4] != "out";
             if (fs.size() > 5 && !fs[5].empty()) o.scan.color = hex_to_linear(fs[5]);
             o.scan.slot_mask = bevel_scan_slot_mask(fs.size() > 6 && fs[6] == "1");
+        }
+        else if (k == "--ao") {
+            std::string v = next();
+            const size_t comma = v.find(',');
+            o.ao.strength = static_cast<float>(std::atof(v.substr(0, comma).c_str()));
+            if (comma != std::string::npos) o.ao.radius = static_cast<float>(std::atof(v.substr(comma + 1).c_str()));
         }
         else if (k == "--shadow") {
             std::string v = next();
@@ -867,6 +876,19 @@ int main(int argc, char** argv) {
         (void)w;
         raster(g->first, g->first + g->count, 1, g->opacity);
         raster(g->first, g->first + g->count, 2, g->opacity);
+    }
+    // すき間の陰り (GPU と同じく、描いた直後の深度から。色だけ暗くする)
+    if (o.ao.strength > 0.0f) {
+        AoCamera ac;
+        ac.width = W;
+        ac.height = H;
+        ac.focal_px = cam.focal_px;
+        ac.near_z = cam.near_z;
+        ac.far_z = cam.far_z;
+        std::vector<float> depth(fb.size());
+        for (size_t i = 0; i < fb.size(); ++i) depth[i] = fb[i].alpha > 0.0f ? fb[i].depth : 1.0f;
+        const std::vector<float> ao = blur_ao(compute_ao_raw(depth, ac, o.ao), depth, ac, o.ao);
+        for (size_t i = 0; i < fb.size(); ++i) fb[i].color = fb[i].color * ao_factor(ao[i], o.ao);
     }
     // 影の元 (GPU と同じく、ブルームの前の α から作る)。試し描きは o.ss 倍で描くので、距離とぼかしも o.ss 倍
     HdrImage shadow_src, shadow_mask;

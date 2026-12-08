@@ -2,6 +2,7 @@
 # ルール: このディレクトリでは <windows.h> や SDK ヘッダを include しない (CIで検査)
 add_library(text3d_core STATIC
   src/alias.cpp
+  src/ambient_occlusion.cpp
   src/bevel.cpp
   src/bloom.cpp
   src/border.cpp
