@@ -28,6 +28,7 @@
 #include "text3d/lighting.hpp"
 #include "text3d/pbr.hpp"
 #include "text3d/render_order.hpp"
+#include "text3d/shine.hpp"
 #include "text3d/text_animator.hpp"
 #include "text3d/text_mesh.hpp"
 
@@ -163,6 +164,7 @@ struct Options {
     float anim_opacity = 1.0f;                       // 動き始めの不透明度 (0〜1)
     float anim_pivot[3] = {0, 0, 0};                 // 回転・拡大の中心のずれ
     BloomParams bloom;  // --bloom 強さ[,しきい値[,広がり 0〜1]]
+    ShineParams shine;  // --shine 強さ,位置(0〜1)[,角度[,幅[,ぼかし(0〜1)[,色 RRGGBB]]]]、--shine-target text|all|every
     std::string out = "preview.ppm";
 };
 
@@ -270,6 +272,32 @@ bool parse(int argc, char** argv, Options& o) {
             }
         }
         else if (k == "--anim-opacity") o.anim_opacity = f();
+        else if (k == "--shine") {
+            std::string v = next();
+            std::vector<std::string> fs;
+            size_t start = 0;
+            while (true) {
+                const size_t comma = v.find(',', start);
+                fs.push_back(v.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+            auto num = [&](size_t idx, float def) {
+                return idx < fs.size() && !fs[idx].empty() ? static_cast<float>(std::atof(fs[idx].c_str())) : def;
+            };
+            o.shine.strength = num(0, 1.0f);
+            o.shine.position = num(1, 0.5f);
+            o.shine.angle_deg = num(2, o.shine.angle_deg);
+            o.shine.width = num(3, o.shine.width);
+            o.shine.softness = num(4, o.shine.softness);
+            if (fs.size() > 5 && !fs[5].empty()) o.shine.color = hex_to_linear(fs[5]);
+        }
+        else if (k == "--shine-target") {
+            const std::string t = next();
+            o.shine.slot_mask = shine_slot_mask(t == "all" ? ShineTarget::AllFrontBevel
+                                                : t == "every" ? ShineTarget::Everything
+                                                               : ShineTarget::TextFrontBevel);
+        }
         else if (k == "--bloom") {
             std::string v = next();
             float vals[3] = {o.bloom.intensity, o.bloom.threshold, o.bloom.scatter};
@@ -416,9 +444,13 @@ int main(int argc, char** argv) {
     std::vector<Pixel> fb(static_cast<size_t>(W) * static_cast<size_t>(H));
     struct SV {
         float sx, sy, z, inv_w;
-        Vec3 wpos, n;
+        Vec3 wpos, n, opos;
         FaceId face;
     };
+    // シャイン (GPU の scene.hlsl の shine_light と同じ)
+    const bool shine_on = o.shine.strength > 0.0f;
+    const Vec2 shine_dir = shine_direction(o.shine.angle_deg);
+    const float shine_c = shine_center(mesh.bounds, o.shine);
     // mode: 0 不透明 (深度 LESS で色と深度) / 1 深度だけ / 2 深度が同じ所だけ色を重ねる (GPU の半透明の描き方と同じ)
     auto raster = [&](std::size_t begin, std::size_t end, int mode, float opacity) {
         for (size_t i = begin; i + 2 < end; i += 3) {
@@ -434,6 +466,7 @@ int main(int argc, char** argv) {
                 v[k].z = c.z * iw;
                 v[k].inv_w = iw;
                 v[k].wpos = rot * mv.pos;
+                v[k].opos = mv.pos;
                 v[k].n = rot * mv.normal;
                 v[k].face = mv.face;
             }
@@ -468,7 +501,12 @@ int main(int argc, char** argv) {
                     const float s = 1.0f / (a + b + c);
                     const Vec3 wpos = (v[0].wpos * a + v[1].wpos * b + v[2].wpos * c) * s;
                     const Vec3 n = (v[0].n * a + v[1].n * b + v[2].n * c) * s;
-                    const Vec3 col = shade_surface(mat, n, cam.eye - wpos, env, lp);
+                    Vec3 col = shade_surface(mat, n, cam.eye - wpos, env, lp);
+                    if (shine_on && ((o.shine.slot_mask >> mesh_material_slot(v[0].face)) & 1u)) {
+                        const Vec3 opos = (v[0].opos * a + v[1].opos * b + v[2].opos * c) * s;
+                        const float sp = shine_profile(opos, shine_dir, shine_c, o.shine.width, o.shine.softness);
+                        col = col + o.shine.color * (o.shine.strength * sp * lp.exposure);
+                    }
                     if (mode == 0) {
                         p.depth = z;
                         p.color = col;

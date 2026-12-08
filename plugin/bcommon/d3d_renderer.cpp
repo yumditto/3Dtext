@@ -45,9 +45,17 @@ struct SceneConstants {
     float env_max_level;
     float key_dir[3];
     GpuMaterial materials[kMeshMaterialSlots];  // core の mesh_material_slot の順
+    float shine_dir[2];
+    float shine_center;
+    float shine_width;
+    float shine_color[3];
+    float shine_softness;
+    float shine_strength;
+    std::uint32_t shine_mask;
+    float shine_pad[2];
 };
 static_assert(kMeshMaterialSlots == 20, "scene.hlsl の materials[] の数と合わせる");
-static_assert(sizeof(SceneConstants) == 176 + 32 * kMeshMaterialSlots);
+static_assert(sizeof(SceneConstants) == 176 + 32 * kMeshMaterialSlots + 48);
 
 GpuMaterial to_gpu(const PbrMaterial& m) {
     return {{m.base_color.x, m.base_color.y, m.base_color.z}, m.metallic, m.roughness,
@@ -825,6 +833,17 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
             c.materials[layer * 4 + 2] = to_gpu(fm.side);
             c.materials[layer * 4 + 3] = to_gpu(fm.back);
         }
+        const Vec2 sd = shine_direction(params.shine.angle_deg);
+        c.shine_dir[0] = sd.x;
+        c.shine_dir[1] = sd.y;
+        c.shine_center = params.shine_center;
+        c.shine_width = params.shine.width;
+        c.shine_color[0] = params.shine.color.x;
+        c.shine_color[1] = params.shine.color.y;
+        c.shine_color[2] = params.shine.color.z;
+        c.shine_softness = params.shine.softness;
+        c.shine_strength = params.shine.strength;
+        c.shine_mask = params.shine.slot_mask;
         std::memcpy(mapped.pData, &c, sizeof(c));
         ctx->Unmap(scene_cb_.Get(), 0);
 

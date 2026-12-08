@@ -121,6 +121,8 @@ struct RenderedObject {
     float env_rotation = 0.0f;
     float key_light = 1.0f;
     BloomParams bloom;
+    ShineParams shine;
+    float shine_center = 0.0f;
     bool culling = true;
     int out_width = 1920, out_height = 1080;
 };
@@ -346,6 +348,25 @@ auto bloom_intensity_item = FILTER_ITEM_TRACK(L"ブルーム::強さ(%)", 0.0, 0
 auto bloom_threshold_item = FILTER_ITEM_TRACK(L"ブルーム::しきい値", 1.0, 0.0, 10.0, 0.01);
 auto bloom_scatter_item = FILTER_ITEM_TRACK(L"ブルーム::広がり(%)", 70.0, 0.0, 100.0, 0.1);
 
+// シャイン: 文字の上を流れる光の帯。「流れる時間」が 0 なら「位置」で動かす (トラックバーに移動を付ける)
+FILTER_ITEM_SELECT::ITEM shine_target_list[] = {
+    {L"文字の前面とベベル", static_cast<int>(ShineTarget::TextFrontBevel)},
+    {L"文字と縁取りの前面とベベル", static_cast<int>(ShineTarget::AllFrontBevel)},
+    {L"すべての面", static_cast<int>(ShineTarget::Everything)},
+    {nullptr, 0},
+};
+auto group_shine = FILTER_ITEM_GROUP(L"シャイン", false);
+auto shine_strength_item = FILTER_ITEM_TRACK(L"シャイン::強さ(%)", 0.0, 0.0, 2000.0, 0.1, L"なし");
+auto shine_position_item = FILTER_ITEM_TRACK(L"シャイン::位置(%)", 50.0, -50.0, 150.0, 0.01);
+auto shine_duration_item = FILTER_ITEM_TRACK(L"シャイン::流れる時間(秒)", 0.0, 0.0, 100.0, 0.01, L"位置で指定");
+auto shine_delay_item = FILTER_ITEM_TRACK(L"シャイン::開始(秒)", 0.0, 0.0, 1000.0, 0.01);
+auto shine_interval_item = FILTER_ITEM_TRACK(L"シャイン::間隔(秒)", 0.0, 0.0, 100.0, 0.01, L"1回だけ");
+auto shine_angle_item = FILTER_ITEM_TRACK(L"シャイン::角度", 30.0, -90.0, 90.0, 0.1);
+auto shine_width_item = FILTER_ITEM_TRACK(L"シャイン::幅", 60.0, 0.0, 2000.0, 0.1);
+auto shine_softness_item = FILTER_ITEM_TRACK(L"シャイン::ぼかし(%)", 60.0, 0.0, 100.0, 0.1);
+auto shine_color_item = FILTER_ITEM_COLOR(L"シャイン::色", 0xffffff);
+auto shine_target_item = FILTER_ITEM_SELECT(L"シャイン::当てる所", static_cast<int>(ShineTarget::TextFrontBevel), shine_target_list);
+
 // 文字アニメ (文字ごとの登場・退場)。OFF のときは中の項目を隠す
 FILTER_ITEM_SELECT::ITEM anim_unit_list[] = {
     {L"文字", static_cast<int>(AnimUnit::Characters)},
@@ -440,6 +461,8 @@ void* items[] = {
     &border_items[3].bevel, &border_items[3].material, &border_items[3].color, &border_items[3].glow,
     &group_light, &exposure_item, &env_intensity_item, &env_rotation_item, &key_light_item,
     &group_bloom, &bloom_intensity_item, &bloom_threshold_item, &bloom_scatter_item,
+    &group_shine, &shine_strength_item, &shine_position_item, &shine_duration_item, &shine_delay_item, &shine_interval_item,
+    &shine_angle_item, &shine_width_item, &shine_softness_item, &shine_color_item, &shine_target_item,
     &group_anim, &anim_enable_item, &anim_duration_item, &anim_start_item, &anim_unit_item,
     &anim_order_item, &anim_overlap_item, &anim_easing_item, &anim_curve_item, &anim_seed_item, &anim_x_item, &anim_y_item, &anim_z_item,
     &anim_rx_item, &anim_ry_item, &anim_rz_item, &anim_scale_item, &anim_opacity_item,
@@ -565,6 +588,8 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
     p.env_rotation_deg = r.env_rotation;
     p.key_light = r.key_light;
     p.bloom = r.bloom;
+    p.shine = r.shine;
+    p.shine_center = r.shine_center;
     p.culling = r.culling;
     p.msaa = 4;
     return p;
@@ -690,6 +715,19 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         r.bloom.intensity = static_cast<float>(bloom_intensity_item.value / 100.0);
         r.bloom.threshold = static_cast<float>(bloom_threshold_item.value);
         r.bloom.scatter = static_cast<float>(bloom_scatter_item.value / 100.0);
+        r.shine.strength = static_cast<float>(shine_strength_item.value / 100.0);
+        if (r.shine.strength > 0.0f) {
+            r.shine.position = shine_duration_item.value > 0.0
+                                   ? shine_auto_position(video->object->time, shine_delay_item.value, shine_interval_item.value,
+                                                         shine_duration_item.value)
+                                   : static_cast<float>(shine_position_item.value / 100.0);
+            r.shine.angle_deg = static_cast<float>(shine_angle_item.value);
+            r.shine.width = static_cast<float>(shine_width_item.value);
+            r.shine.softness = static_cast<float>(shine_softness_item.value / 100.0);
+            r.shine.color = win::color_item_to_linear(shine_color_item);
+            r.shine.slot_mask = shine_slot_mask(static_cast<ShineTarget>(std::clamp(shine_target_item.value, 0, 2)));
+            if (r.source && r.source->mesh) r.shine_center = shine_center(r.source->mesh->bounds, r.shine);
+        }
         r.culling = culling_item.value;
         const int ow = static_cast<int>(std::lround(out_width_item.value));
         const int oh = static_cast<int>(std::lround(out_height_item.value));
@@ -740,7 +778,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.5.1 (glow borders, bloom)",
+    L"text3d_b v0.6.0 (shine)",
     items,
     func_proc_video,
     nullptr,
@@ -1215,7 +1253,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.5.1 (glow borders, bloom)",
+    L"text3d_b v0.6.0 (shine)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }
