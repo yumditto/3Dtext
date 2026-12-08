@@ -1,7 +1,7 @@
 #include "text3d/environment.hpp"
 
 #include <atomic>
-#include <cstdio>
+#include <sstream>
 
 #include <algorithm>
 #include <cmath>
@@ -279,9 +279,13 @@ bool parse_radiance_hdr(const std::vector<std::uint8_t>& bytes, EnvImage& out, s
     (void)rgbe;  // FORMAT 行がないファイルもあるので、なければ RGBE とみなす
     if (!read_line(line)) return fail(error, "大きさの行がない");
     int w = 0, h = 0;
-    char ys[3] = {}, xs[3] = {};
-    if (std::sscanf(line.c_str(), "%2s %d %2s %d", ys, &h, xs, &w) != 4 || std::string(ys) != "-Y" || std::string(xs) != "+X") {
-        return fail(error, "向きが -Y +X 以外の HDR は読めない");
+    {
+        // "-Y 高さ +X 幅" (sscanf は MSVC で非推奨の警告になるので、ストリームで読む)
+        std::istringstream in(line);
+        std::string ys, xs;
+        if (!(in >> ys >> h >> xs >> w) || ys != "-Y" || xs != "+X") {
+            return fail(error, "向きが -Y +X 以外の HDR は読めない");
+        }
     }
     if (w <= 0 || h <= 0 || w > 32768 || h > 32768) return fail(error, "大きさがおかしい");
     out.width = w;
