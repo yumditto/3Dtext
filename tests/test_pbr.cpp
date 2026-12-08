@@ -208,3 +208,35 @@ TEST_CASE("明るさの計算: 金は赤>緑>青、裏から見ても法線を�
     const Vec3 flipped = shade_surface(gold, -n, {0, 0, -1}, mips, p);
     CHECK(flipped.x == doctest::Approx(c.x));
 }
+
+TEST_CASE("クリスタル: 屈折率からの F0・屈折・透けて見える割合") {
+    CHECK(dielectric_f0(1.5f) == doctest::Approx(0.04f));
+    CHECK(dielectric_f0(2.42f) == doctest::Approx(0.172f).epsilon(0.01));
+    // 既存の非金属 (屈折率の既定 1.5) の F0 は従来どおり 4%
+    CHECK(specular_f0(preset_material(MaterialPreset::BlackPlastic)).x == doctest::Approx(0.04f));
+
+    // 真正面からはまっすぐ入る。斜めはスネルの法則 (sin の比 = 屈折率)
+    const Vec3 n{0, 0, -1};
+    const Vec3 straight = refract_into({0, 0, -1}, n, 1.0f / 1.5f);
+    CHECK(straight.z == doctest::Approx(1.0f));
+    const float s = std::sin(0.6f);
+    const Vec3 v{s, 0, -std::cos(0.6f)};
+    const Vec3 t = refract_into(v, n, 1.0f / 1.5f);
+    CHECK(length(t) == doctest::Approx(1.0f));
+    CHECK(-t.x == doctest::Approx(s / 1.5f));  // 視点側と反対へ曲がって進む
+
+    const PbrMaterial crystal = preset_material(MaterialPreset::Crystal);
+    CHECK(crystal.transmission == doctest::Approx(1.0f));
+    CHECK(diffuse_color(crystal).x == doctest::Approx(0.0f));
+    // 正面の面: ほとんど透ける (αが低い)。大きく傾いた面 (ベベル): 曲がりが大きいので透けない
+    const TransmissionTerms front = transmission_terms(crystal, n, {0, 0, -1});
+    CHECK(front.coverage < 0.3f);
+    CHECK(front.env_weight > 0.0f);
+    const Vec3 tilted = normalize(Vec3{2, 0, -1});  // 60 度あまり傾いた面
+    const TransmissionTerms bevel = transmission_terms(crystal, tilted, {0, 0, -1});
+    CHECK(bevel.coverage > 0.95f);
+    CHECK(bevel.env_weight > front.env_weight);
+    // 透けない材質は α 1
+    CHECK(surface_coverage(preset_material(MaterialPreset::Gold), n, {0, 0, -1}) == 1.0f);
+    CHECK(surface_coverage(preset_material(MaterialPreset::WhitePlastic), n, {0, 0, -1}) == 1.0f);
+}

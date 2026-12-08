@@ -5,6 +5,11 @@
 
 namespace text3d {
 
+namespace {
+// クリスタルの屈折の曲がりの強調 (scene.hlsl の REFRACTION_BOOST と同じ)
+constexpr float kRefractionBoost = 3.0f;
+}  // namespace
+
 Vec3 shade_surface(const PbrMaterial& m, Vec3 n_in, Vec3 v_in, const EnvMips& env, const LightingParams& p) {
     Vec3 n = normalize(n_in);
     const Vec3 v = normalize(v_in);
@@ -42,6 +47,28 @@ Vec3 shade_surface(const PbrMaterial& m, Vec3 n_in, Vec3 v_in, const EnvMips& en
         const Vec3 ambient = env.sample(rotate_environment_direction(n, p.env_rotation_deg), 1.0f) * p.env_intensity;
         const Vec3 light = ambient + Vec3{1, 1, 1} * (n_dot_l * p.key_light);
         color = color + Vec3{diff.x * light.x, diff.y * light.y, diff.z * light.z};
+    }
+    // クリスタル: 中へ屈折した向きの環境 (奥に見える景色) を、反射しなかった分だけ通す。
+    // 赤・緑・青で屈折率をずらして虹色ににじませる (分散)。中での吸収・裏面での屈折は省く
+    const float trans = std::clamp(m.transmission, 0.0f, 1.0f) * (1.0f - std::clamp(m.metallic, 0.0f, 1.0f));
+    if (trans > 0.0f) {
+        const float ior = std::isfinite(m.ior) ? std::clamp(m.ior, 1.0f, 4.0f) : 1.5f;
+        const float disp = std::isfinite(m.dispersion) ? std::clamp(m.dispersion, 0.0f, 0.5f) : 0.0f;
+        // 透けて見える分は環境を足さず、出力のαを下げて後ろの映像を見せる (transmission_terms)
+        const float w = transmission_terms(m, n, v).env_weight;
+        auto through = [&](float channel_ior) {
+            // 曲がりを kRefractionBoost 倍に強調する (面ごとに違う所の景色が映り、角がきらめいて見える)
+            const Vec3 t0 = refract_into(v, n, 1.0f / std::max(channel_ior, 1.0f));
+            const Vec3 t = normalize(-v + (t0 + v) * kRefractionBoost);
+            return env.sample(rotate_environment_direction(t, p.env_rotation_deg), rough) * p.env_intensity;
+        };
+        Vec3 seen;
+        if (disp > 0.0f) {
+            seen = {through(ior - disp).x, through(ior).y, through(ior + disp).z};
+        } else {
+            seen = through(ior);
+        }
+        color = color + Vec3{seen.x * m.base_color.x, seen.y * m.base_color.y, seen.z * m.base_color.z} * w;
     }
     // 発光 (光を受けなくても見える明るさ)
     color = color + m.emission;

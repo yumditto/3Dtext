@@ -18,12 +18,37 @@ struct PbrMaterial {
     float metallic = 1.0f;              // 0 = 非金属 (プラスチックなど), 1 = 金属
     float roughness = 0.25f;            // 0 = 鏡, 1 = つや消し
     Vec3 emission{0.0f, 0.0f, 0.0f};    // 自分で光る明るさ (リニア HDR)。ネオンの縁など。ブルームでにじむ
+    // ---- クリスタル (透ける非金属) ----
+    float transmission = 0.0f;  // 0 = 透けない, 1 = 拡散の代わりにすべて中を通る (base_color が通る光の色)
+    float ior = 1.5f;           // 屈折率。非金属の F0 = ((ior-1)/(ior+1))^2 (1.5 で 4%)
+    float dispersion = 0.0f;    // 分散 (虹色のにじみ)。赤は ior - dispersion、青は ior + dispersion で屈折させる
+    // 透けて見える割合 (0〜1)。中を通る光のうちこの割合は、環境の代わりに後ろの映像 (出力の透明部分) を見せる。
+    // 出力のαが 1 - transmission × (1 - フレネル) × see_through になる (surface_coverage)
+    float see_through = 0.0f;
 };
 
-// 正面から見たときの反射率 F0。非金属は 4%、金属は base_color
+// 正面から見たときの反射率 F0。非金属は屈折率から (1.5 で 4%)、金属は base_color
 Vec3 specular_f0(const PbrMaterial& m);
-// 拡散の色。金属は拡散しないので 0
+// 屈折率 ior の非金属の F0
+float dielectric_f0(float ior);
+// 拡散の色。金属と、透ける (transmission) 分は拡散しないので 0
 Vec3 diffuse_color(const PbrMaterial& m);
+// 表面から中へ屈折する向き (v は表面から視点へ、n は外向き。どちらも単位ベクトル)。
+// eta = 1 / 屈折率。全反射は外から入るときには起きない
+Vec3 refract_into(Vec3 v, Vec3 n, float eta);
+// クリスタルの、中を通る光の分け方。n・v は単位ベクトル (n は視点側へ向けたもの)
+//   bend: 屈折で曲がる大きさ (中へ屈折した向きと視線の差の長さ)。大きく曲がる面 (ベベルなど) ほど
+//         後ろの映像はまっすぐ見えないので、透けて見える割合を減らす
+//         (bend が kCrystalBendStart〜kCrystalBendFull で 1 → 0 へ滑らかに)
+//   env_weight: 屈折した向きの環境を足す重み、coverage: 出力のα (覆う割合。透けない材質は 1)
+struct TransmissionTerms {
+    float env_weight = 0.0f;
+    float coverage = 1.0f;
+};
+inline constexpr float kCrystalBendStart = 0.12f;
+inline constexpr float kCrystalBendFull = 0.35f;
+TransmissionTerms transmission_terms(const PbrMaterial& m, Vec3 n, Vec3 v);
+inline float surface_coverage(const PbrMaterial& m, Vec3 n, Vec3 v) { return transmission_terms(m, n, v).coverage; }
 
 // 質感のプリセット。値は代表的な実測値 (金属の F0) をもとにした目安
 enum class MaterialPreset : std::uint8_t {
@@ -37,6 +62,8 @@ enum class MaterialPreset : std::uint8_t {
     PinkGold,
     WhitePlastic,
     BlackPlastic,
+    Crystal,      // クリスタル (透明、屈折率 1.55、弱い分散)
+    Diamond,      // ダイヤ (透明、屈折率 2.42、強い分散)
     Count,
 };
 constexpr int kMaterialPresetCount = static_cast<int>(MaterialPreset::Count);

@@ -15,6 +15,8 @@ FILTER_ITEM_SELECT::ITEM kMaterialPresetItems[] = {
     {L"ピンクゴールド", static_cast<int>(MaterialPreset::PinkGold)},
     {L"白 (非金属)", static_cast<int>(MaterialPreset::WhitePlastic)},
     {L"黒 (非金属)", static_cast<int>(MaterialPreset::BlackPlastic)},
+    {L"クリスタル", static_cast<int>(MaterialPreset::Crystal)},
+    {L"ダイヤ", static_cast<int>(MaterialPreset::Diamond)},
     {nullptr, 0},
 };
 

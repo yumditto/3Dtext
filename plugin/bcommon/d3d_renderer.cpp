@@ -30,8 +30,12 @@ struct GpuMaterial {
     float metallic;
     float roughness;
     float emission[3];
+    float transmission;
+    float ior;
+    float dispersion;
+    float see_through;
 };
-static_assert(sizeof(GpuMaterial) == 32);
+static_assert(sizeof(GpuMaterial) == 48);
 
 struct SceneConstants {
     float world_view_proj[16];
@@ -64,11 +68,11 @@ struct SceneConstants {
     float scan_pad[2];
 };
 static_assert(kMeshMaterialSlots == 20, "scene.hlsl の materials[] の数と合わせる");
-static_assert(sizeof(SceneConstants) == 176 + 32 * kMeshMaterialSlots + 48 + 48);
+static_assert(sizeof(SceneConstants) == 176 + 48 * kMeshMaterialSlots + 48 + 48);
 
 GpuMaterial to_gpu(const PbrMaterial& m) {
     return {{m.base_color.x, m.base_color.y, m.base_color.z}, m.metallic, m.roughness,
-            {m.emission.x, m.emission.y, m.emission.z}};
+            {m.emission.x, m.emission.y, m.emission.z}, m.transmission, m.ior, m.dispersion, m.see_through};
 }
 
 // 既定の環境マップの大きさ: 幅 1024 (鏡の映り込み用) から 6 段 (粗さ 0, 0.2, …, 1.0)

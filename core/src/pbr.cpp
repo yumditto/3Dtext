@@ -15,11 +15,46 @@ Vec3 lerp(Vec3 a, Vec3 b, float t) { return a + (b - a) * t; }
 
 }  // namespace
 
-Vec3 specular_f0(const PbrMaterial& m) {
-    return lerp(Vec3{0.04f, 0.04f, 0.04f}, m.base_color, clamp01(m.metallic));
+float dielectric_f0(float ior) {
+    const float i = std::isfinite(ior) ? std::clamp(ior, 1.0f, 4.0f) : 1.5f;
+    const float r = (i - 1.0f) / (i + 1.0f);
+    return r * r;
 }
 
-Vec3 diffuse_color(const PbrMaterial& m) { return m.base_color * (1.0f - clamp01(m.metallic)); }
+Vec3 specular_f0(const PbrMaterial& m) {
+    const float d = dielectric_f0(m.ior);
+    return lerp(Vec3{d, d, d}, m.base_color, clamp01(m.metallic));
+}
+
+Vec3 diffuse_color(const PbrMaterial& m) {
+    return m.base_color * ((1.0f - clamp01(m.metallic)) * (1.0f - clamp01(m.transmission)));
+}
+
+TransmissionTerms transmission_terms(const PbrMaterial& m, Vec3 n, Vec3 v) {
+    TransmissionTerms out;
+    const float trans = clamp01(m.transmission) * (1.0f - clamp01(m.metallic));
+    if (trans <= 0.0f) return out;
+    const float ior = std::isfinite(m.ior) ? std::clamp(m.ior, 1.0f, 4.0f) : 1.5f;
+    const float f0 = dielectric_f0(ior);
+    const float n_dot_v = std::clamp(dot(n, v), 0.0f, 1.0f);
+    const float fresnel = f0 + (1.0f - f0) * std::pow(1.0f - n_dot_v, 5.0f);
+    const Vec3 t = refract_into(v, n, 1.0f / ior);
+    const float bend = length(t + v);
+    const float b = clamp01((bend - kCrystalBendStart) / (kCrystalBendFull - kCrystalBendStart));
+    const float see = clamp01(m.see_through) * (1.0f - b * b * (3.0f - 2.0f * b));
+    const float pass = trans * (1.0f - fresnel);
+    out.env_weight = pass * (1.0f - see);
+    out.coverage = 1.0f - pass * see;
+    return out;
+}
+
+Vec3 refract_into(Vec3 v, Vec3 n, float eta) {
+    // 入射の向き i = -v。GLSL/HLSL の refract(i, n, eta) と同じ式
+    const float cos_i = dot(n, v);
+    const float k = 1.0f - eta * eta * (1.0f - cos_i * cos_i);
+    if (k < 0.0f) return -v;
+    return normalize(v * -eta + n * (eta * cos_i - std::sqrt(k)));
+}
 
 PbrMaterial preset_material(MaterialPreset preset) {
     // 金属の F0 (リニア) は Hoffman "Physics and Math of Shading" (SIGGRAPH 2015) などの表に近い値
@@ -44,6 +79,10 @@ PbrMaterial preset_material(MaterialPreset preset) {
             return {{0.800f, 0.800f, 0.800f}, 0.0f, 0.30f};
         case MaterialPreset::BlackPlastic:
             return {{0.020f, 0.020f, 0.020f}, 0.0f, 0.25f};
+        case MaterialPreset::Crystal:
+            return {{0.960f, 0.980f, 1.000f}, 0.0f, 0.03f, {}, 1.0f, 1.55f, 0.02f, 0.85f};
+        case MaterialPreset::Diamond:
+            return {{1.000f, 1.000f, 1.000f}, 0.0f, 0.01f, {}, 1.0f, 2.42f, 0.05f, 0.7f};
         case MaterialPreset::Count:
             break;
     }
