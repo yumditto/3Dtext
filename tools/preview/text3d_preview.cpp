@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -152,6 +153,8 @@ struct Options {
     float rx = 12.0f, ry = -22.0f, rz = 0.0f;
     int width = 960, height = 540, ss = 3;
     float env_rotation = 0.0f, env_intensity = 1.0f, key_light = 1.0f, exposure = 1.0f;
+    // 映り込みの環境: --env studio|warm|neon|sky|dark|ファイル名.hdr
+    std::string env = "studio";
     std::string background = "studio";  // studio / black / none
     // 縁取り: --border 太さ,奥ずらし,質感[,色 RRGGBB[,ベベル幅[,厚み[,発光]]]] を内側から順に (最大4本)
     struct Border {
@@ -271,6 +274,7 @@ bool parse(int argc, char** argv, Options& o) {
         else if (k == "--width") o.width = std::atoi(next());
         else if (k == "--height") o.height = std::atoi(next());
         else if (k == "--ss") o.ss = std::max(1, std::atoi(next()));
+        else if (k == "--env") o.env = next();
         else if (k == "--env-rotation") o.env_rotation = f();
         else if (k == "--env-intensity") o.env_intensity = f();
         else if (k == "--key-light") o.key_light = f();
@@ -609,7 +613,37 @@ int main(int argc, char** argv) {
     }
     const auto t_mesh = std::chrono::steady_clock::now();
 
-    const EnvMips env = prefilter_environment(make_studio_environment(1024), 6, 64);
+    EnvImage env_image;
+    {
+        static const std::pair<const char*, EnvPreset> kEnvs[] = {
+            {"studio", EnvPreset::Studio}, {"warm", EnvPreset::Warm}, {"neon", EnvPreset::Neon},
+            {"sky", EnvPreset::Sky},       {"dark", EnvPreset::Dark},
+        };
+        for (const auto& [name, preset] : kEnvs) {
+            if (o.env == name) env_image = make_preset_environment(preset, 1024);
+        }
+        if (env_image.empty()) {
+            // 画像ファイル (.hdr)。8 ビット画像はプラグイン (WIC) だけが読む
+            std::FILE* fp = std::fopen(o.env.c_str(), "rb");
+            if (!fp) {
+                std::fprintf(stderr, "--env: 開けません: %s\n", o.env.c_str());
+                return 1;
+            }
+            std::vector<std::uint8_t> bytes;
+            unsigned char buf[65536];
+            size_t got = 0;
+            while ((got = std::fread(buf, 1, sizeof(buf), fp)) > 0) bytes.insert(bytes.end(), buf, buf + got);
+            std::fclose(fp);
+            EnvImage loaded;
+            std::string err;
+            if (!parse_radiance_hdr(bytes, loaded, &err)) {
+                std::fprintf(stderr, "--env: %s: %s\n", o.env.c_str(), err.c_str());
+                return 1;
+            }
+            env_image = resample_equirect(loaded, 1024);
+        }
+    }
+    const EnvMips env = prefilter_environment(env_image, 6, 64);
     const auto t_env = std::chrono::steady_clock::now();
 
     MeshMaterials mm;

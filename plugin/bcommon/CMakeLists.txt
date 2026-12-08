@@ -36,6 +36,7 @@ file(CONFIGURE OUTPUT ${_shader_header} CONTENT "${_content}" @ONLY)
 
 add_library(text3d_bcommon STATIC
   d3d_renderer.cpp
+  env_loader.cpp
   gpu_text_mesh.cpp
   material_items.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../text3d/dwrite_glyph_source.cpp
@@ -43,6 +44,6 @@ add_library(text3d_bcommon STATIC
 target_include_directories(text3d_bcommon
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
   PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
-# d3dcompiler_47.dll は Windows 10 以降に標準で入っている
-target_link_libraries(text3d_bcommon PUBLIC aviutl2_sdk text3d::core d3d11 d3dcompiler dwrite)
+# d3dcompiler_47.dll は Windows 10 以降に標準で入っている。windowscodecs・ole32 は環境の画像 (WIC) 用
+target_link_libraries(text3d_bcommon PUBLIC aviutl2_sdk text3d::core d3d11 d3dcompiler dwrite windowscodecs ole32)
 text3d_configure_target(text3d_bcommon)

@@ -36,6 +36,7 @@
 
 #include "../text3d/dwrite_glyph_source.hpp"
 #include "d3d_renderer.hpp"
+#include "env_loader.hpp"
 #include "gpu_text_mesh.hpp"
 #include "material_items.hpp"
 #include "text3d/alias.hpp"
@@ -120,6 +121,7 @@ struct RenderedObject {
     ViewData view;
     MeshMaterials materials;  // 文字と縁取りごとの質感
     float exposure = 1.0f;
+    std::shared_ptr<const EnvMips> environment;  // 映り込みの環境 (null = スタジオ)
     float env_intensity = 1.0f;
     float env_rotation = 0.0f;
     float key_light = 1.0f;
@@ -396,6 +398,21 @@ BorderItems border_items[kMaxBorderLayers] = {
 
 auto group_light = FILTER_ITEM_GROUP(L"ライティング");
 auto exposure_item = FILTER_ITEM_TRACK(L"露出", 1.0, 0.0, 8.0, 0.01);
+// 金属に映り込む周囲の景色。「画像ファイル」なら正距円筒 (横:縦 = 2:1) の画像を読む
+constexpr int kEnvKindFile = kEnvPresetCount;
+FILTER_ITEM_SELECT::ITEM env_kind_list[] = {
+    {L"スタジオ", static_cast<int>(EnvPreset::Studio)},
+    {L"暖色スタジオ", static_cast<int>(EnvPreset::Warm)},
+    {L"ネオン", static_cast<int>(EnvPreset::Neon)},
+    {L"屋外", static_cast<int>(EnvPreset::Sky)},
+    {L"黒バック", static_cast<int>(EnvPreset::Dark)},
+    {L"画像ファイル", kEnvKindFile},
+    {nullptr, 0},
+};
+auto env_kind_item = FILTER_ITEM_SELECT(L"環境の種類", static_cast<int>(EnvPreset::Studio), env_kind_list);
+auto env_file_item = FILTER_ITEM_FILE(L"環境の画像", L"",
+                                      L"環境の画像 (*.hdr;*.png;*.jpg;*.jpeg;*.bmp)\0*.hdr;*.png;*.jpg;*.jpeg;*.bmp\0");
+auto env_file_hide = FILTER_ITEM_HIDE_RULE(L"環境の画像", L"環境の種類", FILTER_ITEM_HIDE_RULE::OPERATOR::NOT_EQUAL, kEnvKindFile);
 auto env_intensity_item = FILTER_ITEM_TRACK(L"環境の明るさ", 1.0, 0.0, 8.0, 0.01);
 auto env_rotation_item = FILTER_ITEM_TRACK(L"環境の回転", 0.0, -3600.0, 3600.0, 0.1);
 auto key_light_item = FILTER_ITEM_TRACK(L"キーライト", 1.0, 0.0, 8.0, 0.01);
@@ -642,7 +659,7 @@ void* items[] = {
     &border_items[2].bevel, &border_items[2].bevel_profile, &border_items[2].material, &border_items[2].color, &border_items[2].glow,
     &border_items[3].group, &border_items[3].width, &border_items[3].step_back, &border_items[3].thickness,
     &border_items[3].bevel, &border_items[3].bevel_profile, &border_items[3].material, &border_items[3].color, &border_items[3].glow,
-    &group_light, &exposure_item, &env_intensity_item, &env_rotation_item, &key_light_item,
+    &group_light, &exposure_item, &env_kind_item, &env_file_item, &env_intensity_item, &env_rotation_item, &key_light_item,
     &group_bloom, &bloom_intensity_item, &bloom_threshold_item, &bloom_scatter_item,
     &group_glint, &glint_intensity_item, &glint_threshold_item, &glint_rays_item, &glint_angle_item, &glint_length_item,
     &glint_spacing_item,
@@ -673,7 +690,7 @@ void* items[] = {
     &anim_hide_rules[5], &anim_hide_rules[6], &anim_hide_rules[7], &anim_hide_rules[8], &anim_hide_rules[9],
     &anim_hide_rules[10], &anim_hide_rules[11], &anim_hide_rules[12], &anim_hide_rules[13], &anim_hide_rules[14],
     &anim_hide_rules[15], &anim_hide_rules[16], &anim_hide_rules[17], &anim_hide_rules[18],
-    &scan_count_hide,
+    &scan_count_hide, &env_file_hide,
     &gradient_hide_rules[0], &gradient_hide_rules[1], &gradient_hide_rules[2], &gradient_hide_rules[3],
     &pattern_items[0].hide_items[0], &pattern_items[0].hide_items[1], &pattern_items[0].hide_items[2],
     &pattern_items[0].hide_items[3], &pattern_items[0].hide_items[4],
@@ -693,7 +710,38 @@ struct Instance {
     AnimCache anim_cache;
     OBJECT_HANDLE handle = nullptr;
     std::wstring last_log;
+    std::wstring last_env_log;  // 環境の画像についての最後の警告 (同じ内容は繰り返さない)
 };
+
+// 「環境の種類」から映り込みの環境を決める。画像が読めなければスタジオ (null) にして警告を出す
+std::shared_ptr<const EnvMips> resolve_environment(Instance* inst) {
+    const int kind = std::clamp(env_kind_item.value, 0, kEnvKindFile);
+    if (kind != kEnvKindFile) {
+        // 用意してある環境は終了まで消えないので、持ち主のない shared_ptr で指す
+        return std::shared_ptr<const EnvMips>(std::shared_ptr<const EnvMips>{},
+                                              &win::preset_environment(static_cast<EnvPreset>(kind)));
+    }
+    const std::wstring path = env_file_item.value ? env_file_item.value : L"";
+    if (path.empty()) return nullptr;
+    const win::EnvFileResult er = win::load_environment_file(path);
+    std::wstring line;
+    if (!er.env) {
+        line = L"[text3d_b] 環境の画像を読めません (" + er.error + L")。スタジオで描きます: " + path;
+    } else if (er.load_ms >= 0.0 && log_item.value) {
+        line = format(L"[text3d_b] 環境の画像を読みました %ls time=%.1fms: ", er.high_dynamic_range ? L"HDR" : L"8bit",
+                      er.load_ms) +
+               path;
+    }
+    if (!line.empty() && line != inst->last_env_log) {
+        inst->last_env_log = line;
+        if (er.env) {
+            log_info(line);
+        } else {
+            log_warn(line);
+        }
+    }
+    return er.env;
+}
 
 void* func_create(int64_t) {
     try {
@@ -816,6 +864,7 @@ win::FrameParams frame_params(const RenderedObject& r, float width, float height
     p.eye = fc.eye;
     p.materials = r.materials;
     p.exposure = r.exposure;
+    p.environment = r.environment.get();
     p.env_intensity = r.env_intensity;
     p.env_rotation_deg = r.env_rotation;
     p.key_light = r.key_light;
@@ -956,6 +1005,7 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         r.materials = materials_from_items();
         r.gradient = gradient_from_items();
         r.exposure = static_cast<float>(exposure_item.value);
+        r.environment = resolve_environment(inst);
         r.env_intensity = static_cast<float>(env_intensity_item.value);
         r.env_rotation = static_cast<float>(env_rotation_item.value);
         r.key_light = static_cast<float>(key_light_item.value);
@@ -1066,7 +1116,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.13.0 (iridescence)",
+    L"text3d_b v0.14.0 (environment)",
     items,
     func_proc_video,
     nullptr,
@@ -1541,7 +1591,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.13.0 (iridescence)",
+    L"text3d_b v0.14.0 (environment)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

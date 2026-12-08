@@ -1,5 +1,8 @@
 #include "text3d/environment.hpp"
 
+#include <atomic>
+#include <cstdio>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -137,6 +140,244 @@ EnvImage make_studio_environment(int width) {
     return img;
 }
 
+namespace {
+
+// 地平線から上が暗くなる空、床、天井のソフトボックスなどを、色を変えて組み合わせる
+Vec3 warm_radiance(Vec3 dir) {
+    // スタジオの光を琥珀色に、床を赤茶に寄せる
+    const Vec3 s = studio_radiance(dir);
+    const float up = -normalize(dir).y;
+    const Vec3 tint = lerp(Vec3{1.0f, 0.62f, 0.32f}, Vec3{1.0f, 0.82f, 0.55f}, smoothstep(-0.2f, 0.6f, up));
+    return Vec3{s.x * tint.x, s.y * tint.y, s.z * tint.z} * 1.15f;
+}
+
+Vec3 neon_radiance(Vec3 dir) {
+    const Vec3 d = normalize(dir);
+    const float up = -d.y;
+    const float az = std::atan2(d.x, -d.z) / kPi;
+    const float w = 0.012f;
+    // ほぼ黒の部屋。床に少しだけ反射
+    Vec3 col = lerp(Vec3{0.010f, 0.006f, 0.016f}, Vec3{0.004f, 0.004f, 0.010f}, smoothstep(-0.2f, 0.5f, up));
+    const Vec3 pink{3.2f, 0.35f, 1.6f}, cyan{0.25f, 2.4f, 3.2f}, purple{1.6f, 0.4f, 3.4f}, white{2.5f, 2.4f, 2.6f};
+    // 横のネオン管 (上下に 3 本)
+    col = col + pink * soft_rect(0.0f, up, -1.0f, 1.0f, 0.18f, 0.23f, w);
+    col = col + cyan * soft_rect(0.0f, up, -1.0f, 1.0f, 0.42f, 0.46f, w);
+    col = col + purple * soft_rect(0.0f, up, -1.0f, 1.0f, -0.12f, -0.08f, w);
+    // 縦のネオン管 (左右)
+    col = col + cyan * soft_rect(az, up, -0.56f, -0.52f, -0.35f, 0.75f, w);
+    col = col + pink * soft_rect(az, up, 0.52f, 0.56f, -0.35f, 0.75f, w);
+    col = col + purple * soft_rect(az, up, -0.22f, -0.19f, 0.0f, 0.6f, w);
+    col = col + cyan * soft_rect(az, up, 0.19f, 0.22f, 0.0f, 0.6f, w);
+    // 天井の白い照明
+    col = col + white * smoothstep(0.86f - w, 0.86f + w, up);
+    return col * 0.45f;
+}
+
+Vec3 sky_radiance(Vec3 dir) {
+    const Vec3 d = normalize(dir);
+    const float up = -d.y;
+    const float w = 0.01f;
+    const Vec3 horizon{1.10f, 1.05f, 1.00f}, zenith{0.18f, 0.38f, 0.95f};
+    Vec3 sky = lerp(horizon, zenith, std::pow(std::clamp(up, 0.0f, 1.0f), 0.45f));
+    // 太陽 (右上手前) と、そのまわりの明るいにじみ
+    const Vec3 sun_dir = normalize(Vec3{0.55f, -0.62f, -0.55f});
+    const float c = dot(d, sun_dir);
+    sky = sky + Vec3{60.0f, 55.0f, 46.0f} * smoothstep(0.9990f, 0.9996f, c) + Vec3{1.2f, 1.0f, 0.7f} * std::pow(std::max(c, 0.0f), 32.0f);
+    // 地面: 茶色、地平線の近くは明るい
+    const float g = -up;
+    const Vec3 ground = lerp(Vec3{0.32f, 0.27f, 0.20f}, Vec3{0.10f, 0.08f, 0.06f}, smoothstep(0.0f, 0.6f, g));
+    return lerp(ground, sky, smoothstep(-w, w, up)) * 0.45f;
+}
+
+Vec3 dark_radiance(Vec3 dir) {
+    const Vec3 d = normalize(dir);
+    const float up = -d.y;
+    const float az = std::atan2(d.x, -d.z) / kPi;
+    const float w = 0.008f;
+    Vec3 col{0.004f, 0.004f, 0.005f};
+    const Vec3 white{12.0f, 12.0f, 12.5f};
+    // 細い白い線 (横 2 本・縦 2 本・天井 1 つ)
+    col = col + white * soft_rect(0.0f, up, -1.0f, 1.0f, 0.30f, 0.33f, w);
+    col = col + white * 0.5f * soft_rect(0.0f, up, -1.0f, 1.0f, -0.05f, -0.03f, w);
+    col = col + white * soft_rect(az, up, -0.47f, -0.45f, -0.2f, 0.8f, w);
+    col = col + white * soft_rect(az, up, 0.45f, 0.47f, -0.2f, 0.8f, w);
+    col = col + white * 0.6f * smoothstep(0.92f - w, 0.92f + w, up);
+    return col * 0.45f;
+}
+
+}  // namespace
+
+Vec3 preset_radiance(EnvPreset preset, Vec3 dir) {
+    switch (preset) {
+        case EnvPreset::Warm:
+            return warm_radiance(dir);
+        case EnvPreset::Neon:
+            return neon_radiance(dir);
+        case EnvPreset::Sky:
+            return sky_radiance(dir);
+        case EnvPreset::Dark:
+            return dark_radiance(dir);
+        case EnvPreset::Studio:
+        case EnvPreset::Count:
+            break;
+    }
+    return studio_radiance(dir);
+}
+
+EnvImage make_preset_environment(EnvPreset preset, int width) {
+    EnvImage img;
+    img.width = std::max(2, width & ~1);
+    img.height = img.width / 2;
+    img.texels.resize(static_cast<size_t>(img.width) * static_cast<size_t>(img.height));
+    for (int y = 0; y < img.height; ++y) {
+        for (int x = 0; x < img.width; ++x) {
+            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(img.width);
+            const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(img.height);
+            img.texels[static_cast<size_t>(y) * static_cast<size_t>(img.width) + static_cast<size_t>(x)] =
+                preset_radiance(preset, equirect_to_direction(u, v));
+        }
+    }
+    return img;
+}
+
+namespace {
+
+Vec3 rgbe_to_float(std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t e) {
+    if (e == 0) return {};
+    const float f = std::ldexp(1.0f, static_cast<int>(e) - (128 + 8));
+    return {(static_cast<float>(r) + 0.5f) * f, (static_cast<float>(g) + 0.5f) * f, (static_cast<float>(b) + 0.5f) * f};
+}
+
+bool fail(std::string* error, const char* what) {
+    if (error) *error = what;
+    return false;
+}
+
+}  // namespace
+
+bool parse_radiance_hdr(const std::vector<std::uint8_t>& bytes, EnvImage& out, std::string* error) {
+    out = EnvImage{};
+    size_t pos = 0;
+    auto read_line = [&](std::string& line) {
+        line.clear();
+        while (pos < bytes.size() && bytes[pos] != '\n') line.push_back(static_cast<char>(bytes[pos++]));
+        if (pos >= bytes.size()) return false;
+        ++pos;
+        return true;
+    };
+    std::string line;
+    if (!read_line(line) || line.rfind("#?", 0) != 0) return fail(error, "Radiance HDR の見出し (#?) がない");
+    bool rgbe = false;
+    while (true) {
+        if (!read_line(line)) return fail(error, "見出しが途中で終わっている");
+        if (line.empty()) break;
+        if (line.rfind("FORMAT=", 0) == 0) {
+            if (line != "FORMAT=32-bit_rle_rgbe") return fail(error, "RGBE 以外の形式 (XYZE など) は読めない");
+            rgbe = true;
+        }
+    }
+    (void)rgbe;  // FORMAT 行がないファイルもあるので、なければ RGBE とみなす
+    if (!read_line(line)) return fail(error, "大きさの行がない");
+    int w = 0, h = 0;
+    char ys[3] = {}, xs[3] = {};
+    if (std::sscanf(line.c_str(), "%2s %d %2s %d", ys, &h, xs, &w) != 4 || std::string(ys) != "-Y" || std::string(xs) != "+X") {
+        return fail(error, "向きが -Y +X 以外の HDR は読めない");
+    }
+    if (w <= 0 || h <= 0 || w > 32768 || h > 32768) return fail(error, "大きさがおかしい");
+    out.width = w;
+    out.height = h;
+    out.texels.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
+    std::vector<std::uint8_t> scan(static_cast<size_t>(w) * 4);
+    for (int y = 0; y < h; ++y) {
+        if (pos + 4 > bytes.size()) return fail(error, "画素が途中で終わっている");
+        const bool rle = w >= 8 && w < 32768 && bytes[pos] == 2 && bytes[pos + 1] == 2 && (bytes[pos + 2] & 0x80) == 0 &&
+                         ((bytes[pos + 2] << 8) | bytes[pos + 3]) == w;
+        if (rle) {
+            pos += 4;
+            for (int ch = 0; ch < 4; ++ch) {
+                int x = 0;
+                while (x < w) {
+                    if (pos >= bytes.size()) return fail(error, "画素が途中で終わっている");
+                    int count = bytes[pos++];
+                    if (count > 128) {
+                        count -= 128;
+                        if (count > w - x || pos >= bytes.size()) return fail(error, "RLE の長さがおかしい");
+                        const std::uint8_t v = bytes[pos++];
+                        for (int k = 0; k < count; ++k) scan[static_cast<size_t>(x++) * 4 + static_cast<size_t>(ch)] = v;
+                    } else {
+                        if (count == 0 || count > w - x || pos + static_cast<size_t>(count) > bytes.size()) {
+                            return fail(error, "RLE の長さがおかしい");
+                        }
+                        for (int k = 0; k < count; ++k) scan[static_cast<size_t>(x++) * 4 + static_cast<size_t>(ch)] = bytes[pos++];
+                    }
+                }
+            }
+        } else {
+            // 平らな形式 (古い RLE は扱わない)
+            if (pos + scan.size() > bytes.size()) return fail(error, "画素が途中で終わっている");
+            std::copy(bytes.begin() + static_cast<std::ptrdiff_t>(pos), bytes.begin() + static_cast<std::ptrdiff_t>(pos + scan.size()),
+                      scan.begin());
+            pos += scan.size();
+        }
+        for (int x = 0; x < w; ++x) {
+            const size_t i = static_cast<size_t>(x) * 4;
+            out.texels[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] =
+                rgbe_to_float(scan[i], scan[i + 1], scan[i + 2], scan[i + 3]);
+        }
+    }
+    return true;
+}
+
+EnvImage environment_from_srgb8(const std::uint8_t* rgba, int width, int height, int stride_bytes) {
+    EnvImage img;
+    if (!rgba || width <= 0 || height <= 0) return img;
+    float lut[256];
+    for (int i = 0; i < 256; ++i) {
+        const float c = static_cast<float>(i) / 255.0f;
+        lut[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    }
+    img.width = width;
+    img.height = height;
+    img.texels.resize(static_cast<size_t>(width) * static_cast<size_t>(height));
+    for (int y = 0; y < height; ++y) {
+        const std::uint8_t* row = rgba + static_cast<std::ptrdiff_t>(y) * stride_bytes;
+        for (int x = 0; x < width; ++x) {
+            img.texels[static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)] = {
+                lut[row[x * 4 + 0]], lut[row[x * 4 + 1]], lut[row[x * 4 + 2]]};
+        }
+    }
+    return img;
+}
+
+void expand_ldr_highlights(EnvImage& img, float gain) {
+    if (gain <= 0.0f) return;
+    for (Vec3& t : img.texels) {
+        const float m = std::max(t.x, std::max(t.y, t.z));
+        const float k = smoothstep(0.6f, 1.0f, m);
+        t = t * (1.0f + gain * k * k);
+    }
+}
+
+EnvImage resample_equirect(const EnvImage& src, int width) {
+    EnvImage out;
+    if (src.empty()) return out;
+    const int w = std::max(2, width & ~1);
+    // 縮めるときは、2 倍を超える分を先に半分ずつ縮めてから読む (ちらつき・取りこぼしを減らす)
+    EnvImage cur = src;
+    while (cur.width >= 2 * w && cur.height >= 2) cur = downsample(cur);
+    out.width = w;
+    out.height = w / 2;
+    out.texels.resize(static_cast<size_t>(out.width) * static_cast<size_t>(out.height));
+    for (int y = 0; y < out.height; ++y) {
+        for (int x = 0; x < out.width; ++x) {
+            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(out.width);
+            const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(out.height);
+            out.texels[static_cast<size_t>(y) * static_cast<size_t>(out.width) + static_cast<size_t>(x)] = cur.sample_uv(u, v);
+        }
+    }
+    return out;
+}
+
 EnvImage downsample(const EnvImage& src) {
     EnvImage dst;
     dst.width = std::max(1, src.width / 2);
@@ -175,6 +416,8 @@ Vec3 EnvMips::sample(Vec3 dir, float roughness) const {
 EnvMips prefilter_environment(const EnvImage& src, int levels, int samples) {
     EnvMips out;
     if (src.empty()) return out;
+    static std::atomic<std::uint64_t> next_id{1};
+    out.id = next_id.fetch_add(1);
     levels = std::max(2, levels);
     while (levels > 2 && ((src.width >> (levels - 1)) < 4 || (src.width % (1 << (levels - 1))) != 0)) --levels;
     samples = std::max(1, samples);
