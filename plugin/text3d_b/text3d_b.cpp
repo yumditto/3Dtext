@@ -871,7 +871,10 @@ struct Measure {
     PerfStat mesh;      // 文字の形の作り直し (作り直したときだけ)
     PerfStat anim;      // 文字アニメの頂点
     PerfStat render;    // 描画の命令を出す (CPU)
-    PerfStat gpu;       // GPU 全体
+    PerfStat gpu;       // GPU 全体 (タイムスタンプ)
+    PerfStat gpu_wall;  // GPU を空にしてから描き終わるまで (CPU の時計。タイムスタンプが使えない環境でも測れる)
+    std::wstring gpu_fail;  // タイムスタンプで測れなかった最後の理由
+    int gpu_fail_count = 0;
     std::array<PerfStat, win::kGpuStageCount> stages;
     PerfStat editor_cpu, editor_gpu;  // エディタの 1 回の描画
     double last_end_ms = -1.0;
@@ -907,6 +910,8 @@ void flush_measure_locked(double now) {
         line += stat_text(L"文字アニメ", m.anim);
         line += stat_text(L"描画CPU", m.render);
         line += stat_text(L"GPU", m.gpu);
+        line += stat_text(L"GPU待ち", m.gpu_wall);
+        if (m.gpu_fail_count > 0) line += format(L" (工程別は測れず: %ls %d回)", m.gpu_fail.c_str(), m.gpu_fail_count);
         line += L" [";
         for (int i = 0; i < win::kGpuStageCount; ++i) {
             const PerfStat& st = m.stages[static_cast<std::size_t>(i)];
@@ -928,6 +933,9 @@ void flush_measure_locked(double now) {
     m.anim.reset();
     m.render.reset();
     m.gpu.reset();
+    m.gpu_wall.reset();
+    m.gpu_fail.clear();
+    m.gpu_fail_count = 0;
     for (PerfStat& st : m.stages) st.reset();
     m.editor_cpu.reset();
     m.editor_gpu.reset();
@@ -942,7 +950,7 @@ struct FrameMeasure {
     double wait = 0.0;  // GPU の完了待ち (全体から除く)
 };
 
-void add_frame_measure(const FrameMeasure& f, const win::RenderReport& report, int w, int h) {
+void add_frame_measure(const FrameMeasure& f, const win::RenderReport& report, int w, int h, const std::wstring& gpu_name) {
     const double end = now_ms();
     const std::lock_guard lock(g_measure.mutex);
     Measure& m = g_measure;
@@ -955,8 +963,14 @@ void add_frame_measure(const FrameMeasure& f, const win::RenderReport& report, i
     m.anim.add(f.anim);
     m.render.add(report.cpu_ms);
     m.gpu.add(report.gpu_ms);
+    m.gpu_wall.add(report.gpu_wall_ms);
+    if (report.gpu_fail && report.gpu_fail[0]) {
+        m.gpu_fail = report.gpu_fail;
+        ++m.gpu_fail_count;
+    }
     for (std::size_t i = 0; i < m.stages.size(); ++i) m.stages[i].add(report.gpu_stage_ms[i]);
-    m.setup = format(L"%dx%d msaa=%d ssaa=%d 三角形=%zu", w, h, report.msaa_used, report.ssaa_used, report.triangles);
+    m.setup = format(L"%dx%d msaa=%d ssaa=%d 三角形=%zu GPU名=%ls", w, h, report.msaa_used, report.ssaa_used, report.triangles,
+                     gpu_name.c_str());
     flush_measure_locked(end);
 }
 
@@ -1564,11 +1578,13 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         params.measure_gpu = measure;
         win::RenderReport report;
         bool ok = false;
+        std::wstring gpu_name;
         {
             const std::lock_guard render_lock(g_render_mutex);
             t_mark = now_ms();
             ok = g_filter_renderer.render(target, draw_items, params, report);
             if (measure && report.cpu_ms >= 0.0) fm.wait = std::max(0.0, now_ms() - t_mark - report.cpu_ms);
+            if (measure) gpu_name = g_filter_renderer.adapter_name();
             if (inst == &local) g_filter_renderer.forget(inst);
         }
 
@@ -1593,7 +1609,7 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
             inst->last_log = line;
             if (ok) log_info(line); else log_warn(line);
         }
-        if (measure && ok) add_frame_measure(fm, report, r.out_width, r.out_height);
+        if (measure && ok) add_frame_measure(fm, report, r.out_width, r.out_height, gpu_name);
         return ok;
     } catch (...) {
         log_warn(L"[text3d_b] func_proc_video で例外が発生しました");
@@ -1766,7 +1782,7 @@ void render_view() {
     params.measure_gpu = measure;
     win::RenderReport report;
     g_ed.renderer.render(back.Get(), draw_items, params, report);
-    if (measure) add_editor_measure(report.cpu_ms, report.gpu_ms);
+    if (measure) add_editor_measure(report.cpu_ms, report.gpu_ms >= 0.0 ? report.gpu_ms : report.gpu_wall_ms);
     back.Reset();
     g_ed.swap_chain->Present(1, 0);
 }
