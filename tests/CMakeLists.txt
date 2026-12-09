@@ -21,6 +21,7 @@ add_executable(text3d_core_tests
   test_outline.cpp
   test_preset_file.cpp
   test_pbr.cpp
+  test_perf_stats.cpp
   test_render_order_raster.cpp
   test_shine.cpp
   test_supersample.cpp

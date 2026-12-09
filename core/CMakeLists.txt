@@ -20,6 +20,7 @@ add_library(text3d_core STATIC
   src/outline.cpp
   src/parallel.cpp
   src/pbr.cpp
+  src/perf_stats.cpp
   src/preset_file.cpp
   src/render_order.cpp
   src/shading.cpp

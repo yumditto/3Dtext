@@ -48,6 +48,7 @@
 #include "text3d/drop_shadow.hpp"
 #include "text3d/gradient.hpp"
 #include "text3d/letter_material.hpp"
+#include "text3d/perf_stats.hpp"
 #include "text3d/preset_file.hpp"
 #include "text3d/iridescence.hpp"
 #include "text3d/side_groove.hpp"
@@ -758,6 +759,8 @@ auto msaa_item = FILTER_ITEM_SELECT(L"アンチエイリアス", 4, msaa_list);
 auto ssaa_item = FILTER_ITEM_SELECT(L"高品質の縮小", 1, ssaa_list);
 auto culling_item = FILTER_ITEM_CHECK(L"裏面を描かない", true);
 auto log_item = FILTER_ITEM_CHECK(L"ログ出力", false);
+// 重さの計測 (S0)。GPU の完了を待って工程ごとに測るので、オンの間は少し重くなる。docs/s0-measure.md
+auto measure_item = FILTER_ITEM_CHECK(L"重さの計測", false);
 auto group_end = FILTER_ITEM_GROUP(L"");
 
 FILTER_ITEM_DATA<ViewData> view_item = {kItemView};
@@ -814,7 +817,7 @@ void* items[] = {
     &anim_rx_item, &anim_ry_item, &anim_rz_item, &anim_scale_item, &anim_opacity_item,
     &anim_pivot_x_item, &anim_pivot_y_item, &anim_pivot_z_item,
     &group_rotation, &rx_item, &ry_item, &rz_item,
-    &group_output, &out_width_item, &out_height_item, &msaa_item, &ssaa_item, &culling_item, &log_item,
+    &group_output, &out_width_item, &out_height_item, &msaa_item, &ssaa_item, &culling_item, &log_item, &measure_item,
     &group_end, &view_item,
     // 非表示の条件は最後に置く (SDK の CHANGELOG: 以前は HIDE_RULE より後の項目の値が反映されない不具合があった)
 #define TEXT3D_BORDER_HIDE(I)                                                                                      \
@@ -846,6 +849,137 @@ void* items[] = {
 
 std::mutex g_render_mutex;
 win::Renderer g_filter_renderer;  // 本体のデバイスで描く (オブジェクトの画像)
+
+//---------------------------------------------------------------------
+//	重さの計測 (S0)
+//---------------------------------------------------------------------
+// 「重さの計測」をオンにしたオブジェクトの処理を工程ごとにため、1 秒ごとに「ログ出力」へ 1 行にまとめる。
+// エディタの描画 (別のデバイス) も同じ 1 秒にまとめて、二重描画の重さを比べられるようにする
+std::atomic<bool> g_measure_on{false};  // 最後に描いたオブジェクトの「重さの計測」(エディタ側が見る)
+
+double now_ms() {
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+struct Measure {
+    std::mutex mutex;
+    PerfWindow window{1.0};
+    PerfStat call;      // func_proc_video 全体 (GPU の完了待ちを除く)
+    PerfStat gap;       // 前の呼び出しの終わりから今回の始まりまで (本体側の時間)
+    PerfStat items;     // 項目の値を読んで描画の設定を作る
+    PerfStat mesh;      // 文字の形の作り直し (作り直したときだけ)
+    PerfStat anim;      // 文字アニメの頂点
+    PerfStat render;    // 描画の命令を出す (CPU)
+    PerfStat gpu;       // GPU 全体 (タイムスタンプ)
+    PerfStat gpu_wall;  // GPU を空にしてから描き終わるまで (CPU の時計。タイムスタンプが使えない環境でも測れる)
+    std::wstring gpu_fail;  // タイムスタンプで測れなかった最後の理由
+    int gpu_fail_count = 0;
+    std::array<PerfStat, win::kGpuStageCount> stages;
+    PerfStat editor_cpu, editor_gpu;  // エディタの 1 回の描画
+    double last_end_ms = -1.0;
+    std::wstring setup;  // 最後の解像度・品質
+};
+Measure g_measure;
+
+const wchar_t* edit_state_name() {
+    const int st = g_edit && g_edit->get_edit_state ? g_edit->get_edit_state() : -1;
+    return st == EDIT_HANDLE::EDIT_STATE_EDIT   ? L"編集中"
+           : st == EDIT_HANDLE::EDIT_STATE_PLAY ? L"再生中"
+           : st == EDIT_HANDLE::EDIT_STATE_SAVE ? L"出力中"
+                                                : L"不明";
+}
+
+std::wstring stat_text(const wchar_t* name, const PerfStat& s) {
+    if (s.count == 0) return format(L" %ls -", name);
+    return format(L" %ls %.2f/%.2f", name, s.average(), s.max);
+}
+
+// 1 秒たっていたらまとめをログに出して次の区切りを始める (g_measure.mutex の内側で呼ぶ)
+void flush_measure_locked(double now) {
+    Measure& m = g_measure;
+    if (!m.window.tick(now / 1000.0)) return;
+    if (m.call.count > 0 || m.editor_cpu.count > 0) {
+        const bool editor_shown = g_window && IsWindowVisible(g_window);
+        std::wstring line = format(L"[text3d_b] 計測 %ls %d回/秒 平均/最大(ms):", edit_state_name(), m.call.count);
+        line += stat_text(L"全体", m.call);
+        line += stat_text(L"本体側", m.gap);
+        line += stat_text(L"項目", m.items);
+        line += stat_text(L"形", m.mesh);
+        line += format(L"(%d回)", m.mesh.count);
+        line += stat_text(L"文字アニメ", m.anim);
+        line += stat_text(L"描画CPU", m.render);
+        line += stat_text(L"GPU", m.gpu);
+        line += stat_text(L"GPU待ち", m.gpu_wall);
+        if (m.gpu_fail_count > 0) line += format(L" (工程別は測れず: %ls %d回)", m.gpu_fail.c_str(), m.gpu_fail_count);
+        line += L" [";
+        for (int i = 0; i < win::kGpuStageCount; ++i) {
+            const PerfStat& st = m.stages[static_cast<std::size_t>(i)];
+            line += format(i == 0 ? L"%ls %.2f" : L" %ls %.2f", win::kGpuStageNames[i], st.average());
+        }
+        line += L"] ";
+        line += m.setup;
+        line += format(L" エディタ:%ls %d回", editor_shown ? L"表示" : L"非表示", m.editor_cpu.count);
+        if (m.editor_cpu.count > 0) {
+            line += stat_text(L"CPU", m.editor_cpu);
+            line += stat_text(L"GPU", m.editor_gpu);
+        }
+        log_info(line);
+    }
+    m.call.reset();
+    m.gap.reset();
+    m.items.reset();
+    m.mesh.reset();
+    m.anim.reset();
+    m.render.reset();
+    m.gpu.reset();
+    m.gpu_wall.reset();
+    m.gpu_fail.clear();
+    m.gpu_fail_count = 0;
+    for (PerfStat& st : m.stages) st.reset();
+    m.editor_cpu.reset();
+    m.editor_gpu.reset();
+}
+
+// 1 回の func_proc_video の計測値
+struct FrameMeasure {
+    double start = 0.0;
+    double items = 0.0;
+    double mesh = -1.0;
+    double anim = 0.0;
+    double wait = 0.0;  // GPU の完了待ち (全体から除く)
+};
+
+void add_frame_measure(const FrameMeasure& f, const win::RenderReport& report, int w, int h, const std::wstring& gpu_name) {
+    const double end = now_ms();
+    const std::lock_guard lock(g_measure.mutex);
+    Measure& m = g_measure;
+    // 本体側の時間: 前の呼び出しの終わりから今回の始まりまで。1 秒より空いたら操作していなかったとみなして数えない
+    if (m.last_end_ms >= 0.0 && f.start - m.last_end_ms <= 1000.0) m.gap.add(f.start - m.last_end_ms);
+    m.last_end_ms = end;
+    m.call.add(end - f.start - f.wait);
+    m.items.add(f.items);
+    m.mesh.add(f.mesh);
+    m.anim.add(f.anim);
+    m.render.add(report.cpu_ms);
+    m.gpu.add(report.gpu_ms);
+    m.gpu_wall.add(report.gpu_wall_ms);
+    if (report.gpu_fail && report.gpu_fail[0]) {
+        m.gpu_fail = report.gpu_fail;
+        ++m.gpu_fail_count;
+    }
+    for (std::size_t i = 0; i < m.stages.size(); ++i) m.stages[i].add(report.gpu_stage_ms[i]);
+    m.setup = format(L"%dx%d msaa=%d ssaa=%d 三角形=%zu GPU名=%ls", w, h, report.msaa_used, report.ssaa_used, report.triangles,
+                     gpu_name.c_str());
+    flush_measure_locked(end);
+}
+
+void add_editor_measure(double cpu_ms, double gpu_ms) {
+    const std::lock_guard lock(g_measure.mutex);
+    g_measure.editor_cpu.add(cpu_ms);
+    g_measure.editor_gpu.add(gpu_ms);
+    flush_measure_locked(now_ms());
+}
 
 struct Instance {
     std::mutex mutex;
@@ -1259,6 +1393,8 @@ std::vector<float> sample_custom_curve(FILTER_PROC_VIDEO* video, double current)
 
 bool func_proc_video(FILTER_PROC_VIDEO* video) {
     try {
+        FrameMeasure fm;
+        fm.start = now_ms();
         Instance local;
         Instance* inst = video->userdata ? static_cast<Instance*>(video->userdata) : &local;
         const std::lock_guard lock(inst->mutex);
@@ -1287,9 +1423,12 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         const auto anim_unit = static_cast<AnimUnit>(std::clamp(anim_unit_item.value, 0, 4));
         tp.borders_per_glyph = animated && anim_unit != AnimUnit::Whole;
         std::wstring key = tp.key();
+        double t_mark = now_ms();
+        fm.items += t_mark - fm.start;
         if (key != inst->text_key) {
             inst->text_key = std::move(key);
             win::GpuTextMesh mesh = win::build_gpu_text_mesh(video->edit, g_dwrite.Get(), tp, &inst->mesh_cache);
+            fm.mesh = now_ms() - t_mark;
             if (log_item.value) {
                 log_info(format(L"[text3d_b] メッシュ作成 triangles=%zu time=%.1fms host_font=%d 作り直し: 文字の形=%d ベベル=%d 縁取り=%d",
                                 mesh.vertices.size() / 3, mesh.build_ms, mesh.host_font ? 1 : 0, mesh.rebuilt_shapes,
@@ -1301,6 +1440,7 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
             source->text = std::move(mesh.text);
             inst->source = std::move(source);
             inst->version = ++g_mesh_version;
+            t_mark = now_ms();
         }
 
         RenderedObject r;
@@ -1420,20 +1560,31 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
         r.out_width = ow > 0 ? ow : video->scene->width;
         r.out_height = oh > 0 ? oh : video->scene->height;
 
+        const bool measure = measure_item.value;
+        g_measure_on.store(measure);
+        fm.items += now_ms() - t_mark;
+
         video->set_image_data(nullptr, r.out_width, r.out_height);
         ID3D11Texture2D* target = video->get_image_texture2d ? video->get_image_texture2d() : nullptr;
+        t_mark = now_ms();
         const std::vector<win::DrawItem> draw_items = {resolve_draw_item(r, inst->anim_cache, inst)};
+        fm.anim = now_ms() - t_mark;
         // 高品質の縮小: 内部は縦横 k 倍で描く (大きすぎるときは core が k を下げる)
         const int ssaa = supersample_scale(ssaa_item.value, r.out_width, r.out_height, win::kMaxTextureSize);
         win::FrameParams params = frame_params(r, static_cast<float>(r.out_width * ssaa),
                                                static_cast<float>(r.out_height * ssaa), static_cast<float>(ssaa));
         params.msaa = msaa_item.value;
         params.ssaa = ssaa;
+        params.measure_gpu = measure;
         win::RenderReport report;
         bool ok = false;
+        std::wstring gpu_name;
         {
             const std::lock_guard render_lock(g_render_mutex);
+            t_mark = now_ms();
             ok = g_filter_renderer.render(target, draw_items, params, report);
+            if (measure && report.cpu_ms >= 0.0) fm.wait = std::max(0.0, now_ms() - t_mark - report.cpu_ms);
+            if (measure) gpu_name = g_filter_renderer.adapter_name();
             if (inst == &local) g_filter_renderer.forget(inst);
         }
 
@@ -1458,6 +1609,7 @@ bool func_proc_video(FILTER_PROC_VIDEO* video) {
             inst->last_log = line;
             if (ok) log_info(line); else log_warn(line);
         }
+        if (measure && ok) add_frame_measure(fm, report, r.out_width, r.out_height, gpu_name);
         return ok;
     } catch (...) {
         log_warn(L"[text3d_b] func_proc_video で例外が発生しました");
@@ -1469,7 +1621,7 @@ FILTER_PLUGIN_TABLE filter_plugin_table = {
     FILTER_PLUGIN_TABLE::FLAG_VIDEO | FILTER_PLUGIN_TABLE::FLAG_INPUT | FILTER_PLUGIN_TABLE::FLAG_USERDATA,
     kFilterName,
     L"3Dテキスト",
-    L"text3d_b v0.25.0 (per-letter materials)",
+    L"text3d_b v0.26.0 (S0 measure)",
     items,
     func_proc_video,
     nullptr,
@@ -1626,8 +1778,11 @@ void render_view() {
     params.shadow.blur *= scale;
     params.dof.blur *= scale;
     params.guard = win::StateGuard::Manual;  // 自前のデバイスなので退避は不要だが、軽い方で
+    const bool measure = g_measure_on.load();
+    params.measure_gpu = measure;
     win::RenderReport report;
     g_ed.renderer.render(back.Get(), draw_items, params, report);
+    if (measure) add_editor_measure(report.cpu_ms, report.gpu_ms >= 0.0 ? report.gpu_ms : report.gpu_wall_ms);
     back.Reset();
     g_ed.swap_chain->Present(1, 0);
 }
@@ -1945,7 +2100,7 @@ void create_window(HOST_APP_TABLE* host) {
 //---------------------------------------------------------------------
 COMMON_PLUGIN_TABLE common_plugin_table = {
     L"3Dテキスト（質感）",
-    L"text3d_b v0.25.0 (per-letter materials)",
+    L"text3d_b v0.26.0 (S0 measure)",
 };
 
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* logger) { g_logger = logger; }

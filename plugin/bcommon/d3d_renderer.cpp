@@ -409,6 +409,14 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
         std::swprintf(buf, std::size(buf), L"device=%p feature_level=0x%X creation_flags=0x%X", static_cast<void*>(device),
                       static_cast<unsigned>(device->GetFeatureLevel()), device->GetCreationFlags());
         device_summary_ = buf;
+        // GPU の名前 (計測のログ用。内蔵 GPU やソフトウェア描画 (Microsoft Basic Render Driver) かを見分ける)
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> adapter;
+        DXGI_ADAPTER_DESC ad{};
+        if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) && SUCCEEDED(dxgi->GetAdapter(&adapter)) &&
+            SUCCEEDED(adapter->GetDesc(&ad))) {
+            adapter_name_ = ad.Description;
+        }
     }
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -610,8 +618,11 @@ bool Renderer::ensure_device(ID3D11Device* device, RenderReport& report) {
     q.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
     if (SUCCEEDED(hr)) hr = device->CreateQuery(&q, &q_disjoint_);
     q.Query = D3D11_QUERY_TIMESTAMP;
-    if (SUCCEEDED(hr)) hr = device->CreateQuery(&q, &q_begin_);
-    if (SUCCEEDED(hr)) hr = device->CreateQuery(&q, &q_end_);
+    for (auto& stamp : q_stamp_) {
+        if (SUCCEEDED(hr)) hr = device->CreateQuery(&q, &stamp);
+    }
+    q.Query = D3D11_QUERY_EVENT;
+    if (SUCCEEDED(hr)) hr = device->CreateQuery(&q, &q_event_);
     if (FAILED(hr)) {
         report.error = hr_text(L"描画ステートの作成に失敗", hr);
         return false;
@@ -1244,10 +1255,12 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
     }
 
     const bool measure = params.measure_gpu;
-    if (measure) {
-        ctx->Begin(q_disjoint_.Get());
-        ctx->End(q_begin_.Get());
-    }
+    // 工程 i の始まりの時刻を入れる (重さの計測)
+    const auto stamp = [&](GpuStage stage) {
+        if (measure) ctx->End(q_stamp_[static_cast<std::size_t>(stage)].Get());
+    };
+    if (measure) ctx->Begin(q_disjoint_.Get());
+    stamp(GpuStage::Scene);
 
     // 1. メッシュを MSAA + 深度で描く (HDR, R16G16B16A16_FLOAT)
     ID3D11RenderTargetView* scene_rtv = msaa_ > 1 ? color_ms_rtv_.Get() : resolved_rtv_.Get();
@@ -1433,10 +1446,15 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
     // 2.5 ブルーム (HDR のまま)
     ID3D11RenderTargetView* no_scene_rtv = nullptr;
     ctx->OMSetRenderTargets(1, &no_scene_rtv, nullptr);
+    stamp(GpuStage::Ao);
     run_ao(ctx, params, report);  // すき間の陰り (色を暗くする。ブルームより前)
+    stamp(GpuStage::Dof);
     run_dof(ctx, params, report);  // 被写界深度 (陰りの後、ブルーム・影の元より前)
+    stamp(GpuStage::Bloom);
     ID3D11ShaderResourceView* bloom_srv = run_bloom(ctx, params, report);
+    stamp(GpuStage::Glint);
     ID3D11ShaderResourceView* glint_srv = run_glint(ctx, params, report);
+    stamp(GpuStage::Shadow);
     // 影の距離・ぼかしは出力の px なので、内部の大きさ (× ssaa) に合わせる
     DropShadowParams shadow = params.shadow;
     shadow.distance *= static_cast<float>(ssaa_);
@@ -1444,6 +1462,7 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
     ID3D11ShaderResourceView* shadow_srv = run_shadow(ctx, shadow, report);
     const bool shadow_on = shadow.opacity > 0.0f && (shadow_srv || drop_shadow_sigma(shadow) <= 0.0f);
     const Vec2f shadow_off = drop_shadow_offset(shadow);
+    stamp(GpuStage::Post);
 
     // 3. トーンマップして object 画像へ書き込む (乗算済みα)
     ID3D11RenderTargetView* out_rtv = target_rtv.Get();
@@ -1491,7 +1510,7 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
     ctx->OMSetRenderTargets(1, &no_rtv, nullptr);
 
     if (measure) {
-        ctx->End(q_end_.Get());
+        ctx->End(q_stamp_[kGpuStageCount].Get());
         ctx->End(q_disjoint_.Get());
     }
     return true;
@@ -1500,6 +1519,7 @@ bool Renderer::draw_scene(ID3D11DeviceContext* ctx, ID3D11Texture2D* target, con
 bool Renderer::render(ID3D11Texture2D* target, const std::vector<DrawItem>& items, const FrameParams& params,
                       RenderReport& report) {
     report = RenderReport{};
+    auto cpu_start = std::chrono::steady_clock::now();
     if (!target) {
         report.error = L"get_image_texture2d() が null";
         return false;
@@ -1537,6 +1557,29 @@ bool Renderer::render(ID3D11Texture2D* target, const std::vector<DrawItem>& item
     ComPtr<ID3D11DeviceContext1> ctx1;
     ctx.As(&ctx1);
 
+    // 計測: GPU に溜まっている仕事 (本体の分) を先に終わらせ、ここから描き終わるまでを測れるようにする
+    const auto wait_event = [&](std::chrono::steady_clock::time_point& done) {
+        ctx->End(q_event_.Get());
+        const auto start = std::chrono::steady_clock::now();
+        BOOL finished = FALSE;
+        HRESULT hr = S_FALSE;
+        while ((hr = ctx->GetData(q_event_.Get(), &finished, sizeof(finished), 0)) == S_FALSE) {
+            if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(500)) break;
+            Sleep(0);
+        }
+        done = std::chrono::steady_clock::now();
+        return hr == S_OK && finished;
+    };
+    std::chrono::steady_clock::time_point gpu_idle{}, gpu_done{};
+    bool gpu_idle_ok = false;
+    if (params.measure_gpu && q_event_) {
+        const double cpu_before = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu_start).count();
+        gpu_idle_ok = wait_event(gpu_idle);
+        // 待った時間は CPU の時間に入れない
+        cpu_start = gpu_idle - std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                   std::chrono::duration<double, std::milli>(cpu_before));
+    }
+
     StateSnapshot before;
     before.capture(ctx.Get());
 
@@ -1559,8 +1602,12 @@ bool Renderer::render(ID3D11Texture2D* target, const std::vector<DrawItem>& item
     report.state_diff = before.diff(after);
     report.state_unchanged = report.state_diff.empty();
 
+    report.cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu_start).count();
+    if (ok && params.measure_gpu && gpu_idle_ok && wait_event(gpu_done)) {
+        report.gpu_wall_ms = std::chrono::duration<double, std::milli>(gpu_done - gpu_idle).count();
+    }
     if (ok && params.measure_gpu) {
-        // GPU の完了を待つ (最大 500ms)。検証用なので待つ。本番では次のフレームで読むなど待たない形にする
+        // GPU の完了を待つ (最大 500ms)。計測用なので待つ。本番では次のフレームで読むなど待たない形にする
         D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint{};
         const auto start = std::chrono::steady_clock::now();
         HRESULT hr = S_FALSE;
@@ -1568,11 +1615,28 @@ bool Renderer::render(ID3D11Texture2D* target, const std::vector<DrawItem>& item
             if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(500)) break;
             Sleep(0);
         }
-        UINT64 t0 = 0, t1 = 0;
-        if (hr == S_OK && !disjoint.Disjoint && disjoint.Frequency > 0 &&
-            ctx->GetData(q_begin_.Get(), &t0, sizeof(t0), 0) == S_OK &&
-            ctx->GetData(q_end_.Get(), &t1, sizeof(t1), 0) == S_OK && t1 >= t0) {
-            report.gpu_ms = static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(disjoint.Frequency);
+        std::array<UINT64, kGpuStageCount + 1> t{};
+        bool all = false;
+        if (hr == S_FALSE) report.gpu_fail = L"待ち切れ";
+        else if (hr != S_OK) report.gpu_fail = L"取得失敗";
+        else if (disjoint.Disjoint) report.gpu_fail = L"時計が途切れた";
+        else if (disjoint.Frequency == 0) report.gpu_fail = L"周波数0";
+        else all = true;
+        for (std::size_t i = 0; all && i < t.size(); ++i) {
+            if (ctx->GetData(q_stamp_[i].Get(), &t[i], sizeof(t[i]), 0) != S_OK) {
+                report.gpu_fail = L"時刻を読めない";
+                all = false;
+            } else if (i > 0 && t[i] < t[i - 1]) {
+                report.gpu_fail = L"時刻が逆順";
+                all = false;
+            }
+        }
+        if (all) {
+            const double to_ms = 1000.0 / static_cast<double>(disjoint.Frequency);
+            report.gpu_ms = static_cast<double>(t[kGpuStageCount] - t[0]) * to_ms;
+            for (std::size_t i = 0; i < report.gpu_stage_ms.size(); ++i) {
+                report.gpu_stage_ms[i] = static_cast<double>(t[i + 1] - t[i]) * to_ms;
+            }
         }
     }
     report.ok = ok;
