@@ -11,6 +11,7 @@
 #include <d3d11_1.h>
 #include <wrl/client.h>
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -128,6 +129,13 @@ struct FrameParams {
     bool measure_gpu = false;  // GPU の完了を待って時間を測る (重くなる)
 };
 
+// GPU の工程 (重さの計測用、measure_gpu のときだけ測る)
+enum class GpuStage { Scene, Ao, Dof, Bloom, Glint, Shadow, Post, Count };
+inline constexpr int kGpuStageCount = static_cast<int>(GpuStage::Count);
+// ログに出す名前 (GpuStage の順)
+inline constexpr const wchar_t* kGpuStageNames[kGpuStageCount] = {L"本描画", L"AO", L"DOF", L"ブルーム",
+                                                                   L"グリント", L"影", L"仕上げ"};
+
 struct RenderReport {
     bool ok = false;
     std::wstring error;
@@ -137,6 +145,9 @@ struct RenderReport {
     bool state_unchanged = true;
     std::wstring state_diff;  // 変わっていた状態の名前 (空なら変化なし)
     double gpu_ms = -1.0;     // measure_gpu のときだけ。測れなければ -1
+    // 工程ごとの GPU 時間 (GpuStage の順)。measure_gpu のときだけ。測れなければ -1
+    std::array<double, kGpuStageCount> gpu_stage_ms{-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0};
+    double cpu_ms = -1.0;  // render() の CPU 側の時間 (GPU の完了待ちは含めない)
     std::size_t triangles = 0;
     // 初回・変化時のログ用
     D3D11_TEXTURE2D_DESC target_desc{};
@@ -268,8 +279,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11BlendState> blend_premultiplied_;  // 半透明の色: ONE, INV_SRC_ALPHA
     Microsoft::WRL::ComPtr<ID3D11BlendState> blend_no_color_;       // 半透明の深度だけ: 色を書かない
     Microsoft::WRL::ComPtr<ID3D11Query> q_disjoint_;
-    Microsoft::WRL::ComPtr<ID3D11Query> q_begin_;
-    Microsoft::WRL::ComPtr<ID3D11Query> q_end_;
+    // 工程の境目の時刻。[i] = 工程 i の始まり、[kGpuStageCount] = 終わり
+    std::array<Microsoft::WRL::ComPtr<ID3D11Query>, kGpuStageCount + 1> q_stamp_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> env_sampler_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> linear_clamp_;  // ブルームと最後の変換
     Microsoft::WRL::ComPtr<ID3D11VertexShader> bloom_vs_;
